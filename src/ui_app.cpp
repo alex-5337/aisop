@@ -423,9 +423,6 @@ static void DrawStartPage(AppState& app)
         ImGui::TextDisabled("%s", app.notice.c_str());
     }
 
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::TextDisabled("提示：未插 USB 摄像头时不会退回笔记本内置摄像头");
     ImGui::End();
 }
 
