@@ -1,0 +1,22 @@
+# 编译产物
+*.exe
+*.res
+*.o
+*.obj
+
+# 本地运行依赖（发布包 output/windows 内自带）
+/libzbar-0.dll
+/libwinpthread-1.dll
+
+# Linux 本地编译产物（发布包 output/ubuntu24 内自带）
+/camera_viewer_linux
+
+# 发布 / 安装包
+/output/
+
+# 运行时数据（识别截图与录像）
+/captures/
+
+# 工具与编辑器缓存
+.trae/
+imgui.ini
