@@ -3,6 +3,7 @@
 *.res
 *.o
 *.obj
+/build/
 
 # 本地运行依赖（发布包 output/windows 内自带）
 /libzbar-0.dll
@@ -16,6 +17,9 @@
 
 # 运行时数据（识别截图与录像）
 /captures/
+
+# 运行时设置（Circulate/settings.ini）
+/Circulate/
 
 # 工具与编辑器缓存
 .trae/

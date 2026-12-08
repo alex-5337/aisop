@@ -1,6 +1,7 @@
 // platform_glfw.cpp
 // Linux 平台层：GLFW 窗口 + OpenGL3 + ImGui 后端。
 #include "app_options.h"
+#include "audit_log.h"
 #include "ui_app.h"
 
 #include <algorithm>
@@ -126,6 +127,8 @@ int RunUi(const Options& o)
     }
 
     app.session.Close();
+    SaveAppStateSettings(app);
+    AuditLogShutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();

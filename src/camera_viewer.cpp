@@ -162,7 +162,7 @@ static void Usage()
         "  --width/--height N  分辨率，默认 1920x1080\n"
         "  --fps N             默认 30\n"
         "  --seconds N         运行 N 秒后退出\n"
-        "  --debounce MS       重复码防抖，默认 1500\n"
+        "  --debounce MS       重复码防抖，默认 2000\n"
         "  --no-scan           关闭识别\n"
         "  -h, --help          帮助\n");
 }
@@ -268,11 +268,22 @@ static void DrawSimpleOverlay(cv::Mat& frame, const std::vector<Detection>& resu
     for (size_t i = 0; i < results.size(); ++i) {
         if (results[i].pts.empty()) continue;
         cv::Rect box = cv::boundingRect(results[i].pts);
-        if (box.height < 8) {
-            box.y -= 4;
-            box.height = std::max(8, box.height + 8);
+        if (results[i].pts.size() >= 3) {
+            std::vector<cv::Point> poly;
+            poly.reserve(results[i].pts.size());
+            for (size_t k = 0; k < results[i].pts.size(); ++k) {
+                poly.push_back(
+                    cv::Point(cvRound(results[i].pts[k].x), cvRound(results[i].pts[k].y)));
+            }
+            cv::polylines(frame, std::vector<std::vector<cv::Point> >(1, poly), true,
+                          cv::Scalar(0, 230, 90), 2, cv::LINE_AA);
+        } else {
+            if (box.height < 8) {
+                box.y -= 4;
+                box.height = std::max(8, box.height + 8);
+            }
+            cv::rectangle(frame, box, cv::Scalar(0, 230, 90), 2, cv::LINE_AA);
         }
-        cv::rectangle(frame, box, cv::Scalar(0, 230, 90), 2, cv::LINE_AA);
         std::string label = results[i].type + ": " + results[i].data;
         cv::putText(frame, label, cv::Point(box.x, std::max(16, box.y - 8)),
                     cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 230, 90), 2, cv::LINE_AA);

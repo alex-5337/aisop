@@ -1,6 +1,7 @@
 // platform_win32.cpp
 // Windows 平台层：Win32 窗口 + Direct3D 11 + ImGui 后端。
 #include "app_options.h"
+#include "audit_log.h"
 #include "ui_app.h"
 
 #include <algorithm>
@@ -271,6 +272,8 @@ int RunUi(const Options& o)
     }
 
     app.session.Close();
+    SaveAppStateSettings(app);
+    AuditLogShutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "camera_core.h"
+#include "license.h"
 
 #include "imgui.h"
 
@@ -20,7 +21,8 @@ struct VideoTexture
 struct TaskLog
 {
     int id = 0;
-    std::string stamp;
+    std::string code;  // 任务编号（全局唯一）：毫秒级序列化时间戳，如 20261203235812123
+    std::string stamp; // 目录时间戳，如 20261203_235812123
     std::string dir;
     std::vector<HistoryEntry> entries;
 };
@@ -33,6 +35,47 @@ struct RecordSession
     std::vector<std::string> snapshots;
     std::string video;
     long long videoBytes = 0;
+};
+
+// 录像写入器：MJPG 编码和写盘放到独立线程，主线程只投递一帧就走，
+// 不再被编码耗时拖住画面刷新。队列有上限，满了就等一下，保证不丢帧。
+// 分段、收尾、审计登记都在工作线程里做，审计模块本身是线程安全的。
+class VideoRecorder
+{
+public:
+    VideoRecorder() {}
+    ~VideoRecorder();
+
+    // 设定本次任务的保存目录和帧率；文件等第一帧到达时才创建
+    void Begin(const std::string& dir, int fps);
+    // 投递一帧（内部会拷贝，因为采集缓冲区下一帧就被覆盖）
+    void Post(const cv::Mat& frame);
+    // 排空队列、关闭文件、登记最后一段；可重复调用
+    void End();
+
+    bool Failed() const;      // 出错后不再接收新帧
+    std::string Error() const;
+
+private:
+    void Run();
+    void WriteFrame(const cv::Mat& frame);
+    void CloseFile();
+    std::string SegmentPath() const; // 只由工作线程调用
+
+    mutable std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<cv::Mat> queue_;
+    std::thread worker_;
+    std::string dir_;
+    int fps_ = 30;
+    bool stopping_ = false;
+    bool failed_ = false;
+    std::string error_;
+
+    // 下面这些只有工作线程碰，不需要加锁
+    cv::VideoWriter writer_;
+    cv::Size size_;
+    int segment_ = 0; // 0=session.avi，1=session_002.avi…
 };
 
 struct AppState
@@ -57,23 +100,47 @@ struct AppState
     // 开始页配置
     std::vector<DeviceInfo> devices;
     int deviceSel = -1;
-    int resolutionSel = 0; // 0:1920x1080 1:1280x720 2:640x480
-    int fpsSel = 0;        // 0:30 1:20 2:15
-    int formatSel = 0;     // 0:MJPG 1:YUYV
+    // 当前设备实际支持的采集格式 / 变焦能力（由设备枚举得到）
+    std::vector<CameraFormat> camFormats;
+    int capsDeviceIndex = -1;
+    ZoomCapability zoomCap;
+    FocusCapability focusCap; // 当前设备的对焦能力（不支持时不显示对焦 UI）
+    bool focusAuto = true;
+    int focusValue = 0;
+    int resolutionSel = 0;
+    int fpsSel = 0;
+    int formatSel = 0;
     bool autoSelectUsb = true;
 
     // 会话
     CameraSession session;
-    int debounceMs = 1500;
-    float zoom = 1.0f; // 数字变焦倍数
+    int debounceMs = 2000; // 默认 2s：覆盖 1080p 单次漏检最长约 1.4s（实测）
+    // 文字识别：和条码在同一帧上统一采样、合并成一条记录
+    bool ocrEnabled = true;
+    bool ocrMultiScale = true; // 单帧多尺度放大识别（取最高置信度的一票）
+    int ocrIntervalMs = 1000;   // 识别采样间隔（毫秒）：同一帧同时跑条码 + 文字
+    int ocrScalePercent = 100;  // 文字识别采样压缩比（100 = 待检区原图）
+    // 启用的条码类型（zbar 符号名）；空 = 全部
+    std::vector<std::string> symbologies;
+    float zoom = 1.0f;     // 当前变焦倍数（范围由 zoomCap 决定）
+    // 自动变焦 / 自动对焦：只用于持久化与初值，显示与开关一律读 session
+    bool autoZoom = false;
+    bool autoFocus = false;
+    std::string autoHint; // 手动接管后的提示文案
 
     // 录像与识别截图
-    cv::VideoWriter recorder;
-    cv::Size recordSize;
+    VideoRecorder recorder;
     std::string captureDir;
     std::string recordError;
     int recordFps = 30;
     int snapshotSeq = 0;
+
+    // 软件注册
+    std::string machineCode;
+    LicenseStatus license;
+    bool licenseDialogOpen = false;
+    char licenseInput[64] = {0};
+    std::string licenseError;
 
     // 检测页识别记录（按任务分组、可折叠）
     std::vector<TaskLog> taskLogs;
@@ -103,6 +170,9 @@ CameraConfig BuildConfig(const AppState& app);
 
 // 打开会话，成功返回 true
 bool StartSession(AppState& app);
+
+// 退出时强制保存一次当前设置（Circulate/settings.ini）
+void SaveAppStateSettings(AppState& app);
 
 // 应用深色主题（初始化时调用一次）；uiScale 为 DPI 缩放系数（1.0 = 96 DPI）
 void ApplyTheme(float uiScale = 1.0f);

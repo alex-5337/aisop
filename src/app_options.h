@@ -17,7 +17,7 @@ struct Options
     int height = 1080;
     int fps = 30;
     int seconds = 0;
-    int debounceMs = 1500;
+    int debounceMs = 2000;
     bool autoStart = false;
 };
 
