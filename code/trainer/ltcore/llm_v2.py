@@ -446,7 +446,19 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None):
         _, ai, bi = best
         a, b = tracks[ai], tracks[bi]
         tried.add((a["uid"], b["uid"]))
-        res = _reid_tracklets(cfg, frames, a, b, views_cache)
+        try:
+            res = _reid_tracklets(cfg, frames, a, b, views_cache)
+        except Exception as e:
+            # 单对重认失败（如云端内容审核 HTTP 400）不能把整批任务炸掉：
+            # 跳过这一对、保留两条短轨，并标待复核；其余候选继续。
+            msg = str(e)
+            reason = ("重认被服务内容审核拒绝" if "data_inspection_failed" in msg
+                      else "重认请求失败")
+            for tt in (a, b):
+                tt.setdefault("review", []).append(reason + "，未合并")
+            if on_log:
+                on_log("轨迹重认失败，跳过该候选（%s）：%s" % (reason, msg[:240]))
+            continue
         if res["same"]:
             gap = b["start"] - a["end"]
             a["members"] = sorted(a["members"] + b["members"], key=lambda m: m["fi"])

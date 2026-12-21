@@ -635,6 +635,45 @@ class TestClassifyTrackClosedSet(unittest.TestCase):
         self.assertEqual(r["confidence"], "high")
 
 
+class TestReidFailureIsolation(unittest.TestCase):
+    def _tracks(self):
+        return TestStitchTracklets._tracks(self)
+
+    def test_reid_failure_isolated_with_review(self):
+        tracks = self._tracks()
+        logs = []
+
+        def boom(*a, **k):
+            raise RuntimeError("HTTP 400 {\"error\":{\"code\":\"data_inspection_failed\"}}")
+
+        with mock.patch.object(llm_v2, "_reid_tracklets", side_effect=boom):
+            out, merges = stitch_tracklets(
+                {"model": "fake"}, ["f0", "f1", "f2", "f3", "f4", "f5"], tracks,
+                on_log=logs.append)
+        self.assertEqual(merges, 0)
+        self.assertEqual(len(out), 2)
+        self.assertTrue(any("内容审核" in r for r in out[0]["review"]))
+        self.assertTrue(any("内容审核" in r for r in out[1]["review"]))
+        self.assertTrue(any("跳过该候选" in m for m in logs))
+
+    def test_reid_failure_does_not_stop_other_candidates(self):
+        def mk(uid, fis):
+            return {"uid": uid, "start": fis[0], "end": fis[-1],
+                    "members": [{"fi": i, "box": BOX_A, "confidence": "high"} for i in fis], "links": []}
+        tracks = [mk(0, [0]), mk(1, [2]), mk(2, [4])]
+        calls = []
+
+        def fake(cfg, frames, a, b, vc):
+            calls.append((a["uid"], b["uid"]))
+            if len(calls) == 1:
+                raise RuntimeError("HTTP 400 data_inspection_failed")
+            return {"same": True, "confidence": "high", "reason": "ok"}
+
+        with mock.patch.object(llm_v2, "_reid_tracklets", side_effect=fake):
+            out, merges = stitch_tracklets({"model": "fake"}, [str(i) for i in range(5)], tracks)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertGreaterEqual(merges, 1)
+
 class TestAskJsonRetry(unittest.TestCase):
     def test_bad_json_is_retried_once(self):
         calls = []
