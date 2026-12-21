@@ -4987,7 +4987,9 @@ class App:
                 card.pack(fill="x", pady=px(6))
                 kind = item.get("kind")
                 reasons = "、".join(str(x) for x in (item.get("reasons") or []))
-                tk.Label(card, text=f"轨迹 {item.get('track_id')} · {reasons}",
+                title = (f"物料 {item.get('name')} · 本体校验" if kind == "ontology"
+                         else f"轨迹 {item.get('track_id')}")
+                tk.Label(card, text=f"{title} · {reasons}",
                          bg=FIELD, fg=YELLOW, font=FONT_B, anchor="w",
                          wraplength=px(660), justify="left").pack(
                     fill="x", padx=px(10), pady=(px(8), px(4)))
@@ -5028,6 +5030,11 @@ class App:
                               style="Small.TButton").pack(side="left", padx=(px(6), 0))
                     self._btn(btns, "不确定", lambda it=item: conclude(res, it, "ignore"),
                               style="Small.TButton").pack(side="left", padx=(px(6), 0))
+                elif kind == "ontology":
+                    btns = tk.Frame(card, bg=FIELD)
+                    btns.pack(fill="x", padx=px(10), pady=px(8))
+                    self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),
+                              style="Small.TButton").pack(side="left")
                 elif kind == "failed_frame":
                     tk.Label(card, text=f"帧 {item.get('frame')} 找框失败，需人工补标",
                              bg=FIELD, fg=DIM, font=FONT_S, anchor="w").pack(

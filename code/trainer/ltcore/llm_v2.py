@@ -1153,6 +1153,41 @@ def _run_pool(jobs, fn, w, cancel, progress=None, on_log=None, log_every=10, lab
     return out
 
 
+# 偶然属性词（本体论规范：颜色/方位/绝对尺寸不得用于命名）；程序化校验只记复核，不自动改名
+ONTOLOGY_ACCIDENTAL_WORDS = ("红", "橙", "黄", "绿", "青", "蓝", "紫", "白", "黑", "灰", "棕", "褐", "粉",
+                             "左", "右", "上", "下", "厘米", "毫米", "cm", "mm")
+ONTOLOGY_LABEL_CONTENT_WORDS = ("叉号", "对勾", "箭头", "字母", "文字", "数字", "条码", "二维码", "图案")
+
+
+def validate_ontology(names, desc, meta, baseline=()):
+    """程序化本体校验（仅新增类；基线类为用户/历史认可，不重复挑刺）。
+
+    检查：名称长度 2~10、名称含偶然属性词、标签载体未按承载内容命名、本质属性五元组全空。
+    返回 [{"name", "issues":[…]}]，供复核队列展示，不自动改名。
+    """
+    base = set(baseline or ())
+    out = []
+    for n in names:
+        if n in base:
+            continue
+        issues = []
+        if not 2 <= len(n) <= 10:
+            issues.append("名称长度不在2~10字")
+        hit = [w for w in ONTOLOGY_ACCIDENTAL_WORDS if w in n]
+        if hit:
+            issues.append("名称含偶然属性词：" + "/".join(hit))
+        mt = meta.get(n) or {}
+        blob = n + str(desc.get(n, "") or "") + str(mt.get("structure", "") or "")
+        if "标签" in n and any(t in blob for t in ("标签", "贴纸", "标牌")):
+            if not any(t in n for t in ONTOLOGY_LABEL_CONTENT_WORDS):
+                issues.append("标签类未按承载内容命名")
+        if not any(str(mt.get(k, "") or "").strip() for k in ONTOLOGY_FIELDS):
+            issues.append("本质属性五元组全空")
+        if issues:
+            out.append({"name": n, "issues": issues})
+    return out
+
+
 def archive_manual_crops(project_root, img_path, entries):
     """手工补框保存时切图存档：crops/manual_<图名>_<序号>.jpg；该类缺参考图时补 material_refs。
 
@@ -1454,6 +1489,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     name_set = set(class_names)
     if on_log:
         on_log("词典：%d 类（候选 %d 个）" % (len(class_names), len(candidates)))
+    onto_issues = validate_ontology(class_names, cdesc, cmeta, existing_classes or [])
+    if on_log and onto_issues:
+        on_log("本体校验：%d 个新增类有问题，记复核（不自动改名）" % len(onto_issues))
 
     # ---------------- 7) 逐轨迹闭集定类 ----------------
     if progress is not None:
@@ -1574,6 +1612,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                 or i in fallback):
             zoom_jobs.append(i)
     zoom_labels = {}
+    zoom_err = {}
     if zoom_jobs:
         if on_log:
             on_log("zoom 精看：%d 条低置信/兜底轨迹，自主放大读标（每视图≤%d 轮）…"
@@ -1589,8 +1628,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                 try:
                     res = _llm._focus_one(cfg, im, _padded_rect(v["box"], 0.05),
                                           aspect=v["box"][2] / max(v["box"][3], 1e-6),
-                                          retries=0, max_zooms=ZOOM_MAX_ROUNDS)
-                except Exception:
+                                          retries=1, max_zooms=ZOOM_MAX_ROUNDS)
+                except Exception as e:
+                    zoom_err[i] = str(e)[:120]
                     continue
                 cand = str(res.get("name") or "").strip()
                 cls = cand if cand in name_set else (alias_map.get(cand) or "")
@@ -1603,7 +1643,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         for i in zoom_jobs:
             reads = zoom_res.get(i)
             if not isinstance(reads, list) or not reads:
-                all_tracks[i]["review"].append("zoom 精看失败")
+                all_tracks[i]["review"].append("zoom 精看失败：" + zoom_err.get(i, "原因未记录"))
                 continue
             labs = [t for _c, t in reads if t]
             lab = labs[0] if labs and len(set(labs)) == 1 else ""
@@ -1661,6 +1701,10 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     for nm in failed_frames:
         review.append({"track_id": None, "kind": "failed_frame", "frame": nm,
                        "reasons": ["找框失败，需人工补标"], "views": []})
+    # 本体程序化校验问题 → 复核条目（人工决定是否改名/补属性）
+    for oi in onto_issues:
+        review.append({"track_id": None, "kind": "ontology", "name": oi["name"],
+                       "reasons": oi["issues"], "views": []})
     # 冲突/低置信对 → 复核条目（带双方裁剪与结论，供人工抽检界面并排展示）
     id_to_track = {tr["track_id"]: tr for tr in all_tracks}
     for rp in review_pairs:

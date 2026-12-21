@@ -806,6 +806,17 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertFalse(any(r.startswith("zoom 读标") for r in tr["review"]))
         self.assertNotIn("标签：", res["desc"]["测试蓝盒"])
 
+    def test_zoom_failure_reason_recorded(self):
+        frames = self._make_seq(2, sub="vid_zoom_fail")
+        def boom(cfg, im, rect, **kw):
+            raise RuntimeError("HTTP 400 data_inspection_failed")
+        with _patch_llm(self._zoom_base_fake()), _no_reid(), \
+                mock.patch.object(llm_v2._llm, "_focus_one", boom):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        tr = res["tracks"][0]
+        self.assertTrue(any(r.startswith("zoom 精看失败：") for r in tr["review"]))
+
     def test_gap_check_adds_gap_member_into_track(self):
         frames = self._make_seq(4, sub="vid_gap")
         gap_calls = []
@@ -984,6 +995,35 @@ class TestArchiveManualCrops(unittest.TestCase):
 
     def test_no_project_root_is_noop(self):
         self.assertEqual(llm_v2.archive_manual_crops(None, self.img, [("甲", BOX_A)]), (0, 0))
+
+
+class TestValidateOntology(unittest.TestCase):
+    def test_flags_accidental_color_length_and_empty_meta(self):
+        issues = llm_v2.validate_ontology(
+            ["白色泡沫衬垫", "盒", "正常纸箱"],
+            {"正常纸箱": "瓦楞纸箱"},
+            {"正常纸箱": {"kind": "箱"}},
+            baseline=[])
+        by = {d["name"]: d["issues"] for d in issues}
+        self.assertIn("白色泡沫衬垫", by)
+        self.assertTrue(any("偶然属性词" in i for i in by["白色泡沫衬垫"]))
+        self.assertIn("盒", by)
+        self.assertTrue(any("长度" in i for i in by["盒"]))
+        self.assertTrue(any("全空" in i for i in by["盒"]))
+        self.assertNotIn("正常纸箱", by)
+
+    def test_baseline_classes_skipped(self):
+        self.assertEqual(llm_v2.validate_ontology(["白色泡沫衬垫"], {}, {},
+                                                  baseline=["白色泡沫衬垫"]), [])
+
+    def test_label_carrier_must_name_by_content(self):
+        issues = llm_v2.validate_ontology(
+            ["圆形标签", "叉号标签"], {},
+            {"叉号标签": {"kind": "标签"}}, baseline=[])
+        by = {d["name"]: d["issues"] for d in issues}
+        self.assertIn("圆形标签", by)
+        self.assertTrue(any("承载内容" in i for i in by["圆形标签"]))
+        self.assertNotIn("叉号标签", by)
 
 
 if __name__ == "__main__":
