@@ -1,33 +1,47 @@
-"""大模型标注流程 v2（PRD §10）。
+"""大模型标注流程 v2（智能抽帧 + ReID 粗筛 + 大模型仲裁 方案）。
 
-主线：全帧只读一次找框（无类别）→ 相邻帧几何短轨 → 全序列短轨拼接（LLM 重认）
-→ 缺口定向补查 → 全项目词典 → 逐轨迹闭集定类 → 复核标记。
+主线：全帧只读一次找框（无类别）→ 相邻帧几何短轨 → ReID 外观指纹粗筛 + 置信度分流
+（高相似自动合并 / 中相似送大模型仲裁 / 低相似保留）→ 大模型批量仲裁 → 缺口定向补查
+→ 全项目词典 → 逐轨迹闭集定类 → 人工抽检（只处理冲突/低置信）→ 数据回流权重。
 
 本模块不依赖 Tk，也不直接写数据库；由 label_trainer.py 的批量入口调用并负责落库。
 """
 from __future__ import annotations
 
 import hashlib
-import json
 import math
-import re
+import shutil
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
+from . import llm as _llm
 from .config import MAX_WORKERS, ONTOLOGY_FIELDS
+from .paths import safe_dir_name
 from .keyframes import split_images_by_source
 from .llm import (_ahash, _crop_rect, _crop_sharpness, _hash_dist, _iou,
                   _padded_rect, extract_json, image_data_url, llm_chat)
 
 V2_SYSTEM = "你是严谨的视觉标注引擎，只输出合法 JSON，不要解释或 Markdown。"
 
-# 相邻帧几何续接允许跨过的最大空帧数（短缺口）。更长缺口由“短轨拼接”处理。
+# 相邻帧几何续接允许跨过的最大空帧数（短缺口）。更长缺口由“置信度分流 + 仲裁”处理。
 GEOM_GAP_FRAMES = 2
 MAX_VIEWS = 3
+
+# ---- 置信度分流 / 仲裁参数（方案关键参数速查表） ----
+HIGH_CONF = 0.85      # ReID 余弦相似度 ≥ 此值：高置信，自动合并
+LOW_CONF = 0.60       # ReID 余弦相似度 < 此值：低置信，不合并（几何强相容才送人工）
+VLM_CONF = 0.80       # 大模型仲裁 confidence ≥ 此值且判同一：自动通过
+VLM_BATCH = 4         # 大模型每批处理的对数
+VLM_TEMP = 0.1        # 仲裁低温度，保证输出稳定
+MAX_ARB_PAIRS = 120   # 单序列仲裁预算上限：超出只仲裁相似度最高的这些对，其余按独立轨迹处理
+MAX_GAP_CHECKS = 200  # 缺口补查预算上限：超出只查前这些帧，避免碎片轨迹触发大量串行补查
+# 数据回流质量权重（人工最可信，大模型次之，ReID 自动量大但权重低）
+FEEDBACK_WEIGHTS = {"human": 1.0, "vlm": 0.7, "auto": 0.3}
 
 DETECT_PROMPT = (
     "你是目标检测标注员。请找出图中所有可独立计数的标注目标（物料/实体物品），只输出检测框，不要命名或分类。\n"
@@ -39,10 +53,13 @@ DETECT_PROMPT = (
     "2. 不要框大片背景、非目标的固定结构表面、设备光源、阴影、反光或残影。\n"
     "3. 部分可见的物体也按可见部分框出；不要因为颜色深、尺寸小或被遮挡就忽略。\n"
     "4. 同一个物体不要重复输出多个框。\n"
-    "5. box 用 0~1000 的归一化整数坐标 [x1,y1,x2,y2]（左上到右下）。\n"
+    "5. 隔间/容器底部的泡沫、珍珠棉、纸垫等衬垫也是独立目标，单独成框；"
+    "即使颜色与背景相近、被产品部分压住，也要框出可见部分。\n"
+    "6. box 用 0~1000 的归一化整数坐标 [x1,y1,x2,y2]（左上到右下）。\n"
     "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\"}]}；"
     "没有目标输出 {\"objects\":[]}。confidence 只表示你对“这是一个独立物体”的把握。"
 )
+
 
 def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None):
     """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）。"""
@@ -66,11 +83,24 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
             + "\n只框属于以上类别的独立物体；不属于以上类别的（人员衣物、家具、场景设施等）不要框。")
 
 
+DETECT_MISS_PROMPT = (
+    "图中红框是已标注的目标。请检查还有哪些独立存在的实体物品没有被框到。\n"
+    "范围：零部件、工具、电子设备、线缆、日用品，以及包装辅材（纸包包裹、纸板、折叠纸板、泡沫、珍珠棉、"
+    "衬垫、气泡膜、塑料袋、护角、纸袋等）；纸箱里的包装辅材与隔间底部的衬垫也算目标。\n"
+    "不算：人体/衣物、家具、桌面/地面/墙面等固定结构、灯光/阴影/反光。\n"
+    "只输出漏掉的目标，每个独立目标一个框，框紧贴可见轮廓；并排/堆叠的多个物体分别成框；已框过的不要重复输出。\n"
+    "box 用 0~1000 归一化整数坐标 [x1,y1,x2,y2]（相对原图）。\n"
+    "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\"}]}；"
+    "没有遗漏输出 {\"objects\":[]}。"
+)
+
 DESCRIBE_PROMPT = (
     "下面是一个目标物体同一实例在若干帧的裁剪图。请为它确定一个候选类别名，并描述它的本质属性。\n"
-    "先判断裁剪主体是不是标注目标：必须是独立存在的实体物料。"
-    "若主体是人体/身体部位、衣物鞋帽等穿戴物、门窗/桌面/墙面等场景结构、家具设施、灯光/阴影/反光，"
-    "或严重模糊、遮挡看不清，则 usable 填 false，name 留空，直接输出 JSON，不要命名。\n"
+    "先判断裁剪主体是不是标注目标：独立存在的实体物料，包括产品/零部件/工具/电子设备/线缆/日用品，"
+    "以及包装辅材（纸包包裹、纸板/折叠纸板、泡沫/珍珠棉/衬垫、护角、塑料袋、纸袋等）。"
+    "包装辅材是标注目标，usable 填 true 正常命名，不得当作背景或场景结构。\n"
+    "只有主体是人体/身体部位、衣物鞋帽等穿戴物、门窗/桌面/墙面等固定结构、家具设施、灯光/阴影/反光，"
+    "或严重模糊、遮挡看不清时，才 usable 填 false，name 留空，直接输出 JSON，不要命名。\n"
     "要求：\n"
     "1. 名称 2~10 个汉字（可含字母数字），格式为[最显著且稳定的区分特征]+[品类词]。"
     "必须有区分度，不能只用笼统词。\n"
@@ -82,7 +112,7 @@ DESCRIBE_PROMPT = (
     "4. 看不清的属性留空，不猜。标签/小字只有在图中能辨认时才写。\n"
     "5. 只输出 JSON：{\"usable\":true,\"name\":\"类别名\",\"desc\":\"一句话补充\","
     "\"meta\":{\"kind\":\"\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
-    "\"distinguish\":\"与相似类别的区别\"}" 
+    "\"distinguish\":\"与相似类别的区别\"}"
 )
 
 LEXICON_PROMPT = (
@@ -96,7 +126,7 @@ LEXICON_PROMPT = (
     "4. 下面的“已有类别”必须原样保留其名称和定义：不得改名、不得删除、不得合并；候选若明显属于它，"
     "把候选名列入它的 aliases。\n"
     "5. 只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"definition\":\"本质定义\","
-    "\"aliases\":[\"别名\"],\"confusing\":\"与易混类的区别\"}]}" 
+    "\"aliases\":[\"别名\"],\"confusing\":\"与易混类的区别\"}]}"
 )
 
 CLASSIFY_PROMPT = (
@@ -104,17 +134,37 @@ CLASSIFY_PROMPT = (
     "再下面给你同一个目标物体在 1~3 个帧的裁剪图。请从词典中选出最匹配的唯一类别。\n"
     "要求：必须且只能从词典中选一个 name，逐字原样输出；按本质属性匹配，"
     "不能因为颜色、大小、位置、姿态、数量等偶然差异选错；如果确实都不属于，class 留空并在 reason 说明。\n"
-    "如果裁剪主体是人体部位、衣物鞋帽、场景结构、家具或背景，或者看不清，class 留空并在 reason 说明。\n"
-    "只输出 JSON：{\"class\":\"词典中的规范名或空字符串\",\"confidence\":\"high|low\",\"reason\":\"...\"}" 
+    "包装辅材（纸包包裹、纸板、泡沫/珍珠棉/衬垫、护角、塑料袋等）属于目标，按词典中最匹配的类选择，"
+    "不得因是包装而留空。\n"
+    "如果裁剪主体是人体部位、衣物鞋帽、门窗/桌面/墙面等固定结构、家具或背景，或者看不清，class 留空并在 reason 说明。\n"
+    "只输出 JSON：{\"class\":\"词典中的规范名或空字符串\",\"confidence\":\"high|low\",\"reason\":\"...\"}"
 )
 
-REID_PROMPT = (
-    "前 {na} 张图是轨迹 A 的最佳裁剪；后 {nb} 张图是候选轨迹 B 的裁剪。"
-    "它们都来自同一序列。请判断这两组是否同一件物理对象。\n"
-    "只依据个体身份的稳定特征（部件、结构、标签/文字、纹路、污损等）；"
-    "同一种类或外形相似不等于同一件物体。只回答 JSON：\n"
-    "{\"same\":true|false,\"confidence\":\"high|medium|low\",\"reason\":\"...\"}\n"
-    "无法确认时 same 填 false。"
+# 视觉复核：低置信/兜底/单视图采纳的定类，用该类参考图做同类确认（图像证据，不靠描述猜）
+CLASS_CONFIRM_PROMPT = (
+    "第 1 张图是待定类轨迹的裁剪，第 2 张是词典中物料类「{name}」的参考图。"
+    "请判断是否同一种物料：按本质属性（品类/材质/形态/结构/用途）匹配，"
+    "允许颜色/大小/姿态/遮挡等个体差异；本质属性明确不同则不同类。\n"
+    "只输出 JSON：{\"same_kind\":true|false,\"reason\":\"...\"}"
+)
+
+# 大模型仲裁（模块4）：单对，结构化属性 + 是否同一 + 数值置信度
+ARBITRATE_PROMPT = (
+    "你是物料重识别专家。第 1 张图是轨迹 A 的最佳裁剪，第 2 张图是轨迹 B 的裁剪，来自同一序列。"
+    "请判断这两组是否同一件物理物体。\n"
+    "只依据个体身份的稳定特征（部件、结构、标签/文字、纹路、磨损、封装方式）；"
+    "同一种类或外形相似不等于同一件物体。无法确认时 is_same 填 false 并给低 confidence。\n"
+    "只输出 JSON：{\"is_same\":true|false,\"confidence\":0.0~1.0,\"reason\":\"判断理由\"}"
+)
+
+# 大模型仲裁批量（每批 VLM_BATCH 对，每对 2 张：第 1 张 A、第 2 张 B）
+ARBITRATE_BATCH_PROMPT = (
+    "你是物料重识别专家。下面按顺序给出 {n} 对物料裁剪图（每对 2 张：第 1 张是轨迹 A，第 2 张是轨迹 B），"
+    "均来自同一序列。请逐对判断是否同一件物理物体。\n"
+    "只依据个体身份的稳定特征（部件、结构、标签/文字、纹路、磨损、封装方式）；"
+    "同一种类或外形相似不等于同一件物体。无法确认时 is_same 填 false 并给低 confidence。\n"
+    "只输出 JSON：{{\"results\":[{{\"pair\":1,\"is_same\":true|false,\"confidence\":0.0~1.0,"
+    "\"reason\":\"判断理由\"}}]}}，results 长度必须等于 {n}，pair 从 1 开始按输入顺序。"
 )
 
 GAP_CHECK_PROMPT = (
@@ -133,7 +183,7 @@ def _is_content_audit_error(err):
     return "data_inspection_failed" in s or "inappropriate content" in s
 
 
-def _ask_json(cfg, prompt, images, timeout=120):
+def _ask_json(cfg, prompt, images, timeout=120, temperature=None):
     """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮）。"""
     content = []
     for im in images:
@@ -147,7 +197,7 @@ def _ask_json(cfg, prompt, images, timeout=120):
     audit_retries = 0
     while parse_attempts < 3:
         try:
-            text = llm_chat(cfg, msgs, timeout=timeout)
+            text = llm_chat(cfg, msgs, timeout=timeout, temperature=temperature)
         except Exception as e:
             # 云服务图片内容审核偶发误判：等待后原样再次提交，不能一次 400 就当失败。
             if _is_content_audit_error(e) and audit_retries < 2:
@@ -174,14 +224,18 @@ def _ask_json(cfg, prompt, images, timeout=120):
 
 
 def _norm_xywh_from_xyxy(vals, im_w=None, im_h=None):
-    """接受 0~1000 / 0~1 / 原图像素坐标的 xyxy，统一成归一化 x,y,w,h。"""
+    """接受 0~1000 / 0~1 / 原图像素坐标的 xyxy，统一成归一化 x,y,w,h。
+
+    提示词约定模型输出 0~1000 归一化整数：mx 在 (1.5, 1000] 一律按 /1000；
+    mx>1000 才视为原图像素（必须给 im_w/im_h 才能换算，否则无法判定，按 /1000 兜底再 clamp）。
+    """
     try:
         x1, y1, x2, y2 = [float(v) for v in vals[:4]]
     except Exception:
         return None
     mx = max(x1, y1, x2, y2)
     if mx > 1.5:
-        if im_w and im_h and mx > 1000.0:
+        if mx > 1000.0 and im_w and im_h:
             x1, x2 = x1 / float(im_w), x2 / float(im_w)
             y1, y2 = y1 / float(im_h), y2 / float(im_h)
         else:
@@ -217,7 +271,6 @@ def _parse_detections(obj, im_w, im_h):
             conf = "high" if conf in ("medium", "mid", "normal") else "low"
         out.append({"box": box, "confidence": conf})
     # 只清理同一次输出内部几乎完全重叠的重复框（不跨两次读取做并集）。
-    # 注意：真实数据里不同物料的两框可能互相包含（前后层叠），不能一律按包含去重。
     keep = []
     for d in out:
         if any(_iou(d["box"], k["box"]) >= 0.85 for k in keep):
@@ -226,15 +279,35 @@ def _parse_detections(obj, im_w, im_h):
     return keep
 
 
+def _draw_detect_boxes(im, dets):
+    d = ImageDraw.Draw(im)
+    W, H = im.size
+    for b in dets:
+        x, y, w, h = b["box"]
+        d.rectangle([x * W, y * H, (x + w) * W, (y + h) * H], outline=(255, 0, 0), width=3)
+    return im
+
+
 def _detect_frame_once(cfg, path, prompt=None):
-    im = Image.open(path).convert("RGB")
+    with Image.open(path) as src:
+        im = src.convert("RGB")
     obj = _ask_json(cfg, prompt or DETECT_PROMPT, [im])
-    return _parse_detections(obj, im.width, im.height)
+    dets = _parse_detections(obj, im.width, im.height)
+    # 二次补漏：画上一遍的框问遗漏，交叉去重后合并；补漏失败保留一遍结果。
+    try:
+        obj2 = _ask_json(cfg, DETECT_MISS_PROMPT, [_draw_detect_boxes(im.copy(), dets)])
+        for d in _parse_detections(obj2, im.width, im.height):
+            if not any(_iou(d["box"], k["box"]) >= 0.85 for k in dets):
+                dets.append(d)
+    except Exception:
+        pass
+    return dets
 
 
 def _v2_detect_sig(path, cfg, prompt=None):
     st = Path(path).stat()
-    raw = "%s|%s|%s|%d|%d" % (prompt or DETECT_PROMPT, cfg.get("model", ""), cfg.get("base_url", ""),
+    raw = "%s|%s|%s|%s|%d|%d" % (prompt or DETECT_PROMPT, DETECT_MISS_PROMPT,
+                                 cfg.get("model", ""), cfg.get("base_url", ""),
                                  st.st_size, st.st_mtime_ns)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -245,7 +318,6 @@ def _bbox_center(b):
 
 def _bbox_area(b):
     return max(1e-12, float(b[2]) * float(b[3]))
-
 
 
 def _geom_score(pred, cand):
@@ -268,11 +340,13 @@ def _geom_score(pred, cand):
 
 
 def _predict_box(tr, t):
-    """按最后位置 + 匀速速度外推 t 帧的框（归一化 x,y,w,h）。"""
+    """按最后位置 + 匀速速度外推 t 帧的框（归一化 x,y,w,h，clamp 到画面内）。"""
     b = tr["last_box"]
     dt = max(0, t - tr["last_t"])
     vx, vy = tr.get("vel", (0.0, 0.0))
-    return [max(0.0, b[0] + vx * dt), max(0.0, b[1] + vy * dt), b[2], b[3]]
+    x = max(0.0, min(1.0 - b[2], b[0] + vx * dt))
+    y = max(0.0, min(1.0 - b[3], b[1] + vy * dt))
+    return [x, y, b[2], b[3]]
 
 
 def _hungarian_pairs(scores):
@@ -303,7 +377,7 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
 
     frame_dets: list[list[{box,confidence}]] 按序列帧序。
     返回 track 列表，每条 {uid,members:[{fi,box,confidence}],start,end...}。
-    匹配不看类名。几何歧义（最佳与次佳接近）不做匹配，留给后面的 LLM 短轨重认。
+    匹配不看类名。几何歧义（最佳与次佳接近）不做匹配，留给后面的置信度分流/仲裁。
     """
     tracks = []
     next_uid = 0
@@ -331,7 +405,7 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
                 if s is not None:
                     scores[ii][j] = s
         pairs = _hungarian_pairs(scores)
-        # 几何歧义：该轨迹有另一个分数接近的候选框 → 此次不配，交给短轨重认
+        # 几何歧义：该轨迹有另一个分数接近的候选框 → 此次不配，交给分流/仲裁
         ambig = set()
         for ii, j in pairs:
             row = scores[ii]
@@ -368,12 +442,37 @@ def _median_area(tr):
     return a[len(a) // 2] if a else 1e-12
 
 
-def select_views(frames, tr, max_views=MAX_VIEWS):
+# ---------- 图像缓存（避免同一帧反复开图裁剪） ----------
+
+_IMG_CACHE_CAP = 64
+
+
+def _open_image(path, cache=None):
+    """开图并转 RGB；带一个有界缓存（cache 为 dict 时复用，超过上限清最旧）。"""
+    key = str(path)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        # with 上下文确保读完即关文件句柄（缓存只持有像素数据，不占文件，避免 Windows 删图被锁）
+        with Image.open(path) as src:
+            im = src.convert("RGB")
+    except Exception:
+        return None
+    if cache is not None:
+        if len(cache) >= _IMG_CACHE_CAP:
+            cache.clear()
+        cache[key] = im
+    return im
+
+
+def select_views(frames, tr, max_views=MAX_VIEWS, img_cache=None):
     """挑 1~3 张最佳视角（清晰度 × 尺度；去近似重复）。返回 [{fi,box}]。"""
     cands = []
     for m in tr["members"]:
+        im = _open_image(frames[m["fi"]], img_cache)
+        if im is None:
+            continue
         try:
-            im = Image.open(frames[m["fi"]]).convert("RGB")
             crop = _crop_rect(im, _padded_rect(m["box"], 0.05))
             if crop.width < 8 or crop.height < 8:
                 continue
@@ -397,11 +496,13 @@ def select_views(frames, tr, max_views=MAX_VIEWS):
     return picked
 
 
-def _view_images(frames, specs):
+def _view_images(frames, specs, img_cache=None):
     out = []
     for sp in specs:
+        im = _open_image(frames[sp["fi"]], img_cache)
+        if im is None:
+            continue
         try:
-            im = Image.open(frames[sp["fi"]]).convert("RGB")
             crop = _crop_rect(im, _padded_rect(sp["box"], 0.05)).copy()
             if min(crop.size) < 320:
                 s = min(4.0, 320.0 / max(1, min(crop.size)))
@@ -409,34 +510,86 @@ def _view_images(frames, specs):
                                     max(1, int(round(crop.height * s)))), Image.LANCZOS)
             out.append(crop)
         except Exception:
-            pass
+            continue
     return out
 
 
-def _reid_tracklets(cfg, frames, a, b, views_cache):
-    """用最佳裁剪让 LLM 判断两条短轨是否同一物理对象。"""
-    va = views_cache.get(a["uid"])
-    vb = views_cache.get(b["uid"])
-    if va is None:
-        va = select_views(frames, a); views_cache[a["uid"]] = va
-    if vb is None:
-        vb = select_views(frames, b); views_cache[b["uid"]] = vb
-    ims = _view_images(frames, va) + _view_images(frames, vb)
-    if len(ims) < 2:
-        return {"same": False, "confidence": "low", "reason": "没有可用视图"}
-    prompt = REID_PROMPT.replace("{na}", str(len(va))).replace("{nb}", str(len(vb)))
-    obj = _ask_json(cfg, prompt, ims)
-    same = bool(obj.get("same"))
-    conf = str(obj.get("confidence") or "").lower()
-    return {"same": same and conf not in ("low", "uncertain"), "confidence": conf or "low",
-            "reason": str(obj.get("reason") or "")[:200]}
+# ---------- 模块2：ReID 外观指纹 ----------
+
+def _compute_track_embeddings(frames, tracks, img_cache=None, on_log=None):
+    """给每条短轨算外观指纹（成员框 YouTu ReID 768 维向量的均值，单位化）。
+
+    模型不可用返回 False（调用方退回几何/仲裁路径）；可用则把向量挂到 tr["emb"]。
+    按帧分组开图，每帧只开一次。
+    """
+    sess = _llm._reid_session()
+    if sess is None:
+        if on_log:
+            on_log("ReID 外观模型不可用，置信度分流退回几何 + 大模型仲裁路径")
+        return False
+    if on_log:
+        on_log("ReID 外观指纹：计算 %d 个框、%d 条轨迹…" % (
+            sum(len(tr["members"]) for tr in tracks), len(tracks)))
+    by_frame = defaultdict(list)
+    for tr in tracks:
+        for m in tr["members"]:
+            by_frame[m["fi"]].append((tr, m))
+    vecs = {tr["track_id"]: [] for tr in tracks}
+    t0 = time.time()
+    n = 0
+    for fi, items in by_frame.items():
+        im = _open_image(frames[fi], img_cache)
+        if im is None:
+            continue
+        for tr, m in items:
+            try:
+                v = _llm._reid_embed(im, m["box"], sess)
+                vecs[tr["track_id"]].append(v)
+                n += 1
+            except Exception:
+                continue
+    for tr in tracks:
+        vs = vecs.get(tr["track_id"]) or []
+        if vs:
+            e = np.mean(vs, axis=0)
+            tr["emb"] = e / (float(np.linalg.norm(e)) + 1e-9)
+    if on_log:
+        on_log("ReID 外观指纹：%d 个框，%d 条轨迹，用时 %.1fs（%s）"
+               % (n, len(tracks), time.time() - t0, _llm._REID_BACKEND))
+    return True
 
 
-def _reid_view_sig(frames, va, vb):
-    """给本次重认的图片/框取稳定签名，用作跨点击重认缓存键。"""
+def _cosine(a, b):
+    return float(np.dot(a, b))
+
+
+def has_reid_any(tracks):
+    return any("emb" in tr for tr in tracks)
+
+
+# ---------- 模块3：置信度分流 + 模块4：大模型仲裁 ----------
+
+def _parse_arbitrate(r):
+    """规整仲裁结果为 {is_same, confidence(0~1), reason}。"""
+    if not isinstance(r, dict):
+        return {"is_same": False, "confidence": 0.0, "reason": ""}
+    same = bool(r.get("is_same"))
+    c = r.get("confidence")
+    if isinstance(c, str):
+        c = {"high": 0.9, "medium": 0.6, "mid": 0.6, "normal": 0.6,
+             "low": 0.3, "uncertain": 0.2}.get(c.strip().lower(), 0.0)
+    try:
+        c = float(c)
+    except Exception:
+        c = 0.0
+    c = max(0.0, min(1.0, c))
+    return {"is_same": same, "confidence": c, "reason": str(r.get("reason") or "")[:200]}
+
+
+def _arb_view_sig(frames, va, vb):
+    """仲裁缓存键：参考视图的文件特征 + 框 + 提示词指纹。"""
     h = hashlib.sha1()
-    h.update(REID_PROMPT.encode("utf-8"))
-    h.update(("|%d|%d|" % (len(va), len(vb))).encode("utf-8"))
+    h.update(ARBITRATE_PROMPT.encode("utf-8"))
     for sp in list(va) + list(vb):
         try:
             p = Path(frames[sp["fi"]])
@@ -449,126 +602,352 @@ def _reid_view_sig(frames, va, vb):
     return h.hexdigest()[:24]
 
 
-def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, pid=None,
-                     progress=None):
-    """全序列短轨拼接：候选时间不重叠/面积相近 → LLM 重认 → union 合并。"""
-    tracks = list(tracks)
-    if len(tracks) < 2:
-        return tracks, 0
-    tried = set()
+def _vlm_arbitrate_one(cfg, va, vb, frames, img_cache=None):
+    """单对仲裁：A/B 各 1 张最佳裁剪 → 结构化是否同一 + 置信度。"""
+    ims = _view_images(frames, va, img_cache) + _view_images(frames, vb, img_cache)
+    if len(ims) < 2:
+        return {"is_same": False, "confidence": 0.0, "reason": "没有可用视图"}
+    obj = _ask_json(cfg, ARBITRATE_PROMPT, ims, temperature=VLM_TEMP)
+    return _parse_arbitrate(obj)
+
+
+def _vlm_arbitrate_batch(cfg, batch, frames, img_cache=None):
+    """一批（≤VLM_BATCH 对）仲裁：每对 2 张图打包一次请求。结果数不符则抛错退回逐对。"""
+    imgs = []
+    for _i, _p, va, vb, _sig in batch:
+        ia = _view_images(frames, va, img_cache)
+        ib = _view_images(frames, vb, img_cache)
+        if not ia or not ib:
+            raise ValueError("仲裁批量存在无视图候选")
+        imgs += ia[:1] + ib[:1]
+    prompt = ARBITRATE_BATCH_PROMPT.format(n=len(batch))
+    obj = _ask_json(cfg, prompt, imgs, temperature=VLM_TEMP)
+    results = obj.get("results") if isinstance(obj, dict) else None
+    if not isinstance(results, list) or len(results) != len(batch):
+        raise ValueError("仲裁批量结果数量不符（期望 %d）" % len(batch))
+    return [_parse_arbitrate(r) for r in results]
+
+
+def _vlm_arbitrate_pairs(cfg, pairs, by_id, frames, img_cache=None, on_log=None,
+                         cancel=None, cache=None, pid=None, progress=None):
+    """对中置信度候选对做批量仲裁；缓存复用、失败隔离、连续 3 次失败熔断。
+
+    pairs: [{a,b,sim,...}]（a/b 为 track_id）。返回与 pairs 等长的结果列表。
+    """
+    results = [None] * len(pairs)
     views_cache = {}
-    merges = 0
-    reid_cache_hits = 0
-    consecutive_failures = 0
-    if progress is not None:
-        progress.update({"total": max(1, len(tracks)), "done": 0,
-                         "detail": "短轨 %d 条，已试 0 对，合并 0 次" % len(tracks)})
-    while True:
+
+    def views_of(tid):
+        if tid not in views_cache:
+            views_cache[tid] = select_views(frames, by_id[tid], max_views=1, img_cache=img_cache)
+        return views_cache[tid]
+
+    pending = []
+    for i, p in enumerate(pairs):
         if cancel is not None and cancel.is_set():
             raise _Cancelled()
-        best = None
-        for ai, a in enumerate(tracks):
-            for bi, b in enumerate(tracks):
-                if ai == bi or b["start"] <= a["end"]:
-                    continue
-                if (a["uid"], b["uid"]) in tried:
-                    continue
-                aa, bb = _median_area(a), _median_area(b)
-                sim = min(aa, bb) / max(aa, bb)
-                if sim < 0.2:
-                    continue
-                gap = b["start"] - a["end"]
-                ac = _bbox_center(a["members"][-1]["box"])
-                bc = _bbox_center(b["members"][0]["box"])
-                nd = math.hypot(ac[0] - bc[0], ac[1] - bc[1]) / max(math.sqrt(max(aa, bb)), 1e-6)
-                score = 0.55 * sim + 0.30 / (1.0 + gap) + 0.15 * max(0.0, 1.0 - nd)
-                if best is None or score > best[0]:
-                    best = (score, ai, bi)
-        if best is None:
-            break
-        _, ai, bi = best
-        a, b = tracks[ai], tracks[bi]
-        tried.add((a["uid"], b["uid"]))
-        if progress is not None:
-            progress.update({"done": len(tried),
-                             "detail": "重认已试 %d 对，合并 %d 次" % (len(tried), merges)})
-        res = None
-        reid_sig = None
-        if cache is not None and pid:
+        va, vb = views_of(p["a"]), views_of(p["b"])
+        if not va or not vb:
+            results[i] = {"is_same": False, "confidence": 0.0, "reason": "没有可用视图"}
+            continue
+        sig = _arb_view_sig(frames, va, vb)
+        hit = None
+        if cache is not None and pid and sig:
             try:
-                va = views_cache.get(a["uid"])
-                if va is None:
-                    va = select_views(frames, a); views_cache[a["uid"]] = va
-                vb = views_cache.get(b["uid"])
-                if vb is None:
-                    vb = select_views(frames, b); views_cache[b["uid"]] = vb
-                reid_sig = _reid_view_sig(frames, va, vb)
-                if reid_sig:
-                    hit = cache.inv_cache_get(pid, "v2reid:" + reid_sig, "reid-v1")
-                    if (hit is not None and isinstance(hit[2], dict)
-                            and isinstance(hit[2].get("result"), dict)):
-                        res = hit[2]["result"]; reid_cache_hits += 1
+                h = cache.inv_cache_get(pid, "v2arb:" + sig, "arb-v1")
+                if h is not None and isinstance(h[2], dict) and isinstance(h[2].get("result"), dict):
+                    hit = h[2]["result"]
             except Exception:
-                res = None
-        if res is None:
-            try:
-                res = _reid_tracklets(cfg, frames, a, b, views_cache)
-            except Exception as e:
-                # 单对重认失败（如云端内容审核 HTTP 400）不能把整批任务炸掉：
-                # 跳过这一对、保留两条短轨，并标待复核；其余候选继续。
-                msg = str(e)
-                reason = ("重认被服务内容审核拒绝" if "data_inspection_failed" in msg
-                          else "重认请求失败")
-                for tt in (a, b):
-                    tt.setdefault("review", []).append(reason + "，未合并")
-                consecutive_failures += 1
-                if consecutive_failures >= 3:
-                    # 连续失败多半是代理/网络断开或审核持续拦截，不能把成百上千个候选
-                    # 都等一遍才发现。停下这一轮，已问过的结果留在缓存，点击可继续。
-                    raise RuntimeError(
-                        "连续 3 次轨迹重认失败，已停止本轮（进度已保存，可再次点击批量标注继续）："
-                        + reason + "：" + msg[:200]) from e
-                if on_log:
-                    on_log("轨迹重认失败，跳过该候选（%s）：%s" % (reason, msg[:240]))
-                continue
-            # 成功的重认结果本地留存；中断后再点，已问过的候选直接复用，不重头问。
-            if cache is not None and pid and reid_sig:
-                try:
-                    cache.inv_cache_put(pid, "v2reid:" + reid_sig, "reid-v1", [], {},
-                                        {"result": res})
-                except Exception:
-                    pass
-        consecutive_failures = 0
-        if res["same"]:
-            gap = b["start"] - a["end"]
-            a["members"] = sorted(a["members"] + b["members"], key=lambda m: m["fi"])
-            a["end"] = b["end"]; a["start"] = a["members"][0]["fi"]
-            a["last_t"] = a["members"][-1]["fi"]
-            a["last_box"] = list(a["members"][-1]["box"])
-            if len(a["members"]) >= 2:
-                m1, m2 = a["members"][-2], a["members"][-1]
-                ddt = m2["fi"] - m1["fi"]
-                if ddt > 0:
-                    c1, c2 = _bbox_center(m1["box"]), _bbox_center(m2["box"])
-                    a["vel"] = ((c2[0] - c1[0]) / ddt, (c2[1] - c1[1]) / ddt)
-            a["links"].append({"to": b["uid"], "gap": gap, "evidence": res.get("reason", "")})
-            views_cache.pop(a["uid"], None)
-            tracks.pop(bi)
-            merges += 1
-            if progress is not None:
-                progress.update({"merges": merges, "done": len(tried),
-                                 "detail": "重认已试 %d 对，合并 %d 次" % (len(tried), merges)})
-            if on_log:
-                on_log("轨迹重认通过：两条短轨合并为同一 track（缺口 %d 帧）" % gap)
-        elif (res.get("confidence") == "low"
-              or "没有可用视图" in str(res.get("reason", ""))):
-            a.setdefault("review", []).append("短轨重认不确定")
-            b.setdefault("review", []).append("短轨重认不确定")
-    tracks.sort(key=lambda t: (t["start"], t["end"]))
-    if reid_cache_hits and on_log:
-        on_log("轨迹重认缓存命中 %d 次（上次进度复用）" % reid_cache_hits)
-    return tracks, merges
+                hit = None
+        if hit is not None:
+            results[i] = _parse_arbitrate(hit)
+        else:
+            pending.append((i, p, va, vb, sig))
 
+    def _store(i, sig, r):
+        results[i] = r
+        if cache is not None and pid and sig and "error" not in r:
+            try:
+                cache.inv_cache_put(pid, "v2arb:" + sig, "arb-v1", [], {}, {"result": r})
+            except Exception:
+                pass
+
+    consecutive_failures = 0
+    idx = 0
+    resolved = len(pairs) - len(pending)
+    if on_log:
+        on_log("大模型仲裁：%d 对（复用缓存 %d / 待仲裁 %d，每批 %d 对）…" % (
+            len(pairs), resolved, len(pending), VLM_BATCH))
+    while idx < len(pending):
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
+        batch = pending[idx:idx + VLM_BATCH]
+        idx += VLM_BATCH
+        try:
+            batch_res = _vlm_arbitrate_batch(cfg, batch, frames, img_cache)
+        except Exception as e:
+            batch_res = None
+            if on_log:
+                on_log("仲裁批量请求失败，退回逐对：%s" % str(e)[:200])
+        if batch_res is not None:
+            consecutive_failures = 0
+            for (i, p, va, vb, sig), r in zip(batch, batch_res):
+                _store(i, sig, r)
+                resolved += 1
+        else:
+            for i, p, va, vb, sig in batch:
+                if cancel is not None and cancel.is_set():
+                    raise _Cancelled()
+                try:
+                    r = _vlm_arbitrate_one(cfg, va, vb, frames, img_cache)
+                    consecutive_failures = 0
+                except Exception as e:
+                    r = {"is_same": False, "confidence": 0.0,
+                         "reason": "仲裁请求失败", "error": str(e)[:160]}
+                    consecutive_failures += 1
+                    if on_log:
+                        on_log("仲裁失败，跳过该候选：%s" % str(e)[:200])
+                    if consecutive_failures >= 3:
+                        raise RuntimeError(
+                            "连续 3 次轨迹仲裁失败，已停止本轮（进度已保存，可再次点击批量标注继续）："
+                            + str(e)[:200]) from e
+                _store(i, sig, r)
+                resolved += 1
+        if progress is not None:
+            progress["done"] = resolved
+            progress["detail"] = "仲裁已决 %d/%d 对" % (resolved, len(pairs))
+        if on_log:
+            on_log("仲裁进度：%d/%d 对已决（每批 %d 对）" % (resolved, len(pairs), VLM_BATCH))
+    return results
+
+
+def _pair_candidates(tracks, has_reid=False):
+    """每条轨迹只取最相似的一个相容匹配（文档模块3：max_sim_idx），避免全对组合爆炸。
+
+    相容 = 时间不重叠 + 面积相近。返回去重后的最佳匹配对 [{a,b,area,gap,nd,sim}]。
+    全对相似度仍 O(N²) 计算（点积很便宜），但每条轨迹只保留一个最佳匹配，候选数 ≤ 轨迹数。
+    """
+    areas = {t["track_id"]: _median_area(t) for t in tracks}
+    pair_info = {}
+    for i, a in enumerate(tracks):
+        aid = a["track_id"]; aa = areas[aid]
+        for b in tracks[i + 1:]:
+            bid = b["track_id"]; bb = areas[bid]
+            if not (b["start"] > a["end"] or a["start"] > b["end"]):
+                continue
+            area = min(aa, bb) / max(aa, bb)
+            if area < 0.2:
+                continue
+            x, y = (a, b) if a["start"] <= b["start"] else (b, a)
+            sim = None
+            if has_reid and "emb" in x and "emb" in y:
+                sim = _cosine(x["emb"], y["emb"])
+            gap = y["start"] - x["end"]
+            xc = _bbox_center(x["members"][-1]["box"])
+            yc = _bbox_center(y["members"][0]["box"])
+            nd = math.hypot(xc[0] - yc[0], xc[1] - yc[1]) / max(math.sqrt(max(aa, bb)), 1e-6)
+            pair_info[(x["track_id"], y["track_id"])] = {
+                "a": x["track_id"], "b": y["track_id"], "area": area,
+                "gap": gap, "nd": nd, "sim": sim}
+    # 每条轨迹保留得分最高的一个匹配（ReID 相似度优先；无 ReID 用几何相容度排序）
+    best_score, chosen = {}, {}
+    for key, p in pair_info.items():
+        score = p["sim"] if p["sim"] is not None else (p["area"] * 0.5 + max(0.0, 1.0 - p["nd"]) * 0.5)
+        for tid in key:
+            if tid not in best_score or score > best_score[tid]:
+                best_score[tid] = score; chosen[tid] = key
+    seen, out = set(), []
+    for tid, key in chosen.items():
+        if key in seen:
+            continue
+        seen.add(key); out.append(pair_info[key])
+    return out
+
+
+def route_and_merge_tracks(cfg, frames, tracks, on_log=None, cancel=None,
+                           cache=None, pid=None, progress=None, img_cache=None):
+    """模块3+4：ReID 粗筛分流 → 高相似自动合并 / 中相似批量仲裁 / 低相似保留。
+
+    返回 (合并后轨迹列表, 自动合并次数, 分流日志, 仲裁日志, 待人工复核的对列表)。
+    用 union-find 一次性处理候选对（按相似度优先），避免每合并一次全量重扫。
+    """
+    tracks = list(tracks)
+    if len(tracks) < 2:
+        return tracks, 0, [], [], []
+    by_id = {tr["track_id"]: tr for tr in tracks}
+    has_reid = _compute_track_embeddings(frames, tracks, img_cache, on_log)
+
+    cands = _pair_candidates(tracks, has_reid)
+    pairs = []
+    for c in cands:
+        sim = c.get("sim")
+        if sim is None:
+            c["route"] = "vlm"          # 无 ReID：几何相容候选直接送仲裁（精度优先）
+        elif sim >= HIGH_CONF:
+            c["route"] = "auto"
+        elif sim > LOW_CONF:
+            c["route"] = "vlm"
+        else:
+            # 低相似：外观明显不同。仅当几何强相容（外观与位置矛盾）才值得人工看一眼
+            c["route"] = "human" if (c["area"] >= 0.5 and c["nd"] <= 0.6) else "separate"
+        pairs.append(c)
+
+    # 仲裁预算上限：候选过多时只仲裁相似度最高的 MAX_ARB_PAIRS 对，其余按独立轨迹处理，
+    # 避免碎片化短轨触发成百上千次大模型调用把任务拖死。
+    vlm_pairs_all = [p for p in pairs if p["route"] == "vlm"]
+    if len(vlm_pairs_all) > MAX_ARB_PAIRS:
+        keep = set(id(p) for p in sorted(
+            vlm_pairs_all, key=lambda x: -(x["sim"] if x["sim"] is not None else 0.0))[:MAX_ARB_PAIRS])
+        for p in vlm_pairs_all:
+            if id(p) not in keep:
+                p["route"] = "separate"
+        if on_log:
+            on_log("仲裁候选 %d 对超预算，仅仲裁相似度最高的 %d 对，其余按独立轨迹处理"
+                   % (len(vlm_pairs_all), MAX_ARB_PAIRS))
+    if on_log:
+        on_log("置信度分流：候选 %d 对（自动 %d / 仲裁 %d / 人工 %d / 保留 %d）" % (
+            len(pairs),
+            sum(1 for p in pairs if p["route"] == "auto"),
+            sum(1 for p in pairs if p["route"] == "vlm"),
+            sum(1 for p in pairs if p["route"] == "human"),
+            sum(1 for p in pairs if p["route"] == "separate")))
+
+    if progress is not None:
+        progress.update({"total": max(1, len(pairs)), "done": 0,
+                         "detail": "候选 %d 对（自动 %d / 仲裁 %d / 人工 %d）" % (
+                             len(pairs),
+                             sum(1 for p in pairs if p["route"] == "auto"),
+                             sum(1 for p in pairs if p["route"] == "vlm"),
+                             sum(1 for p in pairs if p["route"] == "human"))})
+
+    parent = {tid: tid for tid in by_id}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def spans_overlap(t1, t2):
+        return not (t2["start"] > t1["end"] or t1["start"] > t2["end"])
+
+    def do_merge(a_id, b_id, evidence, route):
+        ra, rb = find(a_id), find(b_id)
+        if ra == rb:
+            return False
+        ta, tb = by_id[ra], by_id[rb]
+        if spans_overlap(ta, tb):
+            return False
+        gap = tb["start"] - ta["end"]
+        # 把 rb 并入 ra（保持 ra 的 track_id）
+        ta["members"] = sorted(ta["members"] + tb["members"], key=lambda m: m["fi"])
+        ta["start"] = ta["members"][0]["fi"]
+        ta["end"] = ta["members"][-1]["fi"]
+        ta["last_t"] = ta["members"][-1]["fi"]
+        ta["last_box"] = list(ta["members"][-1]["box"])
+        if len(ta["members"]) >= 2:
+            m1, m2 = ta["members"][-2], ta["members"][-1]
+            ddt = m2["fi"] - m1["fi"]
+            if ddt > 0:
+                c1, c2 = _bbox_center(m1["box"]), _bbox_center(m2["box"])
+                ta["vel"] = ((c2[0] - c1[0]) / ddt, (c2[1] - c1[1]) / ddt)
+        if "emb" in ta and "emb" in tb:
+            e = ta["emb"] * 0.7 + tb["emb"] * 0.3
+            ta["emb"] = e / (float(np.linalg.norm(e)) + 1e-9)
+        ta.setdefault("links", []).append(
+            {"to": tb["track_id"], "gap": gap, "evidence": evidence, "route": route})
+        parent[rb] = ra
+        return True
+
+    routing_log = []
+    arbitration_log = []
+    review_pairs = []
+    merges = 0
+    done = 0
+
+    def _tick():
+        nonlocal done
+        done += 1
+        if progress is not None:
+            progress["done"] = done
+
+    # 1) 高置信自动合并（按相似度降序）
+    auto_pairs = sorted([p for p in pairs if p["route"] == "auto"],
+                        key=lambda x: -(x["sim"] or 0.0))
+    for p in auto_pairs:
+        if cancel is not None and cancel.is_set():
+            raise _Cancelled()
+        ok = do_merge(p["a"], p["b"], "ReID 自动合并 sim=%.3f" % (p["sim"] or 0.0), "auto")
+        merges += 1 if ok else 0
+        routing_log.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
+                            "route": "auto", "merged": ok})
+        _tick()
+
+    # 2) 中置信批量仲裁
+    vlm_pairs = [p for p in pairs if p["route"] == "vlm"]
+    if vlm_pairs:
+        arb = _vlm_arbitrate_pairs(cfg, vlm_pairs, by_id, frames, img_cache, on_log,
+                                   cancel, cache, pid, progress=None)
+        for p, r in zip(vlm_pairs, arb):
+            if cancel is not None and cancel.is_set():
+                raise _Cancelled()
+            sim = p["sim"]
+            vlm_same = bool(r.get("is_same"))
+            conf = float(r.get("confidence") or 0.0)
+            # ReID  firm 倾向：sim>LOW_CONF 视为倾向同一（中置信区都属此）；
+            # 与 VLM 结论相反即冲突，交人工。无 ReID（sim=None）不构成冲突。
+            reid_lean_same = (sim is not None and sim > LOW_CONF)
+            conflict = (sim is not None) and (reid_lean_same != vlm_same)
+            merged = False
+            if vlm_same and conf >= VLM_CONF and not conflict:
+                merged = do_merge(p["a"], p["b"],
+                                  "仲裁同一 conf=%.2f" % conf, "vlm_auto")
+                merges += 1 if merged else 0
+            arbitration_log.append({"a": p["a"], "b": p["b"], "sim": sim,
+                                    "is_same": vlm_same, "confidence": conf,
+                                    "conflict": conflict, "merged": merged,
+                                    "reason": r.get("reason", "")})
+            routing_log.append({"a": p["a"], "b": p["b"], "sim": sim,
+                                "route": "vlm", "merged": merged})
+            if not merged:
+                kind = "conflict" if conflict else "low_conf"
+                review_pairs.append({
+                    "a": p["a"], "b": p["b"], "sim": sim, "route": "vlm",
+                    "kind": kind, "vlm_is_same": vlm_same, "vlm_confidence": conf,
+                    "vlm_reason": r.get("reason", ""), "conflict": conflict})
+                reason = ("ReID 与大模型结论冲突" if conflict else "大模型仲裁不确定")
+                for tid in (p["a"], p["b"]):
+                    by_id[tid].setdefault("review", []).append(reason)
+            _tick()
+
+    # 3) 低置信 / 保留
+    for p in pairs:
+        if p["route"] == "human":
+            review_pairs.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
+                                 "route": "human", "kind": "low_sim",
+                                 "vlm_is_same": None, "vlm_confidence": None,
+                                 "vlm_reason": "", "conflict": False})
+            for tid in (p["a"], p["b"]):
+                by_id[tid].setdefault("review", []).append("低相似度待人工")
+            routing_log.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
+                                "route": "human", "merged": False})
+            _tick()
+        elif p["route"] == "separate":
+            routing_log.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
+                                "route": "separate", "merged": False})
+            _tick()
+
+    out = [by_id[tid] for tid in parent if find(tid) == tid]
+    out.sort(key=lambda t: (t["start"], t["end"]))
+    if on_log:
+        na = sum(1 for r in routing_log if r["route"] == "auto" and r["merged"])
+        nv = sum(1 for r in routing_log if r["route"] == "vlm" and r["merged"])
+        on_log("置信度分流：候选 %d 对 → 自动合并 %d / 仲裁通过 %d / 待人工 %d"
+               % (len(pairs), na, nv, len(review_pairs)))
+    return out, merges, routing_log, arbitration_log, review_pairs
+
+
+# ---------- 缺口定向补查 ----------
 
 def _gap_check(cfg, frame_path, views, im_target=None):
     """缺口帧定向补查：给参考裁剪 + 缺口原图，问该物体是否可见/框在哪。"""
@@ -576,16 +955,18 @@ def _gap_check(cfg, frame_path, views, im_target=None):
         im_target = Image.open(frame_path).convert("RGB")
     ims = list(views) + [im_target]
     obj = _ask_json(cfg, GAP_CHECK_PROMPT.replace("{nr}", str(len(views))), ims)
-    if not obj.get("present"):
+    if isinstance(obj, list):  # 模型偶发返回数组：取首个 dict 元素，其余视为不可见
+        obj = obj[0] if obj and isinstance(obj[0], dict) else {}
+    if not isinstance(obj, dict) or not obj.get("present"):
         return None
     raw = obj.get("box") or obj.get("bbox")
     box = _norm_xywh_from_xyxy(raw, im_target.width, im_target.height) if raw else None
     if not box:
         return None
     conf = str(obj.get("confidence") or "high").lower()
-    if conf == "low":
+    if conf not in ("high", "medium", "mid", "normal"):
         return None
-    return {"box": box, "confidence": conf or "high"}
+    return {"box": box, "confidence": "high"}
 
 
 def _describe_candidate(cfg, views):
@@ -593,8 +974,8 @@ def _describe_candidate(cfg, views):
     usable = bool(obj.get("usable", True))
     name = str(obj.get("name") or "").strip()
     if not name:
-        # usable=false 时按提示词 name 会留空；要保留“非标注目标”的判定供上层剔除。
-        return {"name": "", "desc": "", "meta": {}, "distinguish": "", "usable": False} if not usable else None
+        # usable=false 或没给出名字：保留“非标注目标/不可用”判定供上层剔除并复核，不再无声跳过。
+        return {"name": "", "desc": "", "meta": {}, "distinguish": "", "usable": False}
     meta = obj.get("meta") if isinstance(obj.get("meta"), dict) else {}
     return {"name": name, "desc": str(obj.get("desc") or "")[:500],
             "meta": {k: str(meta.get(k, "") or "").strip() for k in ONTOLOGY_FIELDS},
@@ -642,7 +1023,6 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
                  "aliases": [], "confusing": ""} for n in names]
         return names, desc, meta, {n: n for n in names}, defs
 
-    # 候选列表带上定义供归并
     payload = []
     seen = set()
     for c in candidates:
@@ -662,7 +1042,6 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
     classes = obj.get("classes") if isinstance(obj, dict) else None
     if not isinstance(classes, list):
         classes = []
-    # 收集 LLM 结果；已有类名必须保留原来的名与顺序
     by_name = {}
     for cl in classes:
         if not isinstance(cl, dict):
@@ -678,7 +1057,6 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
     for n in existing_names:
         d = by_name.get(n) or {"name": n, "definition": _definition_of(
             existing_desc.get(n, ""), existing_meta.get(n)), "aliases": [], "confusing": ""}
-        # 已有类名不许丢失；definition 用已有的补全（LLM 若返回也可用但保留原义）
         if not d.get("definition"):
             d["definition"] = _definition_of(existing_desc.get(n, ""), existing_meta.get(n))
         final_defs.append(d); used.add(n)
@@ -687,14 +1065,12 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
             final_defs.append(cl); used.add(nm)
     names = [d["name"] for d in final_defs]
     name_set = set(names)
-    # 别名 → 规范名（只用来映射候选名）
     alias_to_canon = {}
     for d in final_defs:
         alias_to_canon.setdefault(d["name"], d["name"])
         for a in d.get("aliases", []):
             if a and a not in name_set:
                 alias_to_canon[a] = d["name"]
-    # 每个候选名都要有归宿；LLM 漏掉的兜底： candidate 名另立一类
     for c in candidates:
         n = str(c.get("name") or "").strip()
         if n and n not in alias_to_canon and n not in name_set:
@@ -710,7 +1086,6 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
         c = next((x for x in candidates if x.get("name") == nm), None)
         desc[nm] = existing_desc.get(nm) or (c or {}).get("desc", "")
         meta[nm] = dict(existing_meta.get(nm) or (c or {}).get("meta") or {})
-    # 只为生成提示词用的词典定义（不写 material_descs；由调用方整理）
     return names, desc, meta, alias_to_canon, final_defs
 
 
@@ -742,20 +1117,49 @@ def _safe_rel(display_name, p):
         return Path(p).name
 
 
+def _run_pool(jobs, fn, w, cancel, progress=None, on_log=None, log_every=10, label=""):
+    """并发跑 jobs（fn(job)->result），统一进度/取消/异常隔离。
+
+    取消用 shutdown(wait=False, cancel_futures=True)，不等在跑的长请求；返回 {job: result|Exception}。
+    """
+    out = {}
+    if not jobs:
+        return out
+    ex = ThreadPoolExecutor(max_workers=w)
+    try:
+        futs = {ex.submit(fn, j): j for j in jobs}
+        done = 0
+        for fut in as_completed(futs):
+            j = futs[fut]; done += 1
+            if progress is not None:
+                progress["done"] = done
+            if cancel.is_set():
+                break
+            try:
+                out[j] = fut.result()
+            except Exception as e:
+                out[j] = e
+            if on_log and log_every and (done % log_every == 0 or done == len(futs)):
+                on_log("%s %d/%d" % (label, done, len(futs)))
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
 def annotate_v2(cfg, images, project_root=None, display_name=None,
                 existing_classes=None, existing_desc=None, existing_meta=None,
                 auto_add=True, workers=None, cancel=None, on_log=None,
                 cache=None, pid=None, progress=None):
-    """执行大模型标注流程 v2，返回 manifest（含 tracks / dictionary / review）。
+    """执行大模型标注流程 v2，返回 manifest（含 tracks / dictionary / review / feedback）。
 
-    说明：本函数会对所有传入 images 做“每帧一次找框”；调用方决定最终写哪些帧。
-    cache 是 ProjectStore（用 inv_cache_* 做找框缓存），可为 None。
+    对所有传入 images 做“每帧一次找框”；调用方决定最终写哪些帧。
+    cache 是 ProjectStore（用 inv_cache_* 做找框/仲裁缓存），可为 None。
     """
     images = [Path(p) for p in images]
     if not images:
         return {"names": list(existing_classes or []), "desc": {}, "meta": {}, "aliases": {},
-                "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [], "stats": {},
-                "keyframes": []}
+                "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [],
+                "stats": {}, "feedback": {}, "keyframes": []}
     if progress is not None:
         progress.clear()
         progress.update({"stage": "detect", "label": "找框", "done": 0, "total": len(images)})
@@ -765,6 +1169,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     seqs = _group_sequences(images, project_root)
     rel = {p: _safe_rel(display_name, p) for p in images}
     detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc)
+    img_cache = {}
 
     # ---------------- 1) 全帧找框（每帧只调用一次） ----------------
     dets = {}
@@ -787,217 +1192,333 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     if on_log:
         on_log("找框：%d 帧（复用缓存 %d 帧）…" % (len(pend), len(images) - len(pend)))
     if pend:
-        with ThreadPoolExecutor(max_workers=w) as ex:
-            futs = {ex.submit(_detect_frame_once, cfg, p, detect_prompt): p for p in pend}
-            done = 0
-            for fut in as_completed(futs):
-                p = futs[fut]; done += 1
-                if progress is not None:
-                    progress["done"] = len(images) - len(pend) + done
-                if cancel.is_set():
-                    for f in futs:
-                        f.cancel()
-                    break
-                try:
-                    dets[p] = fut.result()
-                except Exception as e:
-                    dets[p] = []
-                    failed.add(p)
-                    if on_log:
-                        on_log("找框失败 %s：%s" % (rel[p], str(e)[:200]))
-                if cache is not None and pid and p not in failed:
+        def _det_job(p):
+            return _detect_frame_once(cfg, p, detect_prompt)
+        results = _run_pool(pend, _det_job, w, cancel, progress, on_log, 10, "找框")
+        for p in pend:
+            r = results.get(p)
+            if isinstance(r, Exception):
+                dets[p] = []
+                failed.add(p)
+                if on_log:
+                    on_log("找框失败 %s：%s" % (rel[p], str(r)[:200]))
+            elif r is not None:
+                dets[p] = r
+                if cache is not None and pid:
                     try:
                         sig = _v2_detect_sig(p, cfg, detect_prompt)
                         cache.inv_cache_put(pid, "v2detect:" + rel[p], sig, [], {}, {"boxes": dets[p]})
                     except Exception:
                         pass
-                if on_log and (done % 10 == 0 or done == len(futs)):
-                    on_log("找框 %d/%d：%s → %d 个框" % (done, len(futs), rel[p], len(dets[p])))
         if cancel.is_set():
             raise _Cancelled()
     detect_calls = len(pend)
-    if progress is not None:
-        progress.update({"stage": "stitch", "label": "轨迹重认", "done": 0,
-                         "total": max(1, len(seqs))})
 
-    # ---------------- 2) 几何短轨 + 漏读拼接 ----------------
+    # ---------------- 2) 几何短轨 + 全局 track_id ----------------
+    if progress is not None:
+        progress.update({"stage": "track", "label": "几何短轨", "done": 0,
+                         "total": max(1, len(seqs))})
     all_tracks = []
     total_initial_tracklets = 0
-    total_merges = 0
     for si, seq in enumerate(seqs):
         fds = [dets[p] for p in seq]
         tks = build_geometry_tracklets(fds)
         total_initial_tracklets += len(tks)
-        tks, merges = stitch_tracklets(cfg, seq, tks, on_log=on_log, cancel=cancel,
-                                         cache=cache, pid=pid, progress=progress)
-        total_merges += merges
         for tr in tks:
             tr["seq"] = seq
         all_tracks.extend(tks)
         if progress is not None:
             progress["done"] = si + 1
+    for ti, tr in enumerate(all_tracks):
+        tr["track_id"] = ti + 1
+        tr["review"] = list(tr.get("review") or [])
+    # 找框失败帧记入复核（不再静默丢数据）
+    failed_frames = [rel[p] for p in images if p in failed]
     if on_log:
-        on_log("轨迹：短轨 %d 条 → 拼接后 %d 条（LLM 重认通过 %d 次）" % (
-            total_initial_tracklets, len(all_tracks), total_merges))
+        on_log("几何短轨：%d 条（找框失败 %d 帧）" % (len(all_tracks), len(failed)))
     if cancel.is_set():
         raise _Cancelled()
-    if progress is not None:
-        progress.update({"stage": "gap", "label": "缺口补查", "done": 0,
-                         "total": max(1, len(all_tracks))})
 
-    # ---------------- 3) 缺口定向补查 ----------------
-    gap_checks = 0; gap_filled = 0
+    # ---------------- 3) ReID 粗筛 + 置信度分流 + 大模型仲裁 ----------------
+    if progress is not None:
+        progress.update({"stage": "route", "label": "置信度分流", "done": 0, "total": 1})
+    total_merges = 0
+    routing_log = []
+    arbitration_log = []
+    review_pairs = []
+    seq_groups = {}
     for tr in all_tracks:
-        if cancel.is_set():
-            raise _Cancelled()
+        seq_groups.setdefault(id(tr["seq"]), []).append(tr)
+    merged_tracks = []
+    for seq in seqs:
+        grp = seq_groups.get(id(seq), [])
+        if not grp:
+            continue
+        tks, merges, rlog, alog, rpairs = route_and_merge_tracks(
+            cfg, seq, grp, on_log=on_log, cancel=cancel, cache=cache, pid=pid,
+            progress=progress, img_cache=img_cache)
+        total_merges += merges
+        routing_log.extend(rlog)
+        arbitration_log.extend(alog)
+        review_pairs.extend(rpairs)
+        merged_tracks.extend(tks)
+    all_tracks = merged_tracks
+    # 合并后重排 track_id（保持稳定输出顺序）
+    all_tracks.sort(key=lambda t: (id(t["seq"]), t["start"], t["end"]))
+    for ti, tr in enumerate(all_tracks):
+        tr["track_id"] = ti + 1
+    if on_log:
+        on_log("轨迹：短轨 %d 条 → 分流合并后 %d 条（合并 %d 次）"
+               % (total_initial_tracklets, len(all_tracks), total_merges))
+    if cancel.is_set():
+        raise _Cancelled()
+
+    # ---------------- 4) 缺口定向补查（并发 + 预算上限 + 进度日志） ----------------
+    # 预收集所有缺口任务：轨内缺帧 + 相邻未合并短轨间缺帧（用前轨参考视图，身份已由参考确认）。
+    if on_log:
+        on_log("缺口定向补查：扫描轨内/轨间缺口帧…")
+    gap_jobs = []  # (tr, fi, views, seq)
+    for tr in all_tracks:
         seq = tr["seq"]
         seen = {m["fi"] for m in tr["members"]}
         missing = [i for i in range(tr["start"] + 1, tr["end"]) if i not in seen]
-        if not missing:
-            continue
-        views_spec = select_views(seq, tr)
-        views = _view_images(seq, views_spec)
-        if not views:
-            continue
-        for fi in missing:
-            gap_checks += 1
-            try:
-                res = _gap_check(cfg, seq[fi], views)
-            except Exception as e:
-                if on_log:
-                    on_log("缺口补查失败 %s：%s" % (rel[seq[fi]], str(e)[:160]))
-                continue
-            if res:
-                tr["members"].append({"fi": fi, "box": list(res["box"]),
-                                      "confidence": res.get("confidence", "high"),
-                                      "gap_check": True})
-                gap_filled += 1
-                if on_log:
-                    on_log("缺口补查：%s → 找到该物体" % rel[seq[fi]])
-        tr["members"].sort(key=lambda m: m["fi"])
-    # 未合并的同一序列相邻短轨之间，也可能只是中间漏读（重认未通过/没有视图时）。
-    # 用前一条短轨的参考视图对缺口帧做定向补查：找回就补到前一条短轨，不强行合并身份。
+        if missing:
+            views = _view_images(seq, select_views(seq, tr, img_cache=img_cache), img_cache)
+            if views:
+                for fi in missing:
+                    gap_jobs.append((tr, fi, views, seq))
     for seq in seqs:
-        seq_tracks = [t for t in all_tracks if t["seq"] is seq]
-        seq_tracks.sort(key=lambda t: (t["start"], t["end"]))
+        seq_tracks = sorted([t for t in all_tracks if t["seq"] is seq],
+                            key=lambda t: (t["start"], t["end"]))
         for a, b in zip(seq_tracks, seq_tracks[1:]):
             if b["start"] <= a["end"] + 1:
                 continue
-            aa, bb = _median_area(a), _median_area(b)
-            if min(aa, bb) / max(aa, bb) < 0.2:
+            if min(_median_area(a), _median_area(b)) / max(_median_area(a), _median_area(b)) < 0.2:
                 continue
-            seq_views = _view_images(seq, select_views(seq, a))
+            seq_views = _view_images(seq, select_views(seq, a, img_cache=img_cache), img_cache)
             if not seq_views:
                 continue
             for fi in range(a["end"] + 1, b["start"]):
-                if cancel.is_set():
-                    raise _Cancelled()
-                gap_checks += 1
-                try:
-                    res = _gap_check(cfg, seq[fi], seq_views)
-                except Exception as e:
-                    if on_log:
-                        on_log("缺口补查失败 %s：%s" % (rel[seq[fi]], str(e)[:160]))
-                    continue
-                if res:
-                    a["members"].append({"fi": fi, "box": list(res["box"]),
-                                          "confidence": res.get("confidence", "high"),
-                                          "gap_check": True})
-                    a["end"] = max(a["end"], fi)
-                    gap_filled += 1
-                    if on_log:
-                        on_log("缺口补查（续接前轨）：%s → 找到该物体" % rel[seq[fi]])
-            a["members"].sort(key=lambda m: m["fi"])
+                gap_jobs.append((a, fi, seq_views, seq))
+    if len(gap_jobs) > MAX_GAP_CHECKS:
+        if on_log:
+            on_log("缺口补查 %d 帧超预算，仅查前 %d 帧" % (len(gap_jobs), MAX_GAP_CHECKS))
+        gap_jobs = gap_jobs[:MAX_GAP_CHECKS]
+    elif on_log:
+        on_log("缺口补查：%d 帧" % len(gap_jobs))
+    gap_checks = len(gap_jobs)
+    if progress is not None:
+        progress.update({"stage": "gap", "label": "缺口补查", "done": 0,
+                         "total": max(1, gap_checks)})
+
+    def _gap_job(j):
+        tr, fi, views, seq = gap_jobs[j]
+        return _gap_check(cfg, seq[fi], views)
+    gap_res = _run_pool(list(range(gap_checks)), _gap_job, w, cancel,
+                        progress, on_log, 10, "缺口补查")
+    gap_filled = 0
+    for j, r in gap_res.items():
+        tr, fi, views, seq = gap_jobs[j]
+        if isinstance(r, Exception):
+            if on_log:
+                on_log("缺口补查失败 %s：%s" % (rel[seq[fi]], str(r)[:160]))
+            continue
+        if r:
+            tr["members"].append({"fi": fi, "box": list(r["box"]),
+                                  "confidence": r.get("confidence", "high"),
+                                  "gap_check": True})
+            gap_filled += 1
+    for tr in all_tracks:
+        tr["members"].sort(key=lambda m: m["fi"])
+        if tr["members"]:
+            tr["end"] = tr["members"][-1]["fi"]
+            tr["last_t"] = tr["members"][-1]["fi"]
+            tr["last_box"] = list(tr["members"][-1]["box"])
     if on_log:
         on_log("缺口定向补查：检查 %d 帧，补回 %d 个框" % (gap_checks, gap_filled))
     if cancel.is_set():
         raise _Cancelled()
+
+    # ---------------- 5) 最佳视角 + 候选描述 ----------------
     if progress is not None:
         progress.update({"stage": "describe", "label": "候选描述", "done": 0,
                          "total": max(1, len(all_tracks))})
-
-    # ---------------- 4) 最佳视角 + 候选描述 ----------------
+    if on_log:
+        on_log("候选描述：%d 条轨迹，选最佳视角并描述…" % len(all_tracks))
     view_specs = {}
-    candidates = []
+    crop_dir = Path(project_root) / "crops" if project_root is not None else None
+    if crop_dir is not None:
+        crop_dir.mkdir(parents=True, exist_ok=True)
     for ti, tr in enumerate(all_tracks):
-        tr["track_id"] = ti + 1
-        vs = select_views(tr["seq"], tr)
+        vs = select_views(tr["seq"], tr, img_cache=img_cache)
         view_specs[ti] = vs
         tr["views"] = [{"frame": rel[tr["seq"][v["fi"]]], "box": v["box"]} for v in vs]
-        tr["review"] = list(tr.get("review") or [])
+        # 画框阶段即切图存档：后续描述/定类/复核/物料清单都以存图为依据
+        if crop_dir is not None:
+            for k, v in enumerate(vs):
+                try:
+                    im = _open_image(tr["seq"][v["fi"]], img_cache)
+                    if im is None:
+                        continue
+                    cp = crop_dir / ("t%d_v%d.jpg" % (tr["track_id"], k))
+                    _crop_rect(im, _padded_rect(v["box"], 0.05)).save(cp, quality=88)
+                    tr["views"][k]["crop"] = str(cp.relative_to(Path(project_root)))
+                except Exception:
+                    continue
+    candidates = []
     describes = {}
+
     def _desc_job(i):
-        ims = _view_images(all_tracks[i]["seq"], view_specs[i])
-        return i, _describe_candidate(cfg, ims)
-    with ThreadPoolExecutor(max_workers=w) as ex:
-        futs = {ex.submit(_desc_job, i): i for i in range(len(all_tracks))}
-        done = 0
-        for fut in as_completed(futs):
-            i = futs[fut]; done += 1
-            if progress is not None:
-                progress["done"] = done
-            if cancel.is_set():
-                for f in futs: f.cancel()
-                break
-            try:
-                _, res = fut.result()
-            except Exception as e:
-                res = None
-                if on_log:
-                    on_log("候选描述失败（轨迹 %d）：%s" % (i + 1, str(e)[:160]))
-            if res:
-                describes[i] = res
-                if not res.get("usable", True):
-                    all_tracks[i].setdefault("review", []).append("描述判定为非标注目标")
-                else:
-                    candidates.append(res)
-            if on_log and (done % 10 == 0 or done == len(futs)):
-                on_log("候选描述 %d/%d" % (done, len(futs)))
+        ims = _view_images(all_tracks[i]["seq"], view_specs[i], img_cache)
+        r = _describe_candidate(cfg, ims)
+        if r.get("usable", True) and r.get("name"):
+            return r
+        # 多视图合判可能被个别坏视图拖成非目标：逐视图兜底，任一视图认定即采纳。
+        for im in ims:
+            r1 = _describe_candidate(cfg, [im])
+            if r1.get("usable", True) and r1.get("name"):
+                r1["rescued"] = True
+                return r1
+        return r
+    desc_res = _run_pool(list(range(len(all_tracks))), _desc_job, w, cancel,
+                         progress, on_log, 10, "候选描述")
+    for i in range(len(all_tracks)):
+        r = desc_res.get(i)
+        if isinstance(r, Exception):
+            if on_log:
+                on_log("候选描述失败（轨迹 %d）：%s" % (i + 1, str(r)[:160]))
+            all_tracks[i]["review"].append("候选描述失败")
+            continue
+        if r is None:
+            continue
+        describes[i] = r
+        if not r.get("usable", True) or not r.get("name"):
+            all_tracks[i]["review"].append("描述判定为非标注目标")
+        else:
+            if r.get("rescued"):
+                all_tracks[i]["review"].append("多视图描述不一致，按单视图采纳")
+            candidates.append(r)
     if cancel.is_set():
         raise _Cancelled()
-    unusable = {i for i, d in describes.items() if not d.get("usable", True)}
+    unusable = {i for i, d in describes.items() if not d.get("usable", True) or not d.get("name")}
 
-    # ---------------- 5) 词典 ----------------
+    # ---------------- 6) 词典 ----------------
     if progress is not None:
         progress.update({"stage": "dictionary", "label": "词典", "done": 0, "total": 1})
+    if on_log:
+        on_log("词典整编：候选 %d 个 + 已有 %d 类，调用大模型…" % (
+            len(candidates), len(existing_classes or [])))
     class_names, cdesc, cmeta, alias_map, final_defs = build_dictionary(
         cfg, candidates, existing_classes or [], existing_desc or {}, existing_meta or {},
         auto_add=auto_add, on_log=on_log)
     name_set = set(class_names)
+    if on_log:
+        on_log("词典：%d 类（候选 %d 个）" % (len(class_names), len(candidates)))
+
+    # ---------------- 7) 逐轨迹闭集定类 ----------------
     if progress is not None:
         progress.update({"stage": "classify", "label": "轨迹定类", "done": 0,
                          "total": max(1, len(all_tracks))})
     if on_log:
-        on_log("词典：%d 类（候选 %d 个）" % (len(class_names), len(candidates)))
+        on_log("轨迹定类：%d 条轨迹（闭集词典 %d 类）…" % (len(all_tracks), len(class_names)))
 
-    # ---------------- 6) 逐轨迹闭集定类 ----------------
     def _class_job(i):
         if i in unusable:
-            return i, {"class": "", "confidence": "low", "reason": "描述判定为非标注目标"}
+            return {"class": "", "confidence": "low", "reason": "描述判定为非标注目标"}
         tr = all_tracks[i]
-        ims = _view_images(tr["seq"], view_specs[i])
-        return i, _classify_track(cfg, ims, final_defs, name_set)
+        ims = _view_images(tr["seq"], view_specs[i], img_cache)
+        return _classify_track(cfg, ims, final_defs, name_set)
+    cls_res = _run_pool(list(range(len(all_tracks))), _class_job, w, cancel,
+                        progress, on_log, 10, "轨迹定类")
     cls_out = {}
-    if all_tracks:
-        with ThreadPoolExecutor(max_workers=w) as ex:
-            futs = {ex.submit(_class_job, i): i for i in range(len(all_tracks))}
-            done = 0
-            for fut in as_completed(futs):
-                i = futs[fut]; done += 1
-                if progress is not None:
-                    progress["done"] = done
-                if cancel.is_set():
-                    for f in futs: f.cancel()
-                    break
-                try:
-                    _, r = fut.result()
-                except Exception as e:
-                    r = {"class": "", "confidence": "low", "reason": "分类失败: " + str(e)[:120]}
-                cls_out[i] = r
-                if on_log and (done % 10 == 0 or done == len(futs)):
-                    on_log("轨迹定类 %d/%d" % (done, len(futs)))
+    for i in range(len(all_tracks)):
+        r = cls_res.get(i)
+        if isinstance(r, Exception):
+            r = {"class": "", "confidence": "low", "reason": "分类失败: " + str(r)[:120]}
+        cls_out[i] = r or {}
     if cancel.is_set():
         raise _Cancelled()
+
+    # ---------------- 7.5) 物料参考图 + 视觉复核 ----------------
+    # 每类选一条最可信轨迹（高置信 > 非单视图兜底 > 有存图）的最佳视图作为参考图存入物料清单。
+    refs = {}
+    ref_dir = Path(project_root) / "material_refs" if project_root is not None else None
+    # 有效类（与下方复核循环同逻辑：闭集命中，否则候选名别名兜底）
+    eff_class, fallback = {}, set()
+    for i, tr in enumerate(all_tracks):
+        if i in unusable:
+            continue
+        cls = (cls_out.get(i) or {}).get("class") or ""
+        if not cls:
+            cand = describes.get(i)
+            if cand:
+                cls = alias_map.get(cand["name"], "") or ""
+            if cls:
+                fallback.add(i)
+        if cls in name_set:
+            eff_class[i] = cls
+    if ref_dir is not None:
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        by_class = {}
+        for i, tr in enumerate(all_tracks):
+            c = eff_class.get(i)
+            if not c or not tr.get("views"):
+                continue
+            r = cls_out.get(i) or {}
+            key = (str(r.get("confidence") or "").lower() == "high",
+                   not (describes.get(i) or {}).get("rescued"),
+                   bool(tr["views"][0].get("crop")))
+            if c not in by_class or key > by_class[c][0]:
+                by_class[c] = (key, i)
+        for c, (_k, i) in by_class.items():
+            src = all_tracks[i]["views"][0].get("crop")
+            if not src:
+                continue
+            srcp = Path(project_root) / src
+            if not srcp.exists():
+                continue
+            dst = ref_dir / (safe_dir_name(c) + ".jpg")
+            shutil.copyfile(srcp, dst)
+            refs[c] = str(dst.relative_to(Path(project_root)))
+        if on_log:
+            on_log("物料参考图：%d 类已存图" % len(refs))
+
+    # 低置信/兜底/单视图采纳的定类 → 用参考图做同类视觉复核（图像证据）
+    confirm_jobs = []
+    if ref_dir is not None:
+        for i, tr in enumerate(all_tracks):
+            c = eff_class.get(i)
+            if not c or c not in refs or not tr.get("views"):
+                continue
+            r = cls_out.get(i) or {}
+            if (str(r.get("confidence") or "").lower() == "low"
+                    or (describes.get(i) or {}).get("rescued")
+                    or i in fallback):
+                confirm_jobs.append(i)
+    if confirm_jobs:
+        if on_log:
+            on_log("视觉复核：%d 条低置信/兜底轨迹，用物料参考图确认同类…" % len(confirm_jobs))
+
+        def _confirm_job(i):
+            tr = all_tracks[i]
+            cname = eff_class[i]
+            with Image.open(Path(project_root) / refs[cname]) as src:
+                ref_im = src.convert("RGB")
+            ims = _view_images(tr["seq"], view_specs[i], img_cache)
+            if not ims:
+                return {"same_kind": True, "reason": "无视图"}
+            return _ask_json(cfg, CLASS_CONFIRM_PROMPT.replace("{name}", cname),
+                             [ims[0], ref_im])
+        conf_res = _run_pool(confirm_jobs, _confirm_job, w, cancel,
+                             None, on_log, 10, "视觉复核")
+        for i in confirm_jobs:
+            r = conf_res.get(i)
+            if isinstance(r, Exception) or not isinstance(r, dict):
+                continue
+            if not r.get("same_kind", True):
+                all_tracks[i]["review"].append("视觉复核与参考图不符")
+        if cancel.is_set():
+            raise _Cancelled()
 
     review = []
     unresolved = 0
@@ -1006,12 +1527,13 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             tr["class"] = None
             unresolved += 1
             if tr["review"]:
-                review.append({"track_id": tr["track_id"], "reasons": list(dict.fromkeys(tr["review"]))})
+                review.append({"track_id": tr["track_id"], "kind": "unusable",
+                               "reasons": list(dict.fromkeys(tr["review"])),
+                               "views": tr.get("views", [])})
             continue
         r = cls_out.get(i) or {}
         cls = r.get("class") or ""
         if not cls:
-            # 词典来自候选时，用该轨迹候选名映射的规范名兜底；但记待复核
             cand = describes.get(i)
             if cand:
                 cls = alias_map.get(cand["name"], "") or ""
@@ -1026,11 +1548,32 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         if str(r.get("confidence") or "").lower() == "low" and tr.get("class"):
             tr["review"].append("低置信")
         if tr["review"]:
-            review.append({"track_id": tr["track_id"], "reasons": list(dict.fromkeys(tr["review"]))})
+            review.append({"track_id": tr["track_id"], "kind": "track",
+                           "reasons": list(dict.fromkeys(tr["review"])),
+                           "views": tr.get("views", [])})
+    # 找框失败帧 → 复核条目
+    for nm in failed_frames:
+        review.append({"track_id": None, "kind": "failed_frame", "frame": nm,
+                       "reasons": ["找框失败，需人工补标"], "views": []})
+    # 冲突/低置信对 → 复核条目（带双方裁剪与结论，供人工抽检界面并排展示）
+    id_to_track = {tr["track_id"]: tr for tr in all_tracks}
+    for rp in review_pairs:
+        ta, tb = id_to_track.get(rp["a"]), id_to_track.get(rp["b"])
+        if ta is None or tb is None:
+            continue  # 已被自动合并的对不再复核
+        review.append({
+            "track_id": rp["a"], "kind": "pair", "pair_kind": rp["kind"],
+            "reasons": [("ReID 与大模型结论冲突" if rp["conflict"] else
+                         "大模型仲裁不确定" if rp["kind"] == "low_conf" else "低相似度待人工")],
+            "views": ta.get("views", []),
+            "pair": {"other_track_id": rp["b"], "other_views": tb.get("views", []),
+                     "reid_sim": rp["sim"], "reid_route": rp["route"],
+                     "vlm_is_same": rp["vlm_is_same"], "vlm_confidence": rp["vlm_confidence"],
+                     "vlm_reason": rp["vlm_reason"], "conflict": rp["conflict"]}})
     if on_log:
         on_log("轨迹定类完成：%d 条轨迹，待复核 %d 条" % (len(all_tracks), len(review)))
 
-    # ---------------- 7) 收尾输出 ----------------
+    # ---------------- 8) 收尾输出 + 数据回流 ----------------
     frames = {rel[p]: [] for p in images}
     for tr in all_tracks:
         cls = tr.get("class")
@@ -1052,34 +1595,31 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             "views": tr.get("views", []), "review": tr.get("review", []),
             "links": tr.get("links", []),
         })
+    n_auto = sum(1 for r in routing_log if r["route"] == "auto" and r["merged"])
+    n_vlm = sum(1 for r in routing_log if r["route"] == "vlm" and r["merged"])
+    n_human = len(review_pairs)
+    feedback = {
+        "weights": dict(FEEDBACK_WEIGHTS),
+        "counts": {"auto_merges": n_auto, "vlm_approved": n_vlm,
+                   "human_review": n_human,
+                   "separate": sum(1 for r in routing_log if r["route"] == "separate")},
+        "routing": routing_log,
+        "arbitration": arbitration_log,
+    }
     stats = {"frames": len(images), "detect_calls": detect_calls,
              "tracklets_initial": total_initial_tracklets, "tracks": len(all_tracks),
-             "merges": total_merges, "gap_checks": gap_checks, "gap_filled": gap_filled,
+             "merges": total_merges, "auto_merges": n_auto, "vlm_approved": n_vlm,
+             "gap_checks": gap_checks, "gap_filled": gap_filled,
              "classes": len(class_names), "unresolved": unresolved, "review": len(review),
-             "dropped_unusable": len(unusable)}
+             "dropped_unusable": len(unusable), "failed_frames": len(failed_frames),
+             "reid_available": bool(has_reid_any(all_tracks))}
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": len(all_tracks),
                          "total": max(1, len(all_tracks))})
     return {"names": class_names, "desc": desc_out, "meta": meta_out,
-            "aliases": alias_map, "dictionary": final_defs,
-            "frames": frames, "tracks": tracks_out, "review": review, "stats": stats, "v2": True,
-            "keyframes": []}
-
-
-def _dedupe_named_boxes(boxes):
-    """同帧同类 IoU 很高的框去重，保留面积较大者。"""
-    if not boxes:
-        return boxes
-    order = sorted(range(len(boxes)), key=lambda i: boxes[i][3] * boxes[i][4], reverse=True)
-    keep = []
-    for i in order:
-        ok = True
-        for j in keep:
-            if boxes[i][0] == boxes[j][0] and _iou(boxes[i][1:], boxes[j][1:]) >= 0.85:
-                ok = False; break
-        if ok:
-            keep.append(i)
-    return [boxes[i] for i in sorted(keep)]
+            "aliases": alias_map, "dictionary": final_defs, "refs": refs,
+            "frames": frames, "tracks": tracks_out, "review": review, "stats": stats,
+            "feedback": feedback, "v2": True, "keyframes": []}
 
 
 class _Cancelled(Exception):
@@ -1092,7 +1632,10 @@ class _NeverCancel:
 
 
 def pipeline_signature_v2(cfg=None):
-    """v2 提示词/流程指纹（用于识别旧状态）。"""
+    """v2 提示词/流程指纹（用于识别旧状态）。含分流/仲裁阈值，调参即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
-                      REID_PROMPT, GAP_CHECK_PROMPT, str((cfg or {}).get("model", ""))])
+                      ARBITRATE_PROMPT, ARBITRATE_BATCH_PROMPT, GAP_CHECK_PROMPT,
+                      "HIGH=%g;LOW=%g;VLM=%g;BATCH=%d;TEMP=%g"
+                      % (HIGH_CONF, LOW_CONF, VLM_CONF, VLM_BATCH, VLM_TEMP),
+                      str((cfg or {}).get("model", ""))])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]

@@ -139,5 +139,83 @@ class TestLabelTrainerV2Integration(unittest.TestCase):
         app._ai_annotate_current_v2.assert_called_once_with()
 
 
+class TestReviewDecision(unittest.TestCase):
+    def _app(self, td):
+        app = lt.App.__new__(lt.App)
+        app.classes = ["猫", "狗"]
+        app.images = [td / "a.png", td / "b.png"]
+        app._img_display_name = lambda p: p.name
+        app._label_path = lambda p: td / (p.stem + ".txt")
+        app._set_label_cache = mock.Mock()
+        return app
+
+    def _res(self):
+        return {"v2": True, "names": ["猫", "狗"], "frames": {"a.png": [["猫", .1, .1, .2, .2]], "b.png": []},
+                "tracks": [
+                    {"track_id": 1, "class": "猫", "members": [{"frame": "a.png", "box": [.1, .1, .2, .2]}],
+                     "review": ["冲突"], "views": []},
+                    {"track_id": 2, "class": None, "members": [{"frame": "b.png", "box": [.3, .3, .2, .2]}],
+                     "review": ["冲突"], "views": []}],
+                "review": [{"track_id": 1, "kind": "pair", "reasons": ["冲突"], "views": [],
+                            "pair": {"other_track_id": 2, "other_views": [], "reid_sim": 0.8,
+                                     "reid_route": "vlm", "vlm_is_same": False, "vlm_confidence": 0.9,
+                                     "vlm_reason": "不同", "conflict": True}}],
+                "feedback": {}}
+
+    def test_same_merges_class_and_rewrites_affected_labels(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ltv2_rev_")
+        self.addCleanup(tmp.cleanup)
+        td = Path(tmp.name)
+        app = self._app(td)
+        res = self._res()
+        item = res["review"][0]
+        affected = lt.App._apply_review_decision(app, res, item, "same")
+        self.assertEqual(affected, {"a.png", "b.png"})
+        self.assertEqual(res["tracks"][1]["class"], "猫")
+        self.assertEqual(res["review"], [])
+        self.assertEqual(len(res["feedback"]["human_decisions"]), 1)
+        lt.App._rewrite_review_labels(app, res, affected)
+        ga = read_label_file(td / "a.txt")
+        gb = read_label_file(td / "b.txt")
+        self.assertEqual(ga[0][0], 0)
+        self.assertEqual(gb[0][0], 0)  # 轨迹2 合并后同类索引0
+        for a, b in zip(gb[0][1:], [.3, .3, .2, .2]):
+            self.assertAlmostEqual(a, b, places=5)
+
+    def test_different_keeps_classes_and_clears_review(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ltv2_rev2_")
+        self.addCleanup(tmp.cleanup)
+        app = self._app(Path(tmp.name))
+        res = self._res()
+        item = res["review"][0]
+        affected = lt.App._apply_review_decision(app, res, item, "different")
+        self.assertEqual(affected, set())
+        self.assertIsNone(res["tracks"][1]["class"])
+        self.assertEqual(res["review"], [])
+        self.assertEqual(res["tracks"][0]["review"], [])
+        self.assertEqual(res["tracks"][1]["review"], [])
+
+    def test_assign_sets_track_class(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ltv2_rev3_")
+        self.addCleanup(tmp.cleanup)
+        app = self._app(Path(tmp.name))
+        res = self._res()
+        item = {"track_id": 2, "kind": "track", "reasons": ["未定类"], "views": []}
+        res["review"].append(item)
+        affected = lt.App._apply_review_decision(app, res, item, "assign", "狗")
+        self.assertEqual(affected, {"b.png"})
+        self.assertEqual(res["tracks"][1]["class"], "狗")
+        self.assertNotIn(item, res["review"])
+
+    def test_rebuild_frame_boxes_from_tracks(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ltv2_rev4_")
+        self.addCleanup(tmp.cleanup)
+        app = self._app(Path(tmp.name))
+        res = self._res()
+        res["tracks"][1]["class"] = "狗"
+        boxes = lt.App._rebuild_frame_boxes(app, res, "b.png")
+        self.assertEqual(boxes, [["狗", .3, .3, .2, .2]])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

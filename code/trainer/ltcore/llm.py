@@ -23,14 +23,16 @@ from .keyframes import select_keyframes_for_project, split_images_by_source
 
 
 # ---- 传输 ----
-def llm_chat_raw(cfg, messages, timeout=90, tools=None, tool_choice=None):
-    """调用 OpenAI 兼容接口，返回 assistant message（含 content / tool_calls），供工具调用循环使用。"""
+def llm_chat_raw(cfg, messages, timeout=90, tools=None, tool_choice=None, temperature=None):
+    """调用 OpenAI 兼容接口，返回 assistant message（含 content / tool_calls），供工具调用循环使用。
+    temperature 缺省 0（最稳定）；仲裁等需要少量多样性的场景可显式传 0.1。"""
     import urllib.error
     import urllib.request
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     # enable_thinking=false：关闭混合思考模型的思考模式，提速并避免思考文本混入输出；
     # cfg["enable_thinking"]=True 时打开思考模式（推理内容走 reasoning_content，不进正文）
-    payload = {"model": cfg["model"], "messages": messages, "temperature": 0,
+    payload = {"model": cfg["model"], "messages": messages,
+               "temperature": 0 if temperature is None else float(temperature),
                "enable_thinking": bool(cfg.get("enable_thinking"))}
     if tools:
         payload["tools"] = tools
@@ -68,8 +70,8 @@ def _message_text(msg):
     return (c or "").strip()
 
 
-def llm_chat(cfg, messages, timeout=90):
-    return _message_text(llm_chat_raw(cfg, messages, timeout=timeout))
+def llm_chat(cfg, messages, timeout=90, temperature=None):
+    return _message_text(llm_chat_raw(cfg, messages, timeout=timeout, temperature=temperature))
 
 
 def image_data_url(pil_img, max_side=1280):

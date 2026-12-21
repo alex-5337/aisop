@@ -30,8 +30,8 @@ from ltcore.config import (CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT,
                            UNLIMITED, normalize_track_cfg)
 from ltcore.db import Database, LlmConfigStore, ProjectStore
 from ltcore.keyframes import select_keyframes_for_project, split_images_by_source
-from ltcore.llm import (annotate_batch, build_manifest, detect_boxes, llm_chat,
-                        manifest_frame_boxes, prompt_signature)
+from ltcore.llm import (_crop_rect, _padded_rect, annotate_batch, build_manifest,
+                        detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature)
 from ltcore.llm_v2 import annotate_v2, pipeline_signature_v2
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
@@ -40,7 +40,7 @@ from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           scan_flat_images, scan_project_images, smart_extract_frames,
                           video_frames_dir, win_short_path, write_classes,
                           write_data_yaml, write_label_file, write_material_template)
-from ltcore.paths import TrainerPaths, find_runtime_root, is_project_dir
+from ltcore.paths import TrainerPaths, find_runtime_root, is_project_dir, safe_dir_name
 from ltcore.projects import ProjectService
 
 HERE = Path(__file__).resolve().parent
@@ -2621,6 +2621,10 @@ class App:
                        ).grid(row=0, column=5, sticky="ew", padx=(px(2), 0))
         lf2 = tk.Frame(mat, bg=PANEL)
         lf2.pack(fill="both", expand=True, padx=px(12), pady=(px(6), px(2)))
+        self.class_ref_label = tk.Label(mat, bg=FIELD, fg=DIM, font=FONT_S, anchor="w",
+                                        justify="left", text="选中物料查看参考图",
+                                        compound="left")
+        self.class_ref_label.pack(fill="x", padx=px(12), pady=(0, px(4)))
         tk.Label(mat, text="提示：Ctrl / Shift 点击多选；上下拖动可调整物料顺序",
                  bg=PANEL, fg=DIM, font=FONT_S, anchor="w", justify="left",
                  wraplength=px(176)).pack(fill="x", padx=px(12), pady=(0, px(8)))
@@ -2805,6 +2809,11 @@ class App:
         self.ai_manifest_label = tk.Label(row, text="基准: 未建立", bg=PANEL, fg=DIM,
                                           font=FONT_S, anchor="w")
         self.ai_manifest_label.pack(side="left", fill="x", expand=True)
+        # 人工抽检入口（模块5）：只处理 ReID 与大模型冲突 / 低置信 / 未定类样本
+        self.ai_review_btn = self._btn(row, "待复核 0", self.open_ai_review,
+                                       style="Small.TButton")
+        self.ai_review_btn.pack(side="right", padx=(px(6), 0))
+        self.ai_review_btn.configure(state="disabled")
         # 原「关键帧」手动标星 / 智能关键帧按钮已删除：视频帧现由「AI 看图间隔」自动取锚点帧，
         # 其余帧由本地 ViT 跟踪补齐；这里只显示当前间隔提示。
         row = tk.Frame(right, bg=PANEL)
@@ -3192,6 +3201,40 @@ class App:
         self._sync_marquee("cls", self.class_list)
         if hasattr(self, "cls_count_label"):
             self.cls_count_label.configure(text=f"共 {len(self.classes)} 个物料")
+        self._refresh_class_ref()
+
+    def _class_ref_path(self, name):
+        """物料参考图路径：优先本轮 v2 结果 refs，其次项目 material_refs 目录存图。"""
+        if not name or self.project_root is None:
+            return None
+        relp = ((self.ai_manifest or {}).get("refs") or {}).get(name)
+        if relp:
+            p = Path(self.project_root) / relp
+            if p.exists():
+                return p
+        p = Path(self.project_root) / "material_refs" / (safe_dir_name(name) + ".jpg")
+        return p if p.exists() else None
+
+    def _refresh_class_ref(self):
+        if not hasattr(self, "class_ref_label"):
+            return
+        sel = self.class_list.curselection()
+        idx = sel[0] if sel else self.sel_class
+        name = self.classes[idx] if 0 <= idx < len(self.classes) else None
+        p = self._class_ref_path(name) if name else None
+        if p is None:
+            self._class_ref_photo = None
+            self.class_ref_label.configure(image="", text="无参考图（批量标注后生成）")
+            return
+        try:
+            im = Image.open(p).convert("RGB")
+            im.thumbnail((self._px(150), self._px(110)))
+            self._class_ref_photo = ImageTk.PhotoImage(im)
+            self.class_ref_label.configure(image=self._class_ref_photo,
+                                           text=f"  参考图 · {name}")
+        except Exception:
+            self._class_ref_photo = None
+            self.class_ref_label.configure(image="", text="参考图加载失败")
 
     def _refresh_verify_bar(self):
         self.model_btn.configure(state="normal")
@@ -4139,7 +4182,7 @@ class App:
                         saved_v2 = json.loads(raw_v2)
                         if (isinstance(saved_v2, dict) and saved_v2.get("v2")
                                 and list(saved_v2.get("names") or []) == list(data.get("names") or [])):
-                            for k in ("frames", "tracks", "dictionary", "review", "stats"):
+                            for k in ("frames", "tracks", "dictionary", "review", "stats", "refs"):
                                 if k in saved_v2:
                                     data[k] = saved_v2.get(k)
                             data["v2"] = True
@@ -4175,6 +4218,10 @@ class App:
                 self.ai_manifest_label.configure(text=f"基准: {n} 类物料", fg=GREEN)
         else:
             self.ai_manifest_label.configure(text="基准: 未建立", fg=DIM)
+        if hasattr(self, "ai_review_btn"):
+            nr = len((self.ai_manifest or {}).get("review") or []) if self.ai_manifest else 0
+            self.ai_review_btn.configure(text=f"待复核 {nr}",
+                                         state="normal" if nr else "disabled")
 
     def _persist_v2_result(self, res):
         """把 v2 结果落库：物料清单/别名 + v2_state JSON（含 track/词典/待复核）。"""
@@ -4767,6 +4814,255 @@ class App:
             self.dirty = False
             self.load_image(self.cur)
         return n_written
+
+    # ---- 人工抽检（模块5）：只处理 ReID 与大模型冲突 / 低置信 / 未定类样本 ----
+    def _review_frame_map(self):
+        return {self._img_display_name(p): p for p in self.images}
+
+    def _review_crop_photo(self, fmap, rel, box, height=150):
+        """按相对帧名 + 归一化框裁出缩略图（深色背景居中）。失败返回 None。"""
+        p = fmap.get(rel)
+        if p is None or not box:
+            return None
+        try:
+            with Image.open(p) as src:
+                im = src.convert("RGB")
+            crop = _crop_rect(im, _padded_rect(box, 0.05))
+            w, h = crop.size
+            scale = height / max(1, h)
+            nw = max(1, int(w * scale))
+            crop = crop.resize((nw, height), Image.LANCZOS)
+            canvas = Image.new("RGB", (max(nw, 120), height), (24, 28, 34))
+            canvas.paste(crop, ((canvas.width - nw) // 2, 0))
+            return ImageTk.PhotoImage(canvas)
+        except Exception:
+            return None
+
+    def _rebuild_frame_boxes(self, res, rel):
+        """从 tracks 重建某帧的全部框 [类名,x,y,w,h]（合并/改类后保持一致）。"""
+        out = []
+        for tr in res.get("tracks") or []:
+            cls = tr.get("class")
+            if not cls:
+                continue
+            for m in tr.get("members") or []:
+                if m.get("frame") == rel:
+                    out.append([cls] + list(m.get("box") or []))
+        return out
+
+    def _rewrite_review_labels(self, res, rels):
+        """把受影响帧的标签按当前 tracks 重写落盘（只动这些帧，不碰其它手工标注）。"""
+        fmap = self._review_frame_map()
+        idx = {n: i for i, n in enumerate(self.classes)}
+        for rel in rels:
+            p = fmap.get(rel)
+            if p is None:
+                continue
+            boxes = []
+            for item in self._rebuild_frame_boxes(res, rel):
+                if len(item) != 5 or item[0] not in idx:
+                    continue
+                boxes.append([idx[item[0]]] + [float(v) for v in item[1:]])
+            res.setdefault("frames", {})[rel] = self._rebuild_frame_boxes(res, rel)
+            write_label_file(self._label_path(p), boxes)
+            self._set_label_cache(p, boxes)
+
+    def _record_human_decision(self, res, item, decision, cls=None):
+        fb = res.setdefault("feedback", {})
+        fb.setdefault("weights", {"human": 1.0, "vlm": 0.7, "auto": 0.3})
+        fb.setdefault("human_decisions", []).append(
+            {"track_id": item.get("track_id"), "decision": decision,
+             "class": cls, "ts": time.time()})
+
+    def _apply_review_decision(self, res, item, decision, cls=None):
+        """应用一条人工判定：same=合并两类 / different=保留 / assign=定类 / ignore=忽略。
+        返回受影响的帧相对名集合（用于重写标签）。"""
+        tracks = {tr.get("track_id"): tr for tr in res.get("tracks") or []}
+        affected = set()
+        tid = item.get("track_id")
+        if decision == "same" and item.get("pair"):
+            other = item["pair"].get("other_track_id")
+            ta, tb = tracks.get(tid), tracks.get(other)
+            chosen = cls or (ta or {}).get("class") or (tb or {}).get("class")
+            if not chosen:
+                chosen = self.classes[0] if self.classes else None
+            if not chosen:
+                messagebox.showwarning("无法合并", "两条轨迹都未定类，请先为其中一条定类。",
+                                       parent=self.root)
+                return None
+            for tr in (ta, tb):
+                if tr is None:
+                    continue
+                tr["class"] = chosen
+                tr["review"] = []
+                for m in tr.get("members") or []:
+                    affected.add(m.get("frame"))
+        elif decision == "assign":
+            tr = tracks.get(tid)
+            if tr is not None and cls:
+                tr["class"] = cls
+                tr["review"] = []
+                for m in tr.get("members") or []:
+                    affected.add(m.get("frame"))
+        # different / ignore：不改框，仅消除复核标记
+        if decision in ("different", "ignore"):
+            tr = tracks.get(tid)
+            if tr is not None:
+                tr["review"] = []
+            if item.get("pair"):
+                ot = tracks.get(item["pair"].get("other_track_id"))
+                if ot is not None:
+                    ot["review"] = []
+        # 从 review 列表移除该条
+        rv = res.get("review") or []
+        res["review"] = [r for r in rv if r is not item]
+        self._record_human_decision(res, item, decision, cls)
+        return affected
+
+    def open_ai_review(self):
+        res = self.ai_manifest
+        if not res or not res.get("review"):
+            messagebox.showinfo("人工抽检", "当前没有待复核样本。", parent=self.root)
+            return
+        px = self._px
+        win = tk.Toplevel(self.root)
+        win.title("人工抽检 · 冲突与低置信复核")
+        win.configure(bg=PANEL)
+        win.transient(self.root)
+        win.geometry(f"{px(720)}x{px(560)}")
+        tk.Label(win, text="人工抽检（只处理 ReID 与大模型冲突 / 低置信 / 未定类）",
+                 bg=PANEL, fg=TEXT, font=FONT_H).pack(anchor="w", padx=px(14), pady=(px(12), px(2)))
+        tk.Label(win, text="判定为「同一物体」会合并两条轨迹的类别并重写受影响帧；"
+                           "「不同物体」保留各自类别。人工判定权重 1.0 计入数据回流。",
+                 bg=PANEL, fg=DIM, font=FONT_S, wraplength=px(680), justify="left").pack(
+            anchor="w", padx=px(14))
+        body = tk.Frame(win, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=px(14), pady=px(8))
+        canvas = tk.Canvas(body, bg=PANEL, highlightthickness=0)
+        sb = ttk.Scrollbar(body, style="Slim.Vertical.TScrollbar", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=PANEL)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self._review_photos = []
+        fmap = self._review_frame_map()
+
+        def crop_label(parent, rel, box):
+            ph = self._review_crop_photo(fmap, rel, box)
+            if ph is None:
+                tk.Label(parent, text="（无视图）", bg=PANEL, fg=DIM, font=FONT_S).pack()
+                return
+            self._review_photos.append(ph)
+            tk.Label(parent, image=ph, bg=PANEL).pack()
+
+        def conclude(res_, item, decision, cls=None):
+            affected = self._apply_review_decision(res_, item, decision, cls)
+            if affected is None:
+                return
+            if affected:
+                self._rewrite_review_labels(res_, affected)
+            self._persist_v2_result(res_)
+            self._refresh_counts()
+            self._refresh_classes()
+            self._refresh_list()
+            self._refresh_status()
+            self._refresh_manifest_label()
+            render()
+
+        def render():
+            for w in inner.winfo_children():
+                w.destroy()
+            self._review_photos = []
+            items = res.get("review") or []
+            if not items:
+                tk.Label(inner, text="全部复核完成 ✓", bg=PANEL, fg=GREEN,
+                         font=FONT_B).pack(pady=px(20))
+                return
+            for item in items:
+                card = tk.Frame(inner, bg=FIELD, highlightthickness=1,
+                                highlightbackground=BORDER)
+                card.pack(fill="x", pady=px(6))
+                kind = item.get("kind")
+                reasons = "、".join(str(x) for x in (item.get("reasons") or []))
+                tk.Label(card, text=f"轨迹 {item.get('track_id')} · {reasons}",
+                         bg=FIELD, fg=YELLOW, font=FONT_B, anchor="w",
+                         wraplength=px(660), justify="left").pack(
+                    fill="x", padx=px(10), pady=(px(8), px(4)))
+                if kind == "pair" and item.get("pair"):
+                    pr = item["pair"]
+                    row = tk.Frame(card, bg=FIELD)
+                    row.pack(fill="x", padx=px(10))
+                    ca = tk.Frame(row, bg=FIELD); ca.pack(side="left", expand=True)
+                    cb = tk.Frame(row, bg=FIELD); cb.pack(side="left", expand=True)
+                    va = (item.get("views") or [{}])[0]
+                    vb = (pr.get("other_views") or [{}])[0]
+                    tk.Label(ca, text=f"A · 轨迹 {item.get('track_id')}", bg=FIELD,
+                             fg=TEXT, font=FONT_S).pack()
+                    crop_label(ca, va.get("frame"), va.get("box"))
+                    tk.Label(cb, text=f"B · 轨迹 {pr.get('other_track_id')}", bg=FIELD,
+                             fg=TEXT, font=FONT_S).pack()
+                    crop_label(cb, vb.get("frame"), vb.get("box"))
+                    sim = pr.get("reid_sim")
+                    reid_txt = ("ReID 相似度 %.3f（%s）" % (sim, pr.get("reid_route"))
+                                if sim is not None else "ReID 不可用（几何候选）")
+                    if pr.get("vlm_is_same") is not None:
+                        vlm_txt = "大模型：%s · 置信 %.2f · %s" % (
+                            "同一" if pr.get("vlm_is_same") else "不同",
+                            pr.get("vlm_confidence") or 0.0, pr.get("vlm_reason") or "")
+                    else:
+                        vlm_txt = "大模型：未仲裁"
+                    tk.Label(card, text=reid_txt, bg=FIELD, fg=DIM, font=FONT_S,
+                             anchor="w", wraplength=px(660), justify="left").pack(
+                        fill="x", padx=px(10), pady=(px(6), 0))
+                    tk.Label(card, text=vlm_txt, bg=FIELD, fg=DIM, font=FONT_S,
+                             anchor="w", wraplength=px(660), justify="left").pack(
+                        fill="x", padx=px(10))
+                    btns = tk.Frame(card, bg=FIELD)
+                    btns.pack(fill="x", padx=px(10), pady=px(8))
+                    self._btn(btns, "同一物体", lambda it=item: conclude(res, it, "same"),
+                              green=True, style="Small.TButton").pack(side="left")
+                    self._btn(btns, "不同物体", lambda it=item: conclude(res, it, "different"),
+                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
+                    self._btn(btns, "不确定", lambda it=item: conclude(res, it, "ignore"),
+                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
+                elif kind == "failed_frame":
+                    tk.Label(card, text=f"帧 {item.get('frame')} 找框失败，需人工补标",
+                             bg=FIELD, fg=DIM, font=FONT_S, anchor="w").pack(
+                        fill="x", padx=px(10))
+                    btns = tk.Frame(card, bg=FIELD)
+                    btns.pack(fill="x", padx=px(10), pady=px(8))
+                    def goto(it=item):
+                        rel = it.get("frame")
+                        for i, p in enumerate(self.images):
+                            if self._img_display_name(p) == rel:
+                                self.load_image(i)
+                                win.destroy()
+                                return
+                    self._btn(btns, "去标注", goto, style="Small.TButton").pack(side="left")
+                    self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),
+                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
+                else:
+                    v = (item.get("views") or [{}])[0]
+                    crop_label(card, v.get("frame"), v.get("box"))
+                    btns = tk.Frame(card, bg=FIELD)
+                    btns.pack(fill="x", padx=px(10), pady=px(8))
+                    tk.Label(btns, text="定类为", bg=FIELD, fg=DIM, font=FONT_S).pack(side="left")
+                    cvar = tk.StringVar(value=self.classes[0] if self.classes else "")
+                    cb = ttk.Combobox(btns, textvariable=cvar, values=list(self.classes),
+                                      width=18, state="readonly", font=FONT_S)
+                    cb.pack(side="left", padx=px(6))
+                    self._btn(btns, "确定", lambda it=item, cv=cvar: conclude(
+                        res, it, "assign", cv.get()), green=True,
+                        style="Small.TButton").pack(side="left")
+                    self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),
+                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
+        render()
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>"))
+        win.focus_set()
 
     def _refresh_counts(self):
         self.counts = [0] * len(self.classes)
@@ -5714,6 +6010,7 @@ class App:
         sel = self.class_list.curselection()
         if sel:
             self.sel_class = sel[0]
+        self._refresh_class_ref()
 
     def _on_class_dblclick(self, e):
         """双击物料列表某一行：打开该物料的属性编辑窗口。"""
@@ -5914,7 +6211,8 @@ class App:
         old_name = self.classes[idx]
         cur_meta = dict(self.material_metas.get(old_name) or {})
         cur_desc = self.material_descs.get(old_name, "")
-        val = self._ask_material_props(old_name, cur_desc, cur_meta)
+        val = self._ask_material_props(old_name, cur_desc, cur_meta,
+                                       ref_path=self._class_ref_path(old_name))
         if not val:
             return
         new_name, desc, meta = val
@@ -5948,7 +6246,7 @@ class App:
         self.log(f"已更新物料属性：{new_name}{renamed}"
                  + (f"（{meta_txt}）" if meta_txt else "（未填本体属性）"))
 
-    def _ask_material_props(self, name, desc, meta):
+    def _ask_material_props(self, name, desc, meta, ref_path=None):
         """物料属性编辑窗：返回 (名称, 说明, 元数据dict) 或 None。"""
         px = self._px
         win = tk.Toplevel(self.root)
@@ -5956,6 +6254,19 @@ class App:
         win.configure(bg=PANEL)
         win.transient(self.root)
         win.resizable(False, False)
+        if ref_path:
+            try:
+                im = Image.open(ref_path).convert("RGB")
+                im.thumbnail((px(220), px(160)))
+                self._mat_props_photo = ImageTk.PhotoImage(im)
+                top = tk.Frame(win, bg=PANEL)
+                top.pack(fill="x", padx=px(16), pady=(px(12), 0))
+                tk.Label(top, text="参考图（该物料标注的依据）", bg=PANEL, fg=DIM,
+                         font=FONT_S).pack(anchor="w")
+                tk.Label(top, image=self._mat_props_photo, bg=PANEL).pack(
+                    anchor="w", pady=(px(4), 0))
+            except Exception:
+                pass
         body = tk.Frame(win, bg=PANEL)
         body.pack(fill="both", expand=True, padx=px(16), pady=px(14))
         body.columnconfigure(1, weight=1)
