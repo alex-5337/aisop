@@ -40,7 +40,10 @@ def llm_chat_raw(cfg, messages, timeout=90, tools=None, tool_choice=None):
         "Content-Type": "application/json",
         "Authorization": "Bearer " + cfg["api_key"]})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        # 大模型请求直连，不继承系统里可能残留的 VPN/代理环境变量
+        # （HTTP_PROXY/HTTPS_PROXY 指向已退出的本地代理时会被 WinError 10061 拒绝）。
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         detail = ""
