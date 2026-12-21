@@ -674,6 +674,54 @@ class TestReidFailureIsolation(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)
         self.assertGreaterEqual(merges, 1)
 
+class TestReidCache(unittest.TestCase):
+    def test_second_run_reuses_cached_reid_result(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reidcache_")
+        self.addCleanup(tmp.cleanup)
+        td = Path(tmp.name)
+        frames = [_make_image(td / ("f%02d.png" % i), seed=200 + i, size=256) for i in range(6)]
+
+        def mk():
+            return [
+                {"uid": 0, "start": 0, "end": 1, "members": [
+                    {"fi": 0, "box": BOX_A, "confidence": "high"},
+                    {"fi": 1, "box": BOX_A, "confidence": "high"}], "links": []},
+                {"uid": 1, "start": 4, "end": 5, "members": [
+                    {"fi": 4, "box": BOX_A, "confidence": "high"},
+                    {"fi": 5, "box": BOX_A, "confidence": "high"}], "links": []},
+            ]
+
+        class Cache:
+            def __init__(self):
+                self.d = {}
+
+            def inv_cache_get(self, pid, path, sig):
+                hit = self.d.get((pid, path))
+                if hit and hit[0] == sig:
+                    return [], {}, hit[1]
+                return None
+
+            def inv_cache_put(self, pid, path, sig, names, desc, meta=None):
+                self.d[(pid, path)] = (sig, meta)
+
+        cache = Cache()
+        with mock.patch.object(llm_v2, "_ask_json", return_value={
+                "same": True, "confidence": "high", "reason": "same"}) as ask:
+            out, merges = stitch_tracklets({"model": "fake"}, frames, mk(),
+                                           cache=cache, pid="p")
+        self.assertEqual(merges, 1)
+        self.assertGreaterEqual(ask.call_count, 1)
+
+        # 模拟“中断后再点”：同一输入重建短轨，不再向模型问第二次。
+        with mock.patch.object(llm_v2, "_ask_json",
+                               side_effect=AssertionError("应使用重认缓存")):
+            out2, merges2 = stitch_tracklets({"model": "fake"}, frames, mk(),
+                                             cache=cache, pid="p")
+        self.assertEqual(merges2, 1)
+        self.assertEqual(len(out2), 1)
+        self.assertEqual([m["fi"] for m in out2[0]["members"]], [0, 1, 4, 5])
+
+
 class TestAskJsonRetry(unittest.TestCase):
     def test_bad_json_is_retried_once(self):
         calls = []
@@ -687,6 +735,32 @@ class TestAskJsonRetry(unittest.TestCase):
         self.assertEqual(out, {"ok": True})
         self.assertEqual(len(calls), 2)
         self.assertTrue(any(m.get("role") == "assistant" for m in calls[-1]))
+
+
+    def test_content_audit_400_resubmitted(self):
+        calls = []
+        err = RuntimeError('HTTP 400 {"error":{"code":"data_inspection_failed"}}')
+
+        def chat(cfg, msgs, timeout=120):
+            calls.append(msgs)
+            if len(calls) == 1:
+                raise err
+            return '{"ok": true}'
+
+        with mock.patch.object(llm_v2, "llm_chat", side_effect=chat), \
+                mock.patch.object(llm_v2.time, "sleep", return_value=None):
+            out = llm_v2._ask_json({"model": "fake"}, "x", [])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])  # 原样重新提交，不带假重试提示
+
+    def test_content_audit_gives_up_after_retries(self):
+        err = RuntimeError('HTTP 400 {"error":{"code":"data_inspection_failed"}}')
+        with mock.patch.object(llm_v2, "llm_chat", side_effect=err) as chat, \
+                mock.patch.object(llm_v2.time, "sleep", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "重试 2 次"):
+                llm_v2._ask_json({"model": "fake"}, "x", [])
+        self.assertEqual(chat.call_count, 3)
 
 
 if __name__ == "__main__":

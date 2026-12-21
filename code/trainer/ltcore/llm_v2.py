@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -127,8 +128,13 @@ GAP_CHECK_PROMPT = (
 
 # ---------- 基础工具 ----------
 
+def _is_content_audit_error(err):
+    s = str(err).lower()
+    return "data_inspection_failed" in s or "inappropriate content" in s
+
+
 def _ask_json(cfg, prompt, images, timeout=120):
-    """发多图问答并解析 JSON；格式错了带原回复请模型重发（最多 3 轮）。"""
+    """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮）。"""
     content = []
     for im in images:
         url, _ = image_data_url(im, max_side=1280)
@@ -137,13 +143,27 @@ def _ask_json(cfg, prompt, images, timeout=120):
     msgs = [{"role": "system", "content": V2_SYSTEM},
             {"role": "user", "content": content}]
     last_err = None
-    for attempt in range(3):
-        text = llm_chat(cfg, msgs, timeout=timeout)
+    parse_attempts = 0
+    audit_retries = 0
+    while parse_attempts < 3:
+        try:
+            text = llm_chat(cfg, msgs, timeout=timeout)
+        except Exception as e:
+            # 云服务图片内容审核偶发误判：等待后原样再次提交，不能一次 400 就当失败。
+            if _is_content_audit_error(e) and audit_retries < 2:
+                audit_retries += 1
+                time.sleep(1.5 * audit_retries)
+                continue
+            if _is_content_audit_error(e):
+                raise RuntimeError("内容审核连续拒绝（已重试 %d 次）：%s"
+                                   % (audit_retries, str(e))) from e
+            raise
         try:
             return extract_json(text)
         except Exception as e:
             last_err = e
-            if attempt >= 2:
+            parse_attempts += 1
+            if parse_attempts >= 3:
                 break
             msgs = msgs + [
                 {"role": "assistant", "content": str(text)[:4000]},
@@ -412,7 +432,24 @@ def _reid_tracklets(cfg, frames, a, b, views_cache):
             "reason": str(obj.get("reason") or "")[:200]}
 
 
-def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None):
+def _reid_view_sig(frames, va, vb):
+    """给本次重认的图片/框取稳定签名，用作跨点击重认缓存键。"""
+    h = hashlib.sha1()
+    h.update(REID_PROMPT.encode("utf-8"))
+    h.update(("|%d|%d|" % (len(va), len(vb))).encode("utf-8"))
+    for sp in list(va) + list(vb):
+        try:
+            p = Path(frames[sp["fi"]])
+            st = p.stat()
+            h.update(("%s|%d|%d|%s;" % (str(p), st.st_size, st.st_mtime_ns,
+                                          ",".join("%.5f" % float(v) for v in sp["box"])))
+                     .encode("utf-8"))
+        except Exception:
+            return None
+    return h.hexdigest()[:24]
+
+
+def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, pid=None):
     """全序列短轨拼接：候选时间不重叠/面积相近 → LLM 重认 → union 合并。"""
     tracks = list(tracks)
     if len(tracks) < 2:
@@ -420,6 +457,7 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None):
     tried = set()
     views_cache = {}
     merges = 0
+    reid_cache_hits = 0
     while True:
         if cancel is not None and cancel.is_set():
             raise _Cancelled()
@@ -446,19 +484,45 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None):
         _, ai, bi = best
         a, b = tracks[ai], tracks[bi]
         tried.add((a["uid"], b["uid"]))
-        try:
-            res = _reid_tracklets(cfg, frames, a, b, views_cache)
-        except Exception as e:
-            # 单对重认失败（如云端内容审核 HTTP 400）不能把整批任务炸掉：
-            # 跳过这一对、保留两条短轨，并标待复核；其余候选继续。
-            msg = str(e)
-            reason = ("重认被服务内容审核拒绝" if "data_inspection_failed" in msg
-                      else "重认请求失败")
-            for tt in (a, b):
-                tt.setdefault("review", []).append(reason + "，未合并")
-            if on_log:
-                on_log("轨迹重认失败，跳过该候选（%s）：%s" % (reason, msg[:240]))
-            continue
+        res = None
+        reid_sig = None
+        if cache is not None and pid:
+            try:
+                va = views_cache.get(a["uid"])
+                if va is None:
+                    va = select_views(frames, a); views_cache[a["uid"]] = va
+                vb = views_cache.get(b["uid"])
+                if vb is None:
+                    vb = select_views(frames, b); views_cache[b["uid"]] = vb
+                reid_sig = _reid_view_sig(frames, va, vb)
+                if reid_sig:
+                    hit = cache.inv_cache_get(pid, "v2reid:" + reid_sig, "reid-v1")
+                    if (hit is not None and isinstance(hit[2], dict)
+                            and isinstance(hit[2].get("result"), dict)):
+                        res = hit[2]["result"]; reid_cache_hits += 1
+            except Exception:
+                res = None
+        if res is None:
+            try:
+                res = _reid_tracklets(cfg, frames, a, b, views_cache)
+            except Exception as e:
+                # 单对重认失败（如云端内容审核 HTTP 400）不能把整批任务炸掉：
+                # 跳过这一对、保留两条短轨，并标待复核；其余候选继续。
+                msg = str(e)
+                reason = ("重认被服务内容审核拒绝" if "data_inspection_failed" in msg
+                          else "重认请求失败")
+                for tt in (a, b):
+                    tt.setdefault("review", []).append(reason + "，未合并")
+                if on_log:
+                    on_log("轨迹重认失败，跳过该候选（%s）：%s" % (reason, msg[:240]))
+                continue
+            # 成功的重认结果本地留存；中断后再点，已问过的候选直接复用，不重头问。
+            if cache is not None and pid and reid_sig:
+                try:
+                    cache.inv_cache_put(pid, "v2reid:" + reid_sig, "reid-v1", [], {},
+                                        {"result": res})
+                except Exception:
+                    pass
         if res["same"]:
             gap = b["start"] - a["end"]
             a["members"] = sorted(a["members"] + b["members"], key=lambda m: m["fi"])
@@ -482,6 +546,8 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None):
             a.setdefault("review", []).append("短轨重认不确定")
             b.setdefault("review", []).append("短轨重认不确定")
     tracks.sort(key=lambda t: (t["start"], t["end"]))
+    if reid_cache_hits and on_log:
+        on_log("轨迹重认缓存命中 %d 次（上次进度复用）" % reid_cache_hits)
     return tracks, merges
 
 
@@ -660,7 +726,7 @@ def _safe_rel(display_name, p):
 def annotate_v2(cfg, images, project_root=None, display_name=None,
                 existing_classes=None, existing_desc=None, existing_meta=None,
                 auto_add=True, workers=None, cancel=None, on_log=None,
-                cache=None, pid=None):
+                cache=None, pid=None, progress=None):
     """执行大模型标注流程 v2，返回 manifest（含 tracks / dictionary / review）。
 
     说明：本函数会对所有传入 images 做“每帧一次找框”；调用方决定最终写哪些帧。
@@ -671,6 +737,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         return {"names": list(existing_classes or []), "desc": {}, "meta": {}, "aliases": {},
                 "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [], "stats": {},
                 "keyframes": []}
+    if progress is not None:
+        progress.clear()
+        progress.update({"stage": "detect", "label": "找框", "done": 0, "total": len(images)})
     display_name = display_name or (lambda p: Path(p).name)
     w = max(1, min(MAX_WORKERS, int(workers or cfg.get("workers") or 32)))
     cancel = cancel or _NeverCancel()
@@ -694,6 +763,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             except Exception:
                 pass
         pend.append(p)
+    if progress is not None:
+        progress["done"] = len(images) - len(pend)
     if on_log:
         on_log("找框：%d 帧（复用缓存 %d 帧）…" % (len(pend), len(images) - len(pend)))
     if pend:
@@ -702,6 +773,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             done = 0
             for fut in as_completed(futs):
                 p = futs[fut]; done += 1
+                if progress is not None:
+                    progress["done"] = len(images) - len(pend) + done
                 if cancel.is_set():
                     for f in futs:
                         f.cancel()
@@ -724,25 +797,34 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         if cancel.is_set():
             raise _Cancelled()
     detect_calls = len(pend)
+    if progress is not None:
+        progress.update({"stage": "stitch", "label": "轨迹重认", "done": 0,
+                         "total": max(1, len(seqs))})
 
     # ---------------- 2) 几何短轨 + 漏读拼接 ----------------
     all_tracks = []
     total_initial_tracklets = 0
     total_merges = 0
-    for seq in seqs:
+    for si, seq in enumerate(seqs):
         fds = [dets[p] for p in seq]
         tks = build_geometry_tracklets(fds)
         total_initial_tracklets += len(tks)
-        tks, merges = stitch_tracklets(cfg, seq, tks, on_log=on_log, cancel=cancel)
+        tks, merges = stitch_tracklets(cfg, seq, tks, on_log=on_log, cancel=cancel,
+                                         cache=cache, pid=pid)
         total_merges += merges
         for tr in tks:
             tr["seq"] = seq
         all_tracks.extend(tks)
+        if progress is not None:
+            progress["done"] = si + 1
     if on_log:
         on_log("轨迹：短轨 %d 条 → 拼接后 %d 条（LLM 重认通过 %d 次）" % (
             total_initial_tracklets, len(all_tracks), total_merges))
     if cancel.is_set():
         raise _Cancelled()
+    if progress is not None:
+        progress.update({"stage": "gap", "label": "缺口补查", "done": 0,
+                         "total": max(1, len(all_tracks))})
 
     # ---------------- 3) 缺口定向补查 ----------------
     gap_checks = 0; gap_filled = 0
@@ -811,6 +893,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         on_log("缺口定向补查：检查 %d 帧，补回 %d 个框" % (gap_checks, gap_filled))
     if cancel.is_set():
         raise _Cancelled()
+    if progress is not None:
+        progress.update({"stage": "describe", "label": "候选描述", "done": 0,
+                         "total": max(1, len(all_tracks))})
 
     # ---------------- 4) 最佳视角 + 候选描述 ----------------
     view_specs = {}
@@ -830,6 +915,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         done = 0
         for fut in as_completed(futs):
             i = futs[fut]; done += 1
+            if progress is not None:
+                progress["done"] = done
             if cancel.is_set():
                 for f in futs: f.cancel()
                 break
@@ -852,10 +939,15 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     unusable = {i for i, d in describes.items() if not d.get("usable", True)}
 
     # ---------------- 5) 词典 ----------------
+    if progress is not None:
+        progress.update({"stage": "dictionary", "label": "词典", "done": 0, "total": 1})
     class_names, cdesc, cmeta, alias_map, final_defs = build_dictionary(
         cfg, candidates, existing_classes or [], existing_desc or {}, existing_meta or {},
         auto_add=auto_add, on_log=on_log)
     name_set = set(class_names)
+    if progress is not None:
+        progress.update({"stage": "classify", "label": "轨迹定类", "done": 0,
+                         "total": max(1, len(all_tracks))})
     if on_log:
         on_log("词典：%d 类（候选 %d 个）" % (len(class_names), len(candidates)))
 
@@ -873,6 +965,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             done = 0
             for fut in as_completed(futs):
                 i = futs[fut]; done += 1
+                if progress is not None:
+                    progress["done"] = done
                 if cancel.is_set():
                     for f in futs: f.cancel()
                     break
@@ -944,6 +1038,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
              "merges": total_merges, "gap_checks": gap_checks, "gap_filled": gap_filled,
              "classes": len(class_names), "unresolved": unresolved, "review": len(review),
              "dropped_unusable": len(unusable)}
+    if progress is not None:
+        progress.update({"stage": "done", "label": "完成", "done": len(all_tracks),
+                         "total": max(1, len(all_tracks))})
     return {"names": class_names, "desc": desc_out, "meta": meta_out,
             "aliases": alias_map, "dictionary": final_defs,
             "frames": frames, "tracks": tracks_out, "review": review, "stats": stats, "v2": True,

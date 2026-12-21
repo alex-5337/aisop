@@ -4672,6 +4672,7 @@ class App:
         meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
         pid = self._project_id()
         workers = self.ai_workers
+        progress = {}
 
         def worker():
             t0 = time.time()
@@ -4683,15 +4684,29 @@ class App:
                                   auto_add=auto_add, workers=workers,
                                   cancel=self._ai_cancel,
                                   on_log=lambda m: self.q.put(("ai_log", m)),
-                                  cache=self.project_store, pid=pid)
+                                  cache=self.project_store, pid=pid, progress=progress)
                 self.q.put(("ai_v2_result", (res, list(targets), time.time() - t0)))
             except Exception as e:
                 elapsed = time.time() - t0
                 cancelled = self._ai_cancel.is_set()
+                # 记下中断时的阶段/进度；跑过的找框与重认结果在项目缓存里，重新点击可接着复用。
+                saved_progress = dict(progress or {})
+                saved_progress.update({"finished": False, "cancelled": bool(cancelled),
+                                       "updated": time.time()})
+                try:
+                    self.project_store.set_app_state("v2_progress_" + str(pid),
+                                                     json.dumps(saved_progress, ensure_ascii=False))
+                except Exception:
+                    pass
+                stage_text = ""
+                if progress:
+                    stage_text = "中断时进度：%s %s/%s。已保存进度；重新点击「批量标注」会复用已完成的找框/重认结果继续。" % (
+                        progress.get("label") or progress.get("stage") or "",
+                        progress.get("done", "?"), progress.get("total", "?"))
                 if cancelled:
-                    self.q.put(("ai_log", "已停止 AI 批量标注（原标注未变）"))
+                    self.q.put(("ai_log", "已停止 AI 批量标注（原标注未变）。" + stage_text))
                 else:
-                    self.q.put(("ai_log", "批量标注异常中断：" + str(e)))
+                    self.q.put(("ai_log", "批量标注异常中断：" + str(e) + (("；" + stage_text) if stage_text else "")))
                 self.q.put(("ai_batch_done", (0, len(targets), cancelled, elapsed)))
         threading.Thread(target=worker, daemon=True).start()
 
