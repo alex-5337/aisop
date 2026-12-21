@@ -32,7 +32,7 @@ from ltcore.db import Database, LlmConfigStore, ProjectStore
 from ltcore.keyframes import select_keyframes_for_project, split_images_by_source
 from ltcore.llm import (_crop_rect, _padded_rect, annotate_batch, build_manifest,
                         detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature)
-from ltcore.llm_v2 import annotate_v2, pipeline_signature_v2
+from ltcore.llm_v2 import annotate_v2, archive_manual_crops, pipeline_signature_v2
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
                           img_display_name, label_path, probe_video, read_classes,
@@ -5975,6 +5975,15 @@ class App:
                 self.log(f"{n} 个框未指定物料，已暂归「{ph}」（点框后可在「选中框物料」改）")
         lp = self._label_path(self.images[self.cur])
         write_label_file(lp, self.boxes)
+        # 手工框同样切图存档：物料清单对人工补框也有图像依据；缺参考图的类顺手补上
+        try:
+            ents = [(self.classes[b[0]], b[1:5]) for b in self.boxes
+                    if 0 <= b[0] < len(self.classes)]
+            nc, nr = archive_manual_crops(self.project_root, self.images[self.cur], ents)
+            if nc and not silent:
+                self.log(f"手工框切图存档：{nc} 张" + (f"，补参考图 {nr} 类" if nr else ""))
+        except Exception:
+            pass
         self._set_label_cache(self.images[self.cur], self.boxes)
         self.dirty = False
         self._refresh_counts()

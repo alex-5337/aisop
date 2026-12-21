@@ -947,5 +947,44 @@ class TestAskJsonRetry(unittest.TestCase):
         self.assertEqual(chat.call_count, 3)
 
 
+class TestOntologyWiring(unittest.TestCase):
+    def test_guide_wired_into_describe_and_lexicon(self):
+        for p in (llm_v2.DESCRIBE_PROMPT, llm_v2.LEXICON_PROMPT):
+            self.assertIn("本体论规范", p)
+            self.assertIn("叉号标签", p)  # 标签按内容命名的硬关系
+            self.assertIn("偶然属性", p)
+
+    def test_detect_liner_scope_separates_integral_dividers(self):
+        self.assertIn("可独立取出", llm_v2.DETECT_PROMPT)
+        self.assertIn("一体成型", llm_v2.DETECT_PROMPT)
+        self.assertIn("一体成型", llm_v2.DESCRIBE_PROMPT)
+        self.assertIn("一体成型", llm_v2.DETECT_MISS_PROMPT)
+
+
+class TestArchiveManualCrops(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="manual_crops_", ignore_cleanup_errors=True)
+        self.root = Path(self._tmp.name)
+        self.img = _make_image(self.root / "images" / "video" / "v1" / "m001.png", seed=3)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_crops_and_missing_refs_filled_without_overwrite(self):
+        entries = [("白色泡沫衬垫", BOX_A), ("牛皮纸包装包裹", BOX_B), ("", BOX_A)]
+        nc, nr = llm_v2.archive_manual_crops(self.root, self.img, entries)
+        self.assertEqual((nc, nr), (2, 2))
+        self.assertTrue((self.root / "crops" / "manual_m001_0.jpg").exists())
+        self.assertTrue((self.root / "material_refs" / "白色泡沫衬垫.jpg").exists())
+        # 再次保存：切图照存，已有参考图不覆盖
+        before = (self.root / "material_refs" / "白色泡沫衬垫.jpg").read_bytes()
+        nc2, nr2 = llm_v2.archive_manual_crops(self.root, self.img, entries[:1])
+        self.assertEqual((nc2, nr2), (1, 0))
+        self.assertEqual((self.root / "material_refs" / "白色泡沫衬垫.jpg").read_bytes(), before)
+
+    def test_no_project_root_is_noop(self):
+        self.assertEqual(llm_v2.archive_manual_crops(None, self.img, [("甲", BOX_A)]), (0, 0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

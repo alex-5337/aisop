@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from . import llm as _llm
-from .config import MAX_WORKERS, ONTOLOGY_FIELDS
+from .config import MAX_WORKERS, ONTOLOGY_FIELDS, ONTOLOGY_GUIDE
 from .paths import safe_dir_name
 from .keyframes import split_images_by_source
 from .llm import (_ahash, _crop_rect, _crop_sharpness, _hash_dist, _iou,
@@ -54,8 +54,9 @@ DETECT_PROMPT = (
     "2. 不要框大片背景、非目标的固定结构表面、设备光源、阴影、反光或残影。\n"
     "3. 部分可见的物体也按可见部分框出；不要因为颜色深、尺寸小或被遮挡就忽略。\n"
     "4. 同一个物体不要重复输出多个框。\n"
-    "5. 隔间/容器底部的泡沫、珍珠棉、纸垫等衬垫也是独立目标，单独成框；"
-    "即使颜色与背景相近、被产品部分压住，也要框出可见部分。\n"
+    "5. 可独立取出的衬垫/护角（泡沫、珍珠棉、纸垫等）是独立目标，单独成框；"
+    "即使颜色与背景相近、被产品部分压住，也要框出可见部分。"
+    "与箱体一体成型的隔板/隔层/内衬属于箱体结构，不单独成框。\n"
     "6. box 用 0~1000 的归一化整数坐标 [x1,y1,x2,y2]（左上到右下）。\n"
     "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\"}]}；"
     "没有目标输出 {\"objects\":[]}。confidence 只表示你对“这是一个独立物体”的把握。"
@@ -88,7 +89,7 @@ DETECT_MISS_PROMPT = (
     "图中红框是已标注的目标。请检查还有哪些独立存在的实体物品没有被框到。\n"
     "范围：零部件、工具、电子设备、线缆、日用品，以及包装辅材（纸包包裹、纸板、折叠纸板、泡沫、珍珠棉、"
     "衬垫、气泡膜、塑料袋、护角、纸袋等）；纸箱里的包装辅材与隔间底部的衬垫也算目标。\n"
-    "不算：人体/衣物、家具、桌面/地面/墙面等固定结构、灯光/阴影/反光。\n"
+    "不算：人体/衣物、家具、桌面/地面/墙面等固定结构、灯光/阴影/反光、与箱体一体成型的隔板/隔层。\n"
     "只输出漏掉的目标，每个独立目标一个框，框紧贴可见轮廓；并排/堆叠的多个物体分别成框；已框过的不要重复输出。\n"
     "box 用 0~1000 归一化整数坐标 [x1,y1,x2,y2]（相对原图）。\n"
     "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\"}]}；"
@@ -100,8 +101,10 @@ DESCRIBE_PROMPT = (
     "先判断裁剪主体是不是标注目标：独立存在的实体物料，包括产品/零部件/工具/电子设备/线缆/日用品，"
     "以及包装辅材（纸包包裹、纸板/折叠纸板、泡沫/珍珠棉/衬垫、护角、塑料袋、纸袋等）。"
     "包装辅材是标注目标，usable 填 true 正常命名，不得当作背景或场景结构。\n"
-    "只有主体是人体/身体部位、衣物鞋帽等穿戴物、门窗/桌面/墙面等固定结构、家具设施、灯光/阴影/反光，"
-    "或严重模糊、遮挡看不清时，才 usable 填 false，name 留空，直接输出 JSON，不要命名。\n"
+    "只有主体是人体/身体部位、衣物鞋帽等穿戴物、门窗/桌面/墙面等固定结构、家具设施、灯光/阴影/反光、"
+    "与箱体一体成型的隔板/隔层（属箱体结构），"
+    "或严重模糊、遮挡看不清时，才 usable 填 false，name 留空，直接输出 JSON，不要命名。"
+    "可独立取出的衬垫/护角是标注目标，不得判为非目标。\n"
     "要求：\n"
     "1. 名称 2~10 个汉字（可含字母数字），格式为[最显著且稳定的区分特征]+[品类词]。"
     "必须有区分度，不能只用笼统词。\n"
@@ -129,6 +132,9 @@ LEXICON_PROMPT = (
     "5. 只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"definition\":\"本质定义\","
     "\"aliases\":[\"别名\"],\"confusing\":\"与易混类的区别\"}]}"
 )
+# 本体论规范全文接入：本质/偶然属性细则与本体关系（标签按内容命名、整体与部分分开等）
+DESCRIBE_PROMPT = DESCRIBE_PROMPT + "\n本体论规范：\n" + ONTOLOGY_GUIDE
+LEXICON_PROMPT = LEXICON_PROMPT + "\n本体论规范：\n" + ONTOLOGY_GUIDE
 
 CLASSIFY_PROMPT = (
     "下面是本项目的规范类别词典，每行是 类别名：本质定义。\n"
@@ -1145,6 +1151,39 @@ def _run_pool(jobs, fn, w, cancel, progress=None, on_log=None, log_every=10, lab
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
     return out
+
+
+def archive_manual_crops(project_root, img_path, entries):
+    """手工补框保存时切图存档：crops/manual_<图名>_<序号>.jpg；该类缺参考图时补 material_refs。
+
+    entries=[(类名, [x,y,w,h])…]（归一化框）。不覆盖已有参考图（自动选图更可信）。
+    返回 (切图数, 补参考图数)。
+    """
+    if project_root is None or not entries:
+        return 0, 0
+    root = Path(project_root)
+    crop_dir = root / "crops"
+    ref_dir = root / "material_refs"
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    stem = Path(img_path).stem
+    n_crop = n_ref = 0
+    with Image.open(img_path) as src:
+        im = src.convert("RGB")
+        for i, (name, box) in enumerate(entries):
+            if not name:
+                continue
+            try:
+                cp = crop_dir / ("manual_%s_%d.jpg" % (stem, i))
+                _crop_rect(im, _padded_rect(box, 0.05)).save(cp, quality=88)
+                n_crop += 1
+                dst = ref_dir / (safe_dir_name(name) + ".jpg")
+                if not dst.exists():
+                    shutil.copyfile(cp, dst)
+                    n_ref += 1
+            except Exception:
+                continue
+    return n_crop, n_ref
 
 
 def annotate_v2(cfg, images, project_root=None, display_name=None,
