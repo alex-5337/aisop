@@ -32,6 +32,7 @@ from ltcore.db import Database, LlmConfigStore, ProjectStore
 from ltcore.keyframes import select_keyframes_for_project, split_images_by_source
 from ltcore.llm import (annotate_batch, build_manifest, detect_boxes, llm_chat,
                         manifest_frame_boxes, prompt_signature)
+from ltcore.llm_v2 import annotate_v2, pipeline_signature_v2
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
                           img_display_name, label_path, probe_video, read_classes,
@@ -1835,6 +1836,7 @@ class App:
         self._ai_mode = ""
         self._ai_cancel = threading.Event()
         self.ai_manifest = None
+        self.ai_flow_v2 = os.environ.get("AISOP_AI_FLOW", "").strip().lower() != "v1"
         # 批量标注幻灯片：哪张完成就切到哪张展示（队列匀速播放 + 扫描入场动画）
         self._slide_queue = []
         self._slide_job = None
@@ -4131,7 +4133,22 @@ class App:
         if pid:
             data = self.project_store.manifest_get(pid)
             if data and data.get("names"):
-                # 附上同版本盘点生成的逐帧标注框（边认边标）；版本/关键帧对不上则丢弃
+                try:
+                    raw_v2 = self.project_store.get_app_state(f"v2_state_{pid}")
+                    if raw_v2:
+                        saved_v2 = json.loads(raw_v2)
+                        if (isinstance(saved_v2, dict) and saved_v2.get("v2")
+                                and list(saved_v2.get("names") or []) == list(data.get("names") or [])):
+                            for k in ("frames", "tracks", "dictionary", "review", "stats"):
+                                if k in saved_v2:
+                                    data[k] = saved_v2.get(k)
+                            data["v2"] = True
+                            self.ai_manifest = data
+                            self._refresh_manifest_label()
+                            return
+                except Exception:
+                    pass
+                # 旧版：附上同版本盘点生成的逐帧标注框（边认边标）；版本/关键帧对不上则丢弃
                 try:
                     raw = self.project_store.get_app_state(f"auto_labels_{pid}")
                     if raw:
@@ -4150,9 +4167,36 @@ class App:
             return
         if self.ai_manifest:
             n = len(self.ai_manifest.get("names", []))
-            self.ai_manifest_label.configure(text=f"基准: {n} 类物料", fg=GREEN)
+            if self.ai_manifest.get("v2"):
+                nr = len(self.ai_manifest.get("review") or [])
+                text = f"词典: {n} 类 · 待复核 {nr}" if nr else f"词典: {n} 类"
+                self.ai_manifest_label.configure(text=text, fg=GREEN)
+            else:
+                self.ai_manifest_label.configure(text=f"基准: {n} 类物料", fg=GREEN)
         else:
             self.ai_manifest_label.configure(text="基准: 未建立", fg=DIM)
+
+    def _persist_v2_result(self, res):
+        """把 v2 结果落库：物料清单/别名 + v2_state JSON（含 track/词典/待复核）。"""
+        pid = self._project_id()
+        if not pid:
+            return
+        try:
+            self.project_store.manifest_save(pid, {
+                "names": list(res.get("names") or []),
+                "desc": res.get("desc") or {},
+                "meta": res.get("meta") or {},
+                "aliases": res.get("aliases") or {},
+                "keyframes": [],
+            }, replace=True)
+            self.project_store.set_app_state(f"v2_state_{pid}",
+                                               json.dumps(res, ensure_ascii=False))
+            try:
+                self.project_store.set_app_state(f"v2_sig_{pid}", pipeline_signature_v2(self.llm_cfg))
+            except Exception:
+                pass
+        except Exception as e:
+            self.log(f"保存 v2 标注状态失败：{e}")
 
     def _project_keyframes(self, thr=None):
         """当前参与 AI 盘点的帧：独立图片全部参与；视频帧按「AI 看图间隔」自动取锚点帧，
@@ -4272,6 +4316,14 @@ class App:
             self.log(f"保存「自动新增物料」开关失败：{e}")
         self._sync_auto_add_chk()
         if enabled:
+            if self.ai_flow_v2:
+                self.log("自动新增物料：开（下次 AI 标注按新流程建立/扩展词典）")
+                if not self.images:
+                    self.log("尚未导入图片：导入后执行 AI 标注会建立词典")
+                elif not self.llm_cfg.get("api_key"):
+                    self.log("尚未配置 API Key：请先在「接口设置」中填写")
+                self._set_ai_ui()
+                return
             self.log("自动新增物料：开（盘点识别物料，可新增类别；视频按「AI 看图间隔」取锚点帧，其余帧本地跟踪补全）")
             if not self.images:
                 self.log("尚未导入图片：导入后执行 AI 标注时会自动盘点识别物料")
@@ -4282,7 +4334,7 @@ class App:
                 if self._start_manifest_build():
                     return  # _start_manifest_build 内已刷新按钮状态
         else:
-            self.log("自动新增物料：关（仅按现有物料清单标注，不盘点）")
+            self.log("自动新增物料：关（按现有词典/物料清单标注，不新增类别）")
         self._set_ai_ui()
 
     def _start_manifest_build(self):
@@ -4313,6 +4365,8 @@ class App:
             return False
         if not manifest or not manifest.get("names"):
             return True
+        if manifest.get("v2"):
+            return False
         if not isinstance(manifest.get("frames"), dict):
             return True  # 旧版基准没有逐帧标注结果，重算一次（命中缓存时很快）
         pid = self._project_id()
@@ -4370,6 +4424,9 @@ class App:
         if not self.llm_cfg.get("api_key"):
             self.open_ai_settings()
             return
+        if self.ai_flow_v2:
+            self._ai_annotate_current_v2()
+            return
         auto_add = bool(self.ai_auto_add_var.get())
         if auto_add:
             manifest = self.ai_manifest
@@ -4417,6 +4474,47 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _ai_annotate_current_v2(self):
+        """标注当前图 · v2：单帧也走 单次找框 → 候选/词典 → 逐轨迹定类。"""
+        auto_add = bool(self.ai_auto_add_var.get())
+        if not auto_add and not self.classes:
+            messagebox.showwarning(
+                "无法标注",
+                "当前未勾选「自动新增物料」，请先添加或导入物料清单，"
+                "或勾选后由大模型自动新增物料。", parent=self.root)
+            return
+        self._ai_busy = True
+        self._ai_mode = "single"
+        self._set_ai_ui()
+        p = self.images[self.cur]
+        root = self.project_root
+        disp = lambda q: img_display_name(q, root)
+        class_snapshot = list(self.classes)
+        desc_snapshot = dict(self.material_descs)
+        meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
+        pid = self._project_id()
+        mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 类）"
+        self.log(f"AI 标注中（v2）：{p.name}（模式：{mode_txt}，模型 {self.llm_cfg['model']}）…")
+
+        def worker():
+            t0 = time.time()
+            try:
+                res = annotate_v2(self.llm_cfg, [p], root, display_name=disp,
+                                  existing_classes=class_snapshot,
+                                  existing_desc=desc_snapshot,
+                                  existing_meta=meta_snapshot,
+                                  auto_add=auto_add, workers=self.ai_workers,
+                                  cancel=self._ai_cancel,
+                                  on_log=lambda m: self.q.put(("ai_log", m)),
+                                  cache=self.project_store, pid=pid)
+                self.q.put(("ai_manifest", res))
+                rel = disp(p)
+                named = [tuple(b) for b in (res.get("frames") or {}).get(rel, [])]
+                self.q.put(("ai_one", (p, named, "", time.time() - t0)))
+            except Exception as e:
+                self.q.put(("ai_one", (p, None, str(e), time.time() - t0)))
+        threading.Thread(target=worker, daemon=True).start()
+
     def _ai_batch_click(self):
         if self._ai_busy:
             if self._ai_mode == "batch":
@@ -4428,6 +4526,9 @@ class App:
             return
         if not self.llm_cfg.get("api_key"):
             self.open_ai_settings()
+            return
+        if self.ai_flow_v2:
+            self._ai_batch_click_v2()
             return
         auto_add = bool(self.ai_auto_add_var.get())
         if not auto_add and not self.classes:
@@ -4524,6 +4625,131 @@ class App:
             self.q.put(("ai_batch_done", summary))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _ai_batch_click_v2(self):
+        """批量未标注 · 新流程（单次全帧找框 → 短轨/漏读重认 → 词典 → 逐轨迹定类）。"""
+        auto_add = bool(self.ai_auto_add_var.get())
+        if not auto_add and not self.classes:
+            messagebox.showwarning(
+                "无法标注",
+                "当前未勾选「自动新增物料」，且现有物料清单为空。\n"
+                "请先添加/导入物料清单，或勾选「自动新增物料」后重试。", parent=self.root)
+            return
+        targets = []
+        for p in self.images:
+            lp = self._label_path(p)
+            if not (lp.exists() and lp.read_text("utf-8").strip()):
+                targets.append(p)
+        if not targets:
+            self.log("所有图片都已标注，没有需要批量标注的图片")
+            return
+        if auto_add:
+            mode_desc = "新流程：全帧找框 → 轨迹一致性 → 词典 → 逐轨迹定类（自动扩展词典）"
+        else:
+            mode_desc = f"新流程：按现有词典（{len(self.classes)} 类）定类，不新增类别"
+        if not messagebox.askyesno(
+                "批量 AI 标注（新流程）",
+                f"将对 {len(targets)} 张未标注图片用新流程自动标注"
+                f"（{self.llm_cfg['model']}，{self.ai_workers} 并发）。\n{mode_desc}。\n"
+                "新流程会读取全部图片做前后帧上下文，但只写入上述未标注图片；"
+                "期间可点「停止批量标注」中断。是否继续？",
+                parent=self.root):
+            return
+        self._ai_busy = True
+        self._ai_mode = "batch"
+        self._ai_cancel.clear()
+        self._stop_slides()
+        self._batch_done_n = 0
+        self._batch_total = len(targets)
+        self._set_ai_ui()
+        self.log(f"开始 AI 批量标注 v2：{len(targets)} 张未标注图片，全帧上下文 {len(self.images)} 张，"
+                 f"{self.ai_workers} 并发（模型 {self.llm_cfg['model']}）")
+        images_snapshot = list(self.images)
+        root = self.project_root
+        disp = lambda q: img_display_name(q, root)
+        classes_snapshot = list(self.classes)
+        desc_snapshot = dict(self.material_descs)
+        meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
+        pid = self._project_id()
+        workers = self.ai_workers
+
+        def worker():
+            t0 = time.time()
+            try:
+                res = annotate_v2(self.llm_cfg, images_snapshot, root, display_name=disp,
+                                  existing_classes=classes_snapshot,
+                                  existing_desc=desc_snapshot,
+                                  existing_meta=meta_snapshot,
+                                  auto_add=auto_add, workers=workers,
+                                  cancel=self._ai_cancel,
+                                  on_log=lambda m: self.q.put(("ai_log", m)),
+                                  cache=self.project_store, pid=pid)
+                self.q.put(("ai_v2_result", (res, list(targets), time.time() - t0)))
+            except Exception as e:
+                elapsed = time.time() - t0
+                cancelled = self._ai_cancel.is_set()
+                if cancelled:
+                    self.q.put(("ai_log", "已停止 AI 批量标注（原标注未变）"))
+                else:
+                    self.q.put(("ai_log", "批量标注异常中断：" + str(e)))
+                self.q.put(("ai_batch_done", (0, len(targets), cancelled, elapsed)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_v2_batch_result(self, res, targets, elapsed):
+        """把 v2 批量结果同步到 UI 并写入 targets 的 YOLO 标签。"""
+        self.ai_manifest = res
+        self._refresh_manifest_label()
+        new_names = [n for n in (res.get("names") or []) if n]
+        descs = res.get("desc") or {}
+        metas = res.get("meta") or {}
+        self.classes = list(new_names)
+        self.material_descs = {n: (descs.get(n, "") or "") for n in new_names}
+        self.material_metas = {n: dict(metas.get(n) or {}) for n in new_names if metas.get(n)}
+        self.sel_class = 0 if new_names else -1
+        self._persist_v2_result(res)
+        if self.dataset_root is not None:
+            try:
+                self.save_classes(silent=True)
+            except Exception:
+                pass
+        idx = {n: i for i, n in enumerate(self.classes)}
+        frames = res.get("frames") or {}
+        n_written = 0
+        for p in targets:
+            rel = self._img_display_name(p)
+            raw = frames.get(rel) or []
+            boxes = []
+            for item in raw:
+                if not isinstance(item, (list, tuple)) or len(item) != 5:
+                    continue
+                nm = str(item[0])
+                if nm not in idx:
+                    continue
+                try:
+                    x, y, w, h = [float(v) for v in item[1:]]
+                except Exception:
+                    continue
+                boxes.append([idx[nm], x, y, w, h])
+            write_label_file(self._label_path(p), boxes)
+            self._set_label_cache(p, boxes)
+            n_written += 1
+        self._refresh_counts()
+        self._refresh_classes()
+        self._refresh_list()
+        self._refresh_status()
+        st = res.get("stats") or {}
+        self.log("新流程完成：写入 %d 张未标注图片（找框 %s 帧，轨迹 %s 条，"
+                 "漏读重认合并 %s 次，缺口补回 %s 框，词典 %s 类，待复核 %s 条）" % (
+                     n_written, st.get("detect_calls", "-"), st.get("tracks", "-"),
+                     st.get("merges", 0), st.get("gap_filled", 0),
+                     st.get("classes", len(new_names)), st.get("review", 0)))
+        for r in (res.get("review") or [])[:10]:
+            reasons = "、".join(str(x) for x in (r.get("reasons") or []))
+            self.log("待复核 track %s：%s" % (r.get("track_id"), reasons))
+        if 0 <= self.cur < len(self.images) and self.images[self.cur] in targets:
+            self.dirty = False
+            self.load_image(self.cur)
+        return n_written
 
     def _refresh_counts(self):
         self.counts = [0] * len(self.classes)
@@ -6585,6 +6811,10 @@ class App:
                     self._refresh_status()
                     dt_tag = "直接采用盘点结果" if dt < 0 else f"{dt:.1f} 秒"
                     self.log(f"AI 标注 {p.name} → {len(boxes)} 个框（{dt_tag}）")
+                elif kind == "ai_v2_result":
+                    res, targets, elapsed = payload
+                    self._apply_v2_batch_result(res, targets, elapsed)
+                    self.q.put(("ai_batch_done", (len(targets), len(targets), False, elapsed)))
                 elif kind == "ai_batch_done":
                     okc, total, cancelled, total_time = payload
                     self._ai_busy = False
@@ -6629,6 +6859,8 @@ class App:
                                 except OSError:
                                     pass
                             self.log(f"物料清单已同步为盘点结果：共 {len(new_names)} 类")
+                    if payload and payload.get("v2"):
+                        self._persist_v2_result(payload)
                     if self._ai_mode == "manifest":
                         self._ai_busy = False
                         self._ai_mode = ""
