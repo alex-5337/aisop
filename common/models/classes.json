@@ -1,0 +1,13 @@
+{
+  "classes": [
+    "20261210_CAMERA",
+    "20261210_LENS",
+    "20261210_3CELL_DIVIDER",
+    "20261210_RX3588",
+    "20261210_BOX"
+  ],
+  "source": "project 12 class_schema",
+  "class_fingerprint": "b1947c021125b30f",
+  "num_classes": 5,
+  "onnx_file": "best.onnx"
+}
