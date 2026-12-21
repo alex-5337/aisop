@@ -5,6 +5,7 @@ r"""llm_v2 单元测试（不联网；所有 LLM 调用均被 patch；ReID 模�
 """
 from __future__ import annotations
 
+import contextlib
 import sys
 import tempfile
 import unittest
@@ -52,10 +53,15 @@ def _frame_seed(im):
     return int(np.asarray(im.convert("RGB"))[0, 0, 0])
 
 
+@contextlib.contextmanager
 def _patch_llm(fake):
     def bad_chat(*a, **k):
         raise AssertionError("测试中不应发生真实 LLM 调用")
-    return mock.patch.multiple(llm_v2, _ask_json=fake, llm_chat=bad_chat)
+    def no_focus(*a, **k):
+        return {"name": "", "desc": "", "meta": {}, "label": {"text": ""}, "zooms": 0}
+    with mock.patch.multiple(llm_v2, _ask_json=fake, llm_chat=bad_chat), \
+            mock.patch.object(llm_v2._llm, "_focus_one", no_focus):
+        yield
 
 
 def _no_reid():
@@ -716,6 +722,89 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         tr = res["tracks"][0]
         self.assertEqual(tr["class"], "测试蓝盒")
         self.assertIn("视觉复核与参考图不符", tr["review"])
+
+    def _zoom_base_fake(self, classify_conf="low", lexicon=None):
+        lexicon = lexicon or [{"name": "测试蓝盒", "definition": "蓝色测试盒",
+                               "aliases": ["测试蓝盒"], "confusing": ""}]
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
+            if k == "miss":
+                return {"objects": []}
+            if k in ("arbitrate", "arbitrate_batch"):
+                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": ""}]}
+            if k == "gap":
+                return {"present": False}
+            if k == "describe":
+                return {"usable": True, "name": "测试蓝盒", "desc": "蓝色盒子",
+                        "meta": {}, "distinguish": ""}
+            if k == "lexicon":
+                return {"classes": lexicon}
+            if k == "classify":
+                return {"class": "测试蓝盒", "confidence": classify_conf, "reason": ""}
+            if k == "confirm":
+                return {"same_kind": True, "reason": ""}
+            raise AssertionError(k)
+        return fake
+
+    def test_zoom_refine_reads_label_into_desc(self):
+        frames = self._make_seq(2, sub="vid_zoom")
+        calls = []
+        def fake_focus(cfg, im, rect, **kw):
+            calls.append(kw)
+            return {"name": "测试蓝盒", "desc": "", "meta": {},
+                    "label": {"text": "S123"}, "zooms": 1}
+        with _patch_llm(self._zoom_base_fake()), _no_reid(), \
+                mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        tr = res["tracks"][0]
+        self.assertEqual(tr["class"], "测试蓝盒")
+        self.assertIn("zoom 读标：S123", tr["review"])
+        self.assertIn("标签：S123", res["desc"]["测试蓝盒"])
+        self.assertTrue(calls)
+        for kw in calls:
+            self.assertEqual(kw.get("max_zooms"), 2)
+
+    def test_zoom_refine_reclassifies_when_reads_agree(self):
+        frames = self._make_seq(2, sub="vid_zoom_cls")
+        lex = [{"name": "测试蓝盒", "definition": "", "aliases": ["测试蓝盒"], "confusing": ""},
+               {"name": "测试红盒", "definition": "", "aliases": ["测试红盒"], "confusing": ""}]
+        def fake_focus(cfg, im, rect, **kw):
+            return {"name": "测试红盒", "desc": "", "meta": {}, "label": {"text": ""}, "zooms": 0}
+        with _patch_llm(self._zoom_base_fake(lexicon=lex)), _no_reid(), \
+                mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        tr = res["tracks"][0]
+        self.assertEqual(tr["class"], "测试红盒")
+        self.assertIn("zoom 精看改判", tr["review"])
+
+    def test_zoom_skips_high_confidence_tracks(self):
+        frames = self._make_seq(2, sub="vid_zoom_hi")
+        def boom(cfg, im, rect, **kw):
+            raise AssertionError("高置信轨迹不应启用 zoom 精看")
+        with _patch_llm(self._zoom_base_fake(classify_conf="high")), _no_reid(), \
+                mock.patch.object(llm_v2._llm, "_focus_one", boom):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        self.assertEqual(res["tracks"][0]["class"], "测试蓝盒")
+
+    def test_zoom_label_conflict_stays_empty(self):
+        frames = self._make_seq(2, sub="vid_zoom_conf")
+        n = [0]
+        def fake_focus(cfg, im, rect, **kw):
+            n[0] += 1
+            return {"name": "测试蓝盒", "desc": "", "meta": {},
+                    "label": {"text": "A" if n[0] == 1 else "B"}, "zooms": 0}
+        with _patch_llm(self._zoom_base_fake()), _no_reid(), \
+                mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        tr = res["tracks"][0]
+        self.assertFalse(any(r.startswith("zoom 读标") for r in tr["review"]))
+        self.assertNotIn("标签：", res["desc"]["测试蓝盒"])
 
     def test_gap_check_adds_gap_member_into_track(self):
         frames = self._make_seq(4, sub="vid_gap")

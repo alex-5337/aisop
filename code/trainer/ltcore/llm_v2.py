@@ -39,6 +39,7 @@ VLM_CONF = 0.80       # 大模型仲裁 confidence ≥ 此值且判同一：自�
 VLM_BATCH = 4         # 大模型每批处理的对数
 VLM_TEMP = 0.1        # 仲裁低温度，保证输出稳定
 MAX_ARB_PAIRS = 120   # 单序列仲裁预算上限：超出只仲裁相似度最高的这些对，其余按独立轨迹处理
+ZOOM_MAX_ROUNDS = 2   # zoom 精看每视图自主放大轮数上限（仅低置信/兜底轨迹启用，控制成本）
 MAX_GAP_CHECKS = 200  # 缺口补查预算上限：超出只查前这些帧，避免碎片轨迹触发大量串行补查
 # 数据回流质量权重（人工最可信，大模型次之，ReID 自动量大但权重低）
 FEEDBACK_WEIGHTS = {"human": 1.0, "vlm": 0.7, "auto": 0.3}
@@ -1520,6 +1521,72 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         if cancel.is_set():
             raise _Cancelled()
 
+    # ---------------- 7.6) zoom 精看回接（v1 能力）：低置信/兜底轨迹自主放大读标 ----------------
+    # 复用 v1 的 zoom_region ReAct：模型自己决定放大哪块/几次（≤ZOOM_MAX_ROUNDS），
+    # 读出的标签文字多视图投票（冲突留空），一致改判才改类；高置信轨迹不启用。
+    zoom_jobs = []
+    for i, tr in enumerate(all_tracks):
+        c = eff_class.get(i)
+        if not c or not tr.get("views"):
+            continue
+        r = cls_out.get(i) or {}
+        if (str(r.get("confidence") or "").lower() == "low"
+                or (describes.get(i) or {}).get("rescued")
+                or i in fallback):
+            zoom_jobs.append(i)
+    zoom_labels = {}
+    if zoom_jobs:
+        if on_log:
+            on_log("zoom 精看：%d 条低置信/兜底轨迹，自主放大读标（每视图≤%d 轮）…"
+                   % (len(zoom_jobs), ZOOM_MAX_ROUNDS))
+
+        def _zoom_job(i):
+            tr = all_tracks[i]
+            reads = []
+            for v in view_specs[i][:2]:
+                im = _open_image(tr["seq"][v["fi"]], img_cache)
+                if im is None:
+                    continue
+                try:
+                    res = _llm._focus_one(cfg, im, _padded_rect(v["box"], 0.05),
+                                          aspect=v["box"][2] / max(v["box"][3], 1e-6),
+                                          retries=0, max_zooms=ZOOM_MAX_ROUNDS)
+                except Exception:
+                    continue
+                cand = str(res.get("name") or "").strip()
+                cls = cand if cand in name_set else (alias_map.get(cand) or "")
+                lab = str((res.get("label") or {}).get("text") or "").strip()
+                reads.append((cls, lab))
+            return reads
+
+        zoom_res = _run_pool(zoom_jobs, _zoom_job, w, cancel, None, on_log, 10, "zoom 精看")
+        zoom_labeled = zoom_changed = 0
+        for i in zoom_jobs:
+            reads = zoom_res.get(i)
+            if not isinstance(reads, list) or not reads:
+                all_tracks[i]["review"].append("zoom 精看失败")
+                continue
+            labs = [t for _c, t in reads if t]
+            lab = labs[0] if labs and len(set(labs)) == 1 else ""
+            votes = {}
+            for c, _t in reads:
+                if c:
+                    votes[c] = votes.get(c, 0) + 1
+            cur = (cls_out.get(i) or {}).get("class") or ""
+            if lab:
+                zoom_labels[i] = lab
+                zoom_labeled += 1
+                all_tracks[i]["review"].append("zoom 读标：" + lab)
+            if (votes and cur and len(votes) == 1
+                    and next(iter(votes)) != cur):
+                cls_out[i] = dict(cls_out.get(i) or {}, **{"class": next(iter(votes))})
+                all_tracks[i]["review"].append("zoom 精看改判")
+                zoom_changed += 1
+        if on_log:
+            on_log("zoom 精看完成：读标 %d 条，改判 %d 条" % (zoom_labeled, zoom_changed))
+        if cancel.is_set():
+            raise _Cancelled()
+
     review = []
     unresolved = 0
     for i, tr in enumerate(all_tracks):
@@ -1585,6 +1652,11 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             frames[nm].append([cls, x, y, ww, hh])
 
     desc_out = dict(cdesc)
+    # zoom 读标证据写入类定义，物料清单可见（同类只写一次）
+    for i, lab in zoom_labels.items():
+        c = (cls_out.get(i) or {}).get("class") or eff_class.get(i)
+        if c and lab and "标签：" not in desc_out.get(c, ""):
+            desc_out[c] = (desc_out.get(c, "") + "；标签：" + lab).strip("；")
     meta_out = {n: m for n, m in cmeta.items() if m}
     tracks_out = []
     for tr in all_tracks:
