@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""llm_v2 单元测试（不联网；所有 LLM 调用均被 patch）。
+r"""llm_v2 单元测试（不联网；所有 LLM 调用均被 patch）。
 
 运行：  D:\app\anaconda\python.exe -m unittest discover -s D:\diy\aisop\code\trainer\tests -p "test_llm_v2.py" -v
 """
@@ -633,6 +633,21 @@ class TestClassifyTrackClosedSet(unittest.TestCase):
             r = llm_v2._classify_track({"model": "fake"}, views, defs, {"甲"})
         self.assertEqual(r["class"], "甲")
         self.assertEqual(r["confidence"], "high")
+
+
+class TestAskJsonRetry(unittest.TestCase):
+    def test_bad_json_is_retried_once(self):
+        calls = []
+
+        def chat(cfg, msgs, timeout=120):
+            calls.append(msgs)
+            return "not json" if len(calls) == 1 else '{"ok": true}'
+
+        with mock.patch.object(llm_v2, "llm_chat", side_effect=chat):
+            out = llm_v2._ask_json({"model": "fake"}, "x", [])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any(m.get("role") == "assistant" for m in calls[-1]))
 
 
 if __name__ == "__main__":

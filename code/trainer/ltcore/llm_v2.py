@@ -29,10 +29,12 @@ GEOM_GAP_FRAMES = 2
 MAX_VIEWS = 3
 
 DETECT_PROMPT = (
-    "你是目标检测标注员。请找出图中所有可独立计数的目标物体，只输出检测框，不要命名或分类。\n"
+    "你是目标检测标注员。请找出图中所有可独立计数的标注目标（物料/实体物品），只输出检测框，不要命名或分类。\n"
+    "什么算目标：独立存在的实体物品，例如包装物、零部件、工具、电子设备、线缆、日用品等。\n"
+    "什么不算：人体和身体部位、衣物鞋帽等穿戴物、桌面/地面/墙面/门窗等固定结构、家具和场景设施、灯光、阴影、反光、残影。\n"
     "要求：\n"
-    "1. 每个独立物体单独一个框，框紧贴物体可见轮廓（可见部分的最小外接矩形）。"
-    "并排、紧挨、堆叠或部分遮挡的多个物体要分别成框，严禁合并成一个大框。\n"
+    "1. 每个独立目标单独一个框，框紧贴其可见轮廓（可见部分的最小外接矩形）。"
+    "并排、紧挨、堆叠或部分遮挡的多个目标要分别成框，严禁合并成一个大框。\n"
     "2. 不要框大片背景、非目标的固定结构表面、设备光源、阴影、反光或残影。\n"
     "3. 部分可见的物体也按可见部分框出；不要因为颜色深、尺寸小或被遮挡就忽略。\n"
     "4. 同一个物体不要重复输出多个框。\n"
@@ -41,8 +43,33 @@ DETECT_PROMPT = (
     "没有目标输出 {\"objects\":[]}。confidence 只表示你对“这是一个独立物体”的把握。"
 )
 
+def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None):
+    """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）。"""
+    names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
+    if not names:
+        return DETECT_PROMPT
+    desc = existing_desc or {}
+    lines = []
+    for n in names:
+        d = str(desc.get(n, "") or "").strip().replace("\n", " ")[:160]
+        lines.append("- " + n + ("：" + d if d else ""))
+    listing = "\n".join(lines)
+    if auto_add:
+        return (DETECT_PROMPT
+                + "\n补充：本项目已有标注类别及其定义如下（只用于帮助判断目标范围，本步不要输出类别名）：\n"
+                + listing
+                + "\n画面中若存在清单之外、但确属独立实体物料的物体，也照常框出。")
+    return (DETECT_PROMPT
+            + "\n补充：本项目要标注的目标类别只有以下类别及其定义（仅用于判断目标范围，"
+              "本步不要输出类别名）：\n" + listing
+            + "\n只框属于以上类别的独立物体；不属于以上类别的（人员衣物、家具、场景设施等）不要框。")
+
+
 DESCRIBE_PROMPT = (
     "下面是一个目标物体同一实例在若干帧的裁剪图。请为它确定一个候选类别名，并描述它的本质属性。\n"
+    "先判断裁剪主体是不是标注目标：必须是独立存在的实体物料。"
+    "若主体是人体/身体部位、衣物鞋帽等穿戴物、门窗/桌面/墙面等场景结构、家具设施、灯光/阴影/反光，"
+    "或严重模糊、遮挡看不清，则 usable 填 false，name 留空，直接输出 JSON，不要命名。\n"
     "要求：\n"
     "1. 名称 2~10 个汉字（可含字母数字），格式为[最显著且稳定的区分特征]+[品类词]。"
     "必须有区分度，不能只用笼统词。\n"
@@ -76,6 +103,7 @@ CLASSIFY_PROMPT = (
     "再下面给你同一个目标物体在 1~3 个帧的裁剪图。请从词典中选出最匹配的唯一类别。\n"
     "要求：必须且只能从词典中选一个 name，逐字原样输出；按本质属性匹配，"
     "不能因为颜色、大小、位置、姿态、数量等偶然差异选错；如果确实都不属于，class 留空并在 reason 说明。\n"
+    "如果裁剪主体是人体部位、衣物鞋帽、场景结构、家具或背景，或者看不清，class 留空并在 reason 说明。\n"
     "只输出 JSON：{\"class\":\"词典中的规范名或空字符串\",\"confidence\":\"high|low\",\"reason\":\"...\"}" 
 )
 
@@ -100,7 +128,7 @@ GAP_CHECK_PROMPT = (
 # ---------- 基础工具 ----------
 
 def _ask_json(cfg, prompt, images, timeout=120):
-    """发一次多图问答并解析 JSON。测试可 monkeypatch 本函数。"""
+    """发多图问答并解析 JSON；格式错了带原回复请模型重发（最多 3 轮）。"""
     content = []
     for im in images:
         url, _ = image_data_url(im, max_side=1280)
@@ -108,8 +136,21 @@ def _ask_json(cfg, prompt, images, timeout=120):
     content.append({"type": "text", "text": prompt})
     msgs = [{"role": "system", "content": V2_SYSTEM},
             {"role": "user", "content": content}]
-    text = llm_chat(cfg, msgs, timeout=timeout)
-    return extract_json(text)
+    last_err = None
+    for attempt in range(3):
+        text = llm_chat(cfg, msgs, timeout=timeout)
+        try:
+            return extract_json(text)
+        except Exception as e:
+            last_err = e
+            if attempt >= 2:
+                break
+            msgs = msgs + [
+                {"role": "assistant", "content": str(text)[:4000]},
+                {"role": "user", "content": "上一条回复不是合法 JSON（%s）。请完整重发同一问题的答案，"
+                                            "只输出合法 JSON，不要 Markdown、不要解释。" % str(e)[:120]},
+            ]
+    raise last_err
 
 
 def _norm_xywh_from_xyxy(vals, im_w=None, im_h=None):
@@ -155,7 +196,8 @@ def _parse_detections(obj, im_w, im_h):
         if conf not in ("high", "low"):
             conf = "high" if conf in ("medium", "mid", "normal") else "low"
         out.append({"box": box, "confidence": conf})
-    # 只清理同一次输出内部几乎完全重叠的重复框（不跨两次读取做并集）
+    # 只清理同一次输出内部几乎完全重叠的重复框（不跨两次读取做并集）。
+    # 注意：真实数据里不同物料的两框可能互相包含（前后层叠），不能一律按包含去重。
     keep = []
     for d in out:
         if any(_iou(d["box"], k["box"]) >= 0.85 for k in keep):
@@ -164,15 +206,15 @@ def _parse_detections(obj, im_w, im_h):
     return keep
 
 
-def _detect_frame_once(cfg, path):
+def _detect_frame_once(cfg, path, prompt=None):
     im = Image.open(path).convert("RGB")
-    obj = _ask_json(cfg, DETECT_PROMPT, [im])
+    obj = _ask_json(cfg, prompt or DETECT_PROMPT, [im])
     return _parse_detections(obj, im.width, im.height)
 
 
-def _v2_detect_sig(path, cfg):
+def _v2_detect_sig(path, cfg, prompt=None):
     st = Path(path).stat()
-    raw = "%s|%s|%s|%d|%d" % (DETECT_PROMPT, cfg.get("model", ""), cfg.get("base_url", ""),
+    raw = "%s|%s|%s|%d|%d" % (prompt or DETECT_PROMPT, cfg.get("model", ""), cfg.get("base_url", ""),
                                  st.st_size, st.st_mtime_ns)
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -183,6 +225,7 @@ def _bbox_center(b):
 
 def _bbox_area(b):
     return max(1e-12, float(b[2]) * float(b[3]))
+
 
 
 def _geom_score(pred, cand):
@@ -450,14 +493,16 @@ def _gap_check(cfg, frame_path, views, im_target=None):
 
 def _describe_candidate(cfg, views):
     obj = _ask_json(cfg, DESCRIBE_PROMPT, views)
+    usable = bool(obj.get("usable", True))
     name = str(obj.get("name") or "").strip()
     if not name:
-        return None
+        # usable=false 时按提示词 name 会留空；要保留“非标注目标”的判定供上层剔除。
+        return {"name": "", "desc": "", "meta": {}, "distinguish": "", "usable": False} if not usable else None
     meta = obj.get("meta") if isinstance(obj.get("meta"), dict) else {}
     return {"name": name, "desc": str(obj.get("desc") or "")[:500],
             "meta": {k: str(meta.get(k, "") or "").strip() for k in ONTOLOGY_FIELDS},
             "distinguish": str(obj.get("distinguish") or "")[:500],
-            "usable": bool(obj.get("usable", True))}
+            "usable": usable}
 
 
 def _definition_of(desc="", meta=None, distinguish=""):
@@ -619,6 +664,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     cancel = cancel or _NeverCancel()
     seqs = _group_sequences(images, project_root)
     rel = {p: _safe_rel(display_name, p) for p in images}
+    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc)
 
     # ---------------- 1) 全帧找框（每帧只调用一次） ----------------
     dets = {}
@@ -628,7 +674,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         dets[p] = []
         if cache is not None and pid:
             try:
-                sig = _v2_detect_sig(p, cfg)
+                sig = _v2_detect_sig(p, cfg, detect_prompt)
                 hit = cache.inv_cache_get(pid, "v2detect:" + rel[p], sig)
                 if hit is not None and isinstance(hit[2], dict) and isinstance(hit[2].get("boxes"), list):
                     dets[p] = hit[2]["boxes"]
@@ -640,7 +686,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         on_log("找框：%d 帧（复用缓存 %d 帧）…" % (len(pend), len(images) - len(pend)))
     if pend:
         with ThreadPoolExecutor(max_workers=w) as ex:
-            futs = {ex.submit(_detect_frame_once, cfg, p): p for p in pend}
+            futs = {ex.submit(_detect_frame_once, cfg, p, detect_prompt): p for p in pend}
             done = 0
             for fut in as_completed(futs):
                 p = futs[fut]; done += 1
@@ -657,7 +703,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                         on_log("找框失败 %s：%s" % (rel[p], str(e)[:200]))
                 if cache is not None and pid and p not in failed:
                     try:
-                        sig = _v2_detect_sig(p, cfg)
+                        sig = _v2_detect_sig(p, cfg, detect_prompt)
                         cache.inv_cache_put(pid, "v2detect:" + rel[p], sig, [], {}, {"boxes": dets[p]})
                     except Exception:
                         pass
@@ -783,13 +829,15 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                     on_log("候选描述失败（轨迹 %d）：%s" % (i + 1, str(e)[:160]))
             if res:
                 describes[i] = res
-                candidates.append(res)
                 if not res.get("usable", True):
-                    all_tracks[i].setdefault("review", []).append("描述标记不可用")
+                    all_tracks[i].setdefault("review", []).append("描述判定为非标注目标")
+                else:
+                    candidates.append(res)
             if on_log and (done % 10 == 0 or done == len(futs)):
                 on_log("候选描述 %d/%d" % (done, len(futs)))
     if cancel.is_set():
         raise _Cancelled()
+    unusable = {i for i, d in describes.items() if not d.get("usable", True)}
 
     # ---------------- 5) 词典 ----------------
     class_names, cdesc, cmeta, alias_map, final_defs = build_dictionary(
@@ -801,6 +849,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
 
     # ---------------- 6) 逐轨迹闭集定类 ----------------
     def _class_job(i):
+        if i in unusable:
+            return i, {"class": "", "confidence": "low", "reason": "描述判定为非标注目标"}
         tr = all_tracks[i]
         ims = _view_images(tr["seq"], view_specs[i])
         return i, _classify_track(cfg, ims, final_defs, name_set)
@@ -827,6 +877,12 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     review = []
     unresolved = 0
     for i, tr in enumerate(all_tracks):
+        if i in unusable:
+            tr["class"] = None
+            unresolved += 1
+            if tr["review"]:
+                review.append({"track_id": tr["track_id"], "reasons": list(dict.fromkeys(tr["review"]))})
+            continue
         r = cls_out.get(i) or {}
         cls = r.get("class") or ""
         if not cls:
@@ -874,7 +930,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     stats = {"frames": len(images), "detect_calls": detect_calls,
              "tracklets_initial": total_initial_tracklets, "tracks": len(all_tracks),
              "merges": total_merges, "gap_checks": gap_checks, "gap_filled": gap_filled,
-             "classes": len(class_names), "unresolved": unresolved, "review": len(review)}
+             "classes": len(class_names), "unresolved": unresolved, "review": len(review),
+             "dropped_unusable": len(unusable)}
     return {"names": class_names, "desc": desc_out, "meta": meta_out,
             "aliases": alias_map, "dictionary": final_defs,
             "frames": frames, "tracks": tracks_out, "review": review, "stats": stats, "v2": True,
