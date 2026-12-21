@@ -459,6 +459,7 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, 
     views_cache = {}
     merges = 0
     reid_cache_hits = 0
+    consecutive_failures = 0
     if progress is not None:
         progress.update({"total": max(1, len(tracks)), "done": 0,
                          "detail": "短轨 %d 条，已试 0 对，合并 0 次" % len(tracks)})
@@ -520,6 +521,13 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, 
                           else "重认请求失败")
                 for tt in (a, b):
                     tt.setdefault("review", []).append(reason + "，未合并")
+                consecutive_failures += 1
+                if consecutive_failures >= 3:
+                    # 连续失败多半是代理/网络断开或审核持续拦截，不能把成百上千个候选
+                    # 都等一遍才发现。停下这一轮，已问过的结果留在缓存，点击可继续。
+                    raise RuntimeError(
+                        "连续 3 次轨迹重认失败，已停止本轮（进度已保存，可再次点击批量标注继续）："
+                        + reason + "：" + msg[:200]) from e
                 if on_log:
                     on_log("轨迹重认失败，跳过该候选（%s）：%s" % (reason, msg[:240]))
                 continue
@@ -530,6 +538,7 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, 
                                         {"result": res})
                 except Exception:
                     pass
+        consecutive_failures = 0
         if res["same"]:
             gap = b["start"] - a["end"]
             a["members"] = sorted(a["members"] + b["members"], key=lambda m: m["fi"])

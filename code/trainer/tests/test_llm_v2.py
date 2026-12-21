@@ -674,6 +674,23 @@ class TestReidFailureIsolation(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)
         self.assertGreaterEqual(merges, 1)
 
+    def test_three_consecutive_failures_stop_the_round(self):
+        def mk(uid, fi):
+            return {"uid": uid, "start": fi, "end": fi,
+                    "members": [{"fi": fi, "box": BOX_A, "confidence": "high"}], "links": []}
+        tracks = [mk(0, 0), mk(1, 2), mk(2, 4), mk(3, 6)]
+        calls = []
+
+        def boom(*a, **k):
+            calls.append(1)
+            raise RuntimeError("HTTP 400 data_inspection_failed")
+
+        with mock.patch.object(llm_v2, "_reid_tracklets", side_effect=boom):
+            with self.assertRaisesRegex(RuntimeError, "连续 3 次轨迹重认失败"):
+                stitch_tracklets({"model": "fake"}, [str(i) for i in range(8)], tracks)
+        self.assertEqual(len(calls), 3)
+
+
 class TestReidCache(unittest.TestCase):
     def test_second_run_reuses_cached_reid_result(self):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_reidcache_")
