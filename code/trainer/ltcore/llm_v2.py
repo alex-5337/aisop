@@ -449,7 +449,8 @@ def _reid_view_sig(frames, va, vb):
     return h.hexdigest()[:24]
 
 
-def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, pid=None):
+def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, pid=None,
+                     progress=None):
     """全序列短轨拼接：候选时间不重叠/面积相近 → LLM 重认 → union 合并。"""
     tracks = list(tracks)
     if len(tracks) < 2:
@@ -458,6 +459,9 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, 
     views_cache = {}
     merges = 0
     reid_cache_hits = 0
+    if progress is not None:
+        progress.update({"total": max(1, len(tracks)), "done": 0,
+                         "detail": "短轨 %d 条，已试 0 对，合并 0 次" % len(tracks)})
     while True:
         if cancel is not None and cancel.is_set():
             raise _Cancelled()
@@ -484,6 +488,9 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, 
         _, ai, bi = best
         a, b = tracks[ai], tracks[bi]
         tried.add((a["uid"], b["uid"]))
+        if progress is not None:
+            progress.update({"done": len(tried),
+                             "detail": "重认已试 %d 对，合并 %d 次" % (len(tried), merges)})
         res = None
         reid_sig = None
         if cache is not None and pid:
@@ -539,6 +546,9 @@ def stitch_tracklets(cfg, frames, tracks, on_log=None, cancel=None, cache=None, 
             views_cache.pop(a["uid"], None)
             tracks.pop(bi)
             merges += 1
+            if progress is not None:
+                progress.update({"merges": merges, "done": len(tried),
+                                 "detail": "重认已试 %d 对，合并 %d 次" % (len(tried), merges)})
             if on_log:
                 on_log("轨迹重认通过：两条短轨合并为同一 track（缺口 %d 帧）" % gap)
         elif (res.get("confidence") == "low"
@@ -810,7 +820,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         tks = build_geometry_tracklets(fds)
         total_initial_tracklets += len(tks)
         tks, merges = stitch_tracklets(cfg, seq, tks, on_log=on_log, cancel=cancel,
-                                         cache=cache, pid=pid)
+                                         cache=cache, pid=pid, progress=progress)
         total_merges += merges
         for tr in tks:
             tr["seq"] = seq

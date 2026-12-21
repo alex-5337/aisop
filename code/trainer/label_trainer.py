@@ -4703,6 +4703,8 @@ class App:
                     stage_text = "中断时进度：%s %s/%s。已保存进度；重新点击「批量标注」会复用已完成的找框/重认结果继续。" % (
                         progress.get("label") or progress.get("stage") or "",
                         progress.get("done", "?"), progress.get("total", "?"))
+                    if progress.get("detail"):
+                        stage_text += " " + str(progress.get("detail"))
                 if cancelled:
                     self.q.put(("ai_log", "已停止 AI 批量标注（原标注未变）。" + stage_text))
                 else:
