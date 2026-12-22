@@ -88,6 +88,12 @@ from .postprocess import (
     split_tracks_on_jumps,
 )
 
+def _drop_multi_object_boxes(entries, obs_by_id):
+    """暴露给测试/诊断：多物体大框过滤。"""
+    from . import pipeline as _pipeline
+    return _pipeline._drop_multi_object_boxes(entries, obs_by_id)
+
+
 def _is_content_audit_error(err):
     s = str(err).lower()
     return "data_inspection_failed" in s or "inappropriate content" in s

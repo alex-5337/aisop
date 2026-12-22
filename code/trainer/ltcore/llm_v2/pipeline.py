@@ -33,6 +33,7 @@ from .prompts import (
     build_detect_prompt,
     build_kind_repair_prompt,
     build_kind_merge_prompt,
+    build_class_merge_prompt,
 )
 from .geometry import (
     _parse_detections,
@@ -62,10 +63,18 @@ from .kindmerge import (
     summarize_meta,
     _material_cat,
     _primary_shape,
+    _func_group,
+    _hash_dist_safe,
 )
 
 SAME_FRAME_DUP_IOU = 0.45
 SAME_FRAME_DUP_CONTAIN = 0.75
+GLOBAL_IMG_DIST = 45
+GLOBAL_BOX_IOU = 0.35
+MAX_GLOBAL_MERGE_GROUP = 12
+MIN_CLASS_BOXES = 4
+MIN_CLASS_FRAMES = 3
+MULTI_OBJ_MIN_AREA = 0.06
 
 
 class _Cancelled(Exception):
@@ -392,6 +401,252 @@ def _merge_entries(target, other):
     target["cand_members"] = list(target.get("cand_members") or []) + list(
         other.get("cand_members") or [])
     target["fallback"] = bool(target.get("fallback")) and bool(other.get("fallback"))
+
+
+def _median_box(boxes):
+    boxes = [b for b in (boxes or []) if isinstance(b, (list, tuple)) and len(b) >= 4]
+    if not boxes:
+        return [0.0, 0.0, 0.0, 0.0]
+    out = []
+    for j in range(4):
+        vals = sorted(float(b[j]) for b in boxes)
+        out.append(vals[len(vals) // 2])
+    return out
+
+
+def _rep_obs_of(entry, obs_by_id):
+    objs = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
+    if not objs:
+        return None
+    return max(objs, key=lambda o: (
+        str(o.get("confidence") or "high").lower() == "high",
+        float(o.get("sharp") or 0.0), _area(o["box"])))
+
+
+def _class_summary(entry, obs_by_id):
+    members = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
+    rep = _rep_obs_of(entry, obs_by_id)
+    meta = entry.get("meta") or {}
+    return {
+        "hash": rep.get("hash") if rep else None,
+        "box": _median_box([o.get("box") for o in members]),
+        "mat": _material_cat(meta),
+        "shape": _primary_shape(meta.get("form", "")),
+        "fg": _func_group(meta),
+    }
+
+
+def _global_merge_groups(entries, obs_by_id):
+    """找可能重复的类：图片相近 / 中位框重叠 / 同材质且同用途；按边分数联通且限制单组上限。"""
+    n = len(entries)
+    if n < 2:
+        return []
+    sums = [_class_summary(e, obs_by_id) for e in entries]
+    edges = []
+    for i in range(n):
+        si = sums[i]
+        for j in range(i + 1, n):
+            sj = sums[j]
+            hd = _hash_dist_safe(si["hash"], sj["hash"])
+            iv = _iou(si["box"], sj["box"])
+            same_attr = (si["mat"] != "unknown" and si["mat"] == sj["mat"]
+                         and si["fg"] != "unknown" and si["fg"] == sj["fg"])
+            if hd <= GLOBAL_IMG_DIST or iv >= GLOBAL_BOX_IOU or same_attr:
+                score = 0.0
+                if hd <= GLOBAL_IMG_DIST:
+                    score += float(GLOBAL_IMG_DIST - hd)
+                if iv >= GLOBAL_BOX_IOU:
+                    score += iv * 30.0
+                if same_attr:
+                    score += 12.0
+                edges.append((score, i, j))
+    edges.sort(key=lambda x: -x[0])
+    parent = list(range(n))
+    size = [1] * n
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _score, i, j in edges:
+        ri, rj = find(i), find(j)
+        if ri == rj:
+            continue
+        if size[ri] + size[rj] > MAX_GLOBAL_MERGE_GROUP:
+            continue
+        parent[rj] = ri
+        size[ri] += size[rj]
+    groups = defaultdict(list)
+    for i in range(n):
+        groups[find(i)].append(i)
+    return sorted([sorted(g) for g in groups.values() if len(g) > 1],
+                  key=lambda g: g[0])
+
+
+def _class_prompt_line(idx, entry, obs_by_id):
+    members = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
+    frames_n = len({o.get("frame") for o in members})
+    m = entry.get("meta") or {}
+    bits = ["kind=%s" % (m.get("kind") or entry.get("bucket_kind") or "")]
+    for field in ("material", "form", "structure", "function"):
+        v = str(m.get(field, "") or "").strip()
+        if v:
+            bits.append("%s=%s" % (field, v))
+    aliases = "/".join(entry.get("aliases") or [])
+    return "- 类%d：name=%s；%s；样本=%d；帧数=%d；别名=%s" % (
+        idx, entry.get("name", ""), "；".join(bits), len(members), frames_n, aliases)
+
+
+def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
+                        kinds_new, on_log=None):
+    if not groups:
+        return merged
+    idx_group = {}
+    for gi, g in enumerate(groups):
+        for idx in g:
+            idx_group[idx] = gi
+    handled = set()
+    out = []
+    for idx, ent in enumerate(merged):
+        gi = idx_group.get(idx)
+        if gi is None:
+            out.append(ent)
+            continue
+        if gi in handled:
+            continue
+        handled.add(gi)
+        group = groups[gi]
+        r = group_results.get(gi)
+        if isinstance(r, Exception):
+            if on_log:
+                on_log("跨品类归并调用失败，保留原类别：%s" % str(r)[:120])
+            for j in group:
+                out.append(merged[j])
+            continue
+        parsed = parse_kind_classes(r, len(group))
+        if not parsed:
+            for j in group:
+                out.append(merged[j])
+            continue
+        assigned = {}
+        new_specs = []
+        for cl in parsed:
+            srcs = []
+            for gid in cl.get("groups") or []:
+                si = int(gid) - 1
+                if 0 <= si < len(group) and si not in assigned:
+                    assigned[si] = True
+                    srcs.append(si)
+            if srcs:
+                new_specs.append((cl, srcs))
+        new_entries = []
+        for cl, srcs in new_specs:
+            src_entries = [merged[group[si]] for si in srcs]
+            src_sorted = sorted(src_entries,
+                                key=lambda e: len(e.get("members") or []), reverse=True)
+            primary = src_sorted[0]
+            pmeta = primary.get("meta") or {}
+            default_kind = str(primary.get("bucket_kind") or pmeta.get("kind") or "").strip()
+            cl_meta = cl.get("meta") or {}
+            raw_kind = str(cl_meta.get("kind") or "").strip()
+            k = normalize_kind(raw_kind, cl.get("name") or "", kind_list)
+            if not k and is_valid_new_kind(raw_kind):
+                k = raw_kind
+                if k not in kind_list:
+                    kind_list.append(k)
+                if kinds_new is not None and k not in kinds_new:
+                    kinds_new.append(k)
+            if not k:
+                k = normalize_kind(default_kind, primary.get("name", ""), kind_list)
+            if not k or is_invalid_kind(k):
+                k = default_kind
+            name = _match_class_name(cl.get("name"), k, True, [])
+            if not name:
+                name = primary.get("name") or ""
+            meta = {kk: str(cl_meta.get(kk, "") or "").strip() for kk in ONTOLOGY_FIELDS}
+            meta["kind"] = k
+            for se in src_sorted:
+                sm = se.get("meta") or {}
+                for kk in ONTOLOGY_FIELDS:
+                    if kk != "kind" and not meta.get(kk) and sm.get(kk):
+                        meta[kk] = str(sm.get(kk))
+            members = sorted(set(i for se in src_entries for i in (se.get("members") or [])))
+            member_objs = [obs_by_id[i] for i in members if i in obs_by_id]
+            if member_objs:
+                agg = summarize_meta(member_objs)
+                for field in ("material", "form", "structure", "function"):
+                    if not meta.get(field):
+                        vals = agg.get(field) or []
+                        if vals:
+                            meta[field] = vals[0][:40]
+            desc = str(cl.get("desc") or "").strip()
+            if not desc:
+                desc = max((str(se.get("desc") or "") for se in src_entries),
+                           key=len, default="")
+            if not desc:
+                desc = _definition_of("", meta)
+            aliases = []
+            for se in src_entries:
+                if se.get("name") and se["name"] != name:
+                    _append_unique(aliases, [se["name"]])
+                _append_unique(aliases, se.get("aliases") or [])
+            _append_unique(aliases, cl.get("aliases") or [])
+            cand_members = []
+            for se in src_entries:
+                cand_members.extend(list(se.get("cand_members") or []))
+            same = next((e for e in new_entries if e["name"] == name), None)
+            if same:
+                same["members"] = sorted(set(same["members"]) | set(members))
+                same["cand_members"].extend(cand_members)
+                _append_unique(same["aliases"], aliases)
+                continue
+            new_entries.append({
+                "name": name, "desc": desc[:500], "meta": meta, "aliases": aliases,
+                "members": members, "cand_members": cand_members, "cand_idxs": set(),
+                "fallback": False, "bucket_kind": k,
+            })
+        for si in range(len(group)):
+            if si not in assigned:
+                new_entries.append(merged[group[si]])
+        if not new_entries:
+            new_entries = [merged[j] for j in group]
+        out.extend(new_entries)
+    return out
+
+
+def _drop_multi_object_boxes(entries, obs_by_id):
+    """低支持度类的超大框若内含 ≥2 个不同类的独立框，判为多物体合并框丢弃。"""
+    total_frames = len({o.get("frame") for o in obs_by_id.values() if o.get("frame")})
+    support = {e["name"]: len(e.get("members") or []) for e in entries}
+    max_stable = max(30, int(0.2 * total_frames))
+    by_frame = defaultdict(list)
+    for e in entries:
+        for oid in e.get("members") or []:
+            o = obs_by_id.get(oid)
+            if o is not None and o.get("box"):
+                by_frame[o.get("frame")].append((oid, e["name"], o["box"]))
+    dropped = set()
+    for items in by_frame.values():
+        for oid, cls, box in items:
+            if _area(box) < MULTI_OBJ_MIN_AREA:
+                continue
+            if support.get(cls, 0) > max_stable:
+                continue
+            inside = set()
+            for oid2, cls2, box2 in items:
+                if cls2 == cls or oid2 == oid:
+                    continue
+                if _area(box2) > 0.6 * _area(box):
+                    continue
+                if _contain(box, box2) >= 0.6:
+                    inside.add(cls2)
+                    if len(inside) >= 2:
+                        break
+            if len(inside) >= 2:
+                dropped.add(oid)
+    return dropped
 
 
 def _finalize_kind_classes(kind, cands, parsed, obs_by_id, existing_names,
@@ -844,6 +1099,55 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             by_key[key] = ent
             merged.append(ent)
 
+    # 跨品类/跨视角全局归并：修复同物因 kind 或视角不同被拆成多类
+    global_merge_groups = 0
+    if auto_add and len(merged) > 1:
+        groups = _global_merge_groups(merged, obs_by_id)
+        global_merge_groups = len(groups)
+        if groups:
+            before_global = len(merged)
+            if progress is not None:
+                progress.update({"stage": "writeback",
+                                 "label": "归并回写与复核 · 跨品类归并",
+                                 "done": 0, "total": max(1, len(groups))})
+
+            def _global_job(gi):
+                g = groups[gi]
+                lines = [_class_prompt_line(k + 1, merged[idx], obs_by_id)
+                         for k, idx in enumerate(g)]
+                prompt = build_class_merge_prompt(lines)
+                imgs = []
+                for idx in g:
+                    rep = _rep_obs_of(merged[idx], obs_by_id)
+                    im = _obs_crop_im(rep, img_cache, project_root) if rep else None
+                    imgs.append(_prep_llm_crop(im) if im is not None
+                                else Image.new("RGB", (64, 64), (128, 128, 128)))
+                return ask_json(cfg, prompt, imgs)
+
+            gres = _run_pool(list(range(len(groups))), _global_job, w, cancel,
+                             progress, on_log, 5, "跨品类归并")
+            if cancel.is_set():
+                raise _Cancelled()
+            merged = _apply_global_merge(
+                merged, gres, groups, obs_by_id, kind_list, kinds_new, on_log)
+            # 归并后可能产生同名类，再按规范名归并一次
+            merged2 = []
+            by_key = {}
+            for ent in merged:
+                key = _class_name_key(ent["name"])
+                if key in by_key:
+                    _merge_entries(by_key[key], ent)
+                else:
+                    by_key[key] = ent
+                    merged2.append(ent)
+            merged = merged2
+            if on_log:
+                on_log("跨品类归并：%d 组候选，%d 类 → %d 类" % (
+                    len(groups), before_global, len(merged)))
+            if progress is not None:
+                progress.update({"stage": "writeback", "label": "归并回写与复核",
+                                 "done": 0, "total": 3})
+
     if not auto_add:
         by_name = {e["name"]: e for e in merged}
         final_entries = []
@@ -859,6 +1163,51 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         final_entries = sorted(
             merged, key=lambda e: (min(e["members"]) if e.get("members") else 10 ** 9,
                                    e["name"]))
+        # 长尾碎片治理：样本过少的类不自动建类，转入复核
+        tiny_classes = []
+        tiny_boxes = 0
+        kept = []
+        for e in final_entries:
+            ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
+            n_boxes = len(ms)
+            if n_boxes == 0:
+                continue
+            n_frames = len({o.get("frame") for o in ms})
+            if n_boxes < MIN_CLASS_BOXES or n_frames < MIN_CLASS_FRAMES:
+                tiny_classes.append((e["name"], n_boxes, n_frames))
+                tiny_boxes += n_boxes
+                for o in ms:
+                    o["review"].append("小样本类「%s」（%d框/%d帧）未自动建类，需人工确认"
+                                       % (e["name"], n_boxes, n_frames))
+            else:
+                kept.append(e)
+        final_entries = kept
+        if tiny_classes and on_log:
+            on_log("小样本类转复核：%d 类/%d 框（低于 %d 框或 %d 帧）"
+                   % (len(tiny_classes), tiny_boxes, MIN_CLASS_BOXES, MIN_CLASS_FRAMES))
+
+    # 多物体大框过滤（框内包含 ≥2 个不同类的独立框）
+    dropped_multi = set()
+    if final_entries:
+        dropped_multi = _drop_multi_object_boxes(final_entries, obs_by_id)
+        if dropped_multi:
+            for e in final_entries:
+                e["members"] = [i for i in (e.get("members") or [])
+                                if i not in dropped_multi]
+                newc = []
+                for grp in (e.get("cand_members") or []):
+                    ng = [i for i in grp if i not in dropped_multi]
+                    if ng:
+                        newc.append(ng)
+                e["cand_members"] = newc
+            final_entries = [e for e in final_entries if e.get("members")]
+            for oid in dropped_multi:
+                o = obs_by_id.get(oid)
+                if o is not None:
+                    o["suppressed"] = True
+                    o["review"].append("多物体大框，已忽略")
+            if on_log:
+                on_log("多物体大框过滤：丢弃 %d 个框" % len(dropped_multi))
 
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
@@ -908,8 +1257,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             desc = _definition_of("", meta)
         aliases = []
         _append_unique(aliases, e.get("aliases") or [])
+        kind_words = set(kinds_final)
         for a in list(aliases):
-            if a == name or a in final_name_set:
+            if (a == name or a in final_name_set or a in kind_words
+                    or len(a) < 2):
                 aliases.remove(a)
         class_aliases[name] = aliases
         desc_out[name] = desc
@@ -933,7 +1284,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if o is not None:
                 o["class"] = e["name"]
     for o in obs:
-        if o.get("kind") and not o.get("class"):
+        if (o.get("kind") and not o.get("class") and not o.get("suppressed")
+                and not o.get("review")):
             # 理论上不会发生；兜底避免静默丢框
             o["review"].append("按品类合并后未归类")
             o["class"] = None
@@ -1015,7 +1367,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
 
     unresolved = 0
     for o in obs:
-        if o.get("class"):
+        if o.get("class") or o.get("suppressed"):
             continue
         unresolved += 1
         tid += 1
@@ -1074,6 +1426,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "boxes": len(obs),
         "assigned_boxes": assigned_boxes,
         "kinds_new": len(kinds_new),
+        "global_merge_groups": global_merge_groups,
+        "tiny_reviewed": len(tiny_classes) if auto_add else 0,
+        "tiny_boxes": tiny_boxes if auto_add else 0,
+        "multi_object_dropped": len(dropped_multi),
     }
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": 1, "total": 1})

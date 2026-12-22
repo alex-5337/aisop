@@ -150,9 +150,19 @@ def canonical_class_name(name):
             if len(rest) >= 2:
                 n = rest
             break
+    base = n
     for tok in _PACK_MODIFIERS:
         n = n.replace(tok, "")
     n = n.strip()
+    if len(n) < 2:
+        # 整串修饰词剥完过短时，只剥一个修饰词，保留核心品类词（如 牛皮纸胶带封口包装 → 牛皮纸包装）
+        for tok in _PACK_MODIFIERS:
+            if tok not in base:
+                continue
+            cand = base.replace(tok, "").strip()
+            if len(cand) >= 2:
+                n = cand
+                break
     return n if len(n) >= 2 else orig
 
 

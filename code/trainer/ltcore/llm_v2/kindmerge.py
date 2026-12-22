@@ -335,11 +335,13 @@ def parse_kind_classes(obj, n_candidates):
         name = str(cl.get("name") or cl.get("class") or "").strip()
         if not name:
             continue
-        raw_groups = cl.get("groups")
+        raw_groups = None
+        for gkey in ("groups", "sources", "source_ids", "class_ids", "candidates", "ids"):
+            if cl.get(gkey) is not None:
+                raw_groups = cl.get(gkey)
+                break
         if raw_groups is None:
-            raw_groups = cl.get("group_ids")
-        if raw_groups is None:
-            raw_groups = cl.get("candidates") or []
+            raw_groups = []
         if isinstance(raw_groups, (int, float, str)):
             raw_groups = [raw_groups]
         gids = []
