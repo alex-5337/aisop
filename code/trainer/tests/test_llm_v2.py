@@ -697,6 +697,10 @@ class TestDetectMeta(unittest.TestCase):
         self.assertNotIn("、其他", p)  # 其他不进词表
         self.assertNotIn("其他", llm_v2.ONTOLOGY_KIND_PRESETS)
         self.assertIn("绝不能留空", p)
+        self.assertIn("输出前逐项自检", llm_v2.DETECT_PROMPT)
+        self.assertIn("输出前逐项自检", llm_v2.DETECT_MISS_PROMPT)
+        self.assertNotIn('"kind":""', llm_v2.DETECT_PROMPT)
+        self.assertNotIn('"kind":""', llm_v2.DETECT_MISS_PROMPT)
         self.assertIn("meta", llm_v2.DETECT_PROMPT)
         self.assertIn("meta", llm_v2.DETECT_MISS_PROMPT)
 
