@@ -5,7 +5,7 @@
 | 文档版本 | v1.9 |
 | 日期 | 2026-12-21 |
 | 状态 | 设计基线（v1.9 含 v2 标注流程待评审方案） |
-| 适用代码 | `d:\diy\aisop\code\trainer`（`label_trainer.py` + `ltcore/`） |
+| 适用代码 | `d:\diy\aisop\code\trainer`（`label_trainer.py` + `trainer_ui/` + `ltcore/`） |
 | 部署位置 | `D:\diy\aisop\output\windows\trainer\` |
 | 定位 | 本文档为后续设计的唯一源头；概念、流程、约束以本文为准 |
 
@@ -18,7 +18,7 @@
 
 ### 1.2 形态与运行
 - 纯 Python + Tkinter 桌面应用，深色主题，DPI 感知。
-- 入口 `label_trainer.py`，经 `D:\app\anaconda\pythonw.exe` 启动。
+- 入口 `label_trainer.py`（薄兼容门面，实际界面位于 `trainer_ui/` 包），经 `D:\app\anaconda\pythonw.exe` 启动。
 - 核心逻辑下沉到 `ltcore` 包，UI 层只做编排与展示。
 - 训练通过子进程调用 `train_backend.py`（ultralytics）。
 
@@ -178,9 +178,13 @@
 ## 5. 架构分层
 
 ```
-界面层  label_trainer.py
-        四栏布局 / 对话框 / 画布 / 日志；直接 spawn 训练子进程、ONNX 验证
-   │ 调用
+界面层  trainer_ui/
+        ├─ 基础      theme.py（调色板/动态主题/色卡/图标/字体） + runtime.py + paths.py
+        ├─ 控件/对话框 widgets.py（DarkCombo/DarkCheck）+ dialogs.py（目录/抽帧/项目/版本）
+        ├─ 职责 Mixin mixins/ 下 theme/layout/library/reference/material/dataset/ai/editor/canvas/verify_train
+        └─ 组合根    app.py（App 继承全部 Mixin，仅保留 __init__ 与 _px）
+        入口/兼容门面 label_trainer.py（导出 App/main 及兼容符号）
+        │ 调用
 核心层  ltcore
         ├─ 采集与选帧  media.py（抽帧/探测/复制） + keyframes.py（变化驱动选帧）
         ├─ 盘点与标注  llm.py（盘点/闭集批量标注/NMS）
@@ -189,6 +193,9 @@
    │ 读写
 外部    磁盘(图片·标签) / LLM 接口 / SQLite(trainer.db) / 识别端(common/models)
 ```
+
+界面层内部约束：主题颜色统一通过 `trainer_ui.theme` 动态读取（切换主题即时生效），
+Mixin 不持有独立状态、跨模块协作一律经 `self` 共享 `App` 状态。
 
 UI 层不经过 ltcore 的两件事：spawn `train_backend.py` 训练子进程、ONNX 推理验证。
 

@@ -51,10 +51,12 @@ Copy-Item "$src\libzbar-0.dll" "$outViewer\" -Force
 
 # 训练端（纯 Python）：脚本 + 启动 bat，训练依赖 ultralytics 由本机 Python 环境提供
 Copy-Item "$root\code\trainer\label_trainer.py", "$root\code\trainer\train_backend.py" "$outTrainer\" -Force
-$outCore = "$outTrainer\ltcore"
-if (Test-Path $outCore) { Remove-Item $outCore -Recurse -Force }
-Copy-Item "$root\code\trainer\ltcore" $outCore -Recurse -Force
-Get-ChildItem $outCore -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+foreach ($pkg in @("ltcore", "trainer_ui")) {
+    $outPkg = Join-Path $outTrainer $pkg
+    if (Test-Path $outPkg) { Remove-Item $outPkg -Recurse -Force }
+    Copy-Item (Join-Path "$root\code\trainer" $pkg) $outPkg -Recurse -Force
+    Get-ChildItem $outPkg -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
+}
 Set-Content -Path "$outTrainer\启动训练器.bat" -Value "@echo off`r`nstart `"`" pythonw `"%~dp0label_trainer.py`"`r`n" -Encoding ASCII
 
 # 注册机（只给内部发码用，不要随软件分发）：可视化版 keygen.exe + 命令行版 keygen_cli.exe

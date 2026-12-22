@@ -5,7 +5,7 @@
 → 人工抽检（只处理低置信/未定类/本体校验）。同类一致性由词典归并与闭集定类保证，
 不做 ReID/大模型仲裁身份合并。
 
-本模块不依赖 Tk，也不直接写数据库；由 label_trainer.py 的批量入口调用并负责落库。
+本模块不依赖 Tk，也不直接写数据库；由界面层批量标注入口（trainer_ui/mixins/ai_mixin.py）调用并负责落库。
 """
 from __future__ import annotations
 
