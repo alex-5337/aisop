@@ -5106,7 +5106,7 @@ class App:
         for k in sorted(h["groups"]):
             add_group(k, h["groups"][k])
         if h["ungrouped"]:
-            add_group("未分组（缺 kind 或未上位抽象）", h["ungrouped"])
+            add_group("其他（未匹配预设品类）", h["ungrouped"])
 
         def dbl(_e):
             txt = tree.item(tree.focus(), "text")

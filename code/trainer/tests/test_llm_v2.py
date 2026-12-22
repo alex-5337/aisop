@@ -617,6 +617,8 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(len(res["tracks"]), 2)
         self.assertIn("hierarchy", res)
         self.assertEqual(set(res["hierarchy"]["parent"]), set(res["names"]))
+        self.assertTrue(set(res["hierarchy"]["parent"].values())
+                        <= set(llm_v2.ONTOLOGY_KIND_PRESETS))
         for tr in res["tracks"]:
             self.assertEqual(tr["class"], "测试蓝盒")
             self.assertEqual(len(tr["members"]), n)
@@ -999,17 +1001,39 @@ class TestArchiveManualCrops(unittest.TestCase):
         self.assertEqual(llm_v2.archive_manual_crops(None, self.img, [("甲", BOX_A)]), (0, 0))
 
 
+class TestNormalizeKind(unittest.TestCase):
+    def test_exact_preset_kept(self):
+        self.assertEqual(llm_v2.normalize_kind("泡沫", "任意"), "泡沫")
+
+    def test_name_suffix_beats_raw_substring(self):
+        self.assertEqual(llm_v2.normalize_kind("包装辅材", "白色泡沫衬垫"), "衬垫")
+
+    def test_compound_raw_falls_to_substring(self):
+        self.assertEqual(llm_v2.normalize_kind("五金配件/家具组件", "塑料家具连接件"), "配件")
+
+    def test_missing_raw_uses_name_suffix(self):
+        self.assertEqual(llm_v2.normalize_kind("", "纸箱"), "箱")
+
+    def test_unmatched_goes_other(self):
+        self.assertEqual(llm_v2.normalize_kind("家具用品", "塑料踏凳"), "其他")
+
+
 class TestBuildHierarchy(unittest.TestCase):
-    def test_groups_by_kind_and_ungrouped(self):
+    def test_groups_by_normalized_preset(self):
         h = llm_v2.build_hierarchy(
             ["牛皮纸包装包裹", "纸包包裹", "白色泡沫", "纸箱", "标签"],
             {"牛皮纸包装包裹": {"kind": "包"}, "纸包包裹": {"kind": "包"},
              "白色泡沫": {"kind": "泡沫"}, "纸箱": {}, "标签": {"kind": "标签"}})
         self.assertEqual(h["groups"], {"包": ["牛皮纸包装包裹", "纸包包裹"],
-                                       "泡沫": ["白色泡沫"]})
-        self.assertEqual(h["ungrouped"], ["纸箱", "标签"])
-        self.assertEqual(h["parent"]["牛皮纸包装包裹"], "包")
-        self.assertEqual(h["parent"]["纸箱"], "")
+                                       "泡沫": ["白色泡沫"], "箱": ["纸箱"],
+                                       "标签": ["标签"]})
+        self.assertEqual(h["ungrouped"], [])
+        self.assertEqual(h["parent"]["纸箱"], "箱")
+
+    def test_unmatched_preset_goes_ungrouped(self):
+        h = llm_v2.build_hierarchy(["塑料踏凳"], {"塑料踏凳": {"kind": "家具用品"}})
+        self.assertEqual(h["ungrouped"], ["塑料踏凳"])
+        self.assertEqual(h["groups"], {})
 
     def test_empty_names_gives_empty_tree(self):
         h = llm_v2.build_hierarchy([], {})
@@ -1043,7 +1067,7 @@ class TestValidateOntology(unittest.TestCase):
         by = {d["name"]: d["issues"] for d in issues}
         self.assertTrue(any("上位品类词" in i for i in by["新类甲"]))
         self.assertTrue(any("上位抽象" in i for i in by["新类乙"]))
-        self.assertTrue(any("上位通用词" in i for i in by["新类丙"]))
+        self.assertTrue(any("预设品类词表" in i for i in by["新类丙"]))
 
     def test_label_carrier_must_name_by_content(self):
         issues = llm_v2.validate_ontology(

@@ -20,7 +20,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from . import llm as _llm
-from .config import MAX_WORKERS, ONTOLOGY_FIELDS, ONTOLOGY_GUIDE
+from .config import (MAX_WORKERS, ONTOLOGY_FIELDS, ONTOLOGY_GUIDE,
+                     ONTOLOGY_KIND_PRESETS)
 from .paths import safe_dir_name
 from .keyframes import split_images_by_source
 from .llm import (_ahash, _crop_rect, _crop_sharpness, _hash_dist, _iou,
@@ -1188,27 +1189,50 @@ def validate_ontology(names, desc, meta, baseline=()):
             issues.append("缺上位品类词(kind)，未入层级")
         elif k == n:
             issues.append("kind 与类名相同，未上位抽象")
-        elif len(k) > 4 or "/" in k:
-            issues.append("kind 非2~4字上位通用词")
+        elif k not in ONTOLOGY_KIND_PRESETS:
+            issues.append("kind 不在预设品类词表（层级按归一值落桶）")
         if issues:
             out.append({"name": n, "issues": issues})
     return out
 
 
-def build_hierarchy(names, meta):
-    """is-a 层级：物料 → kind（上位品类词） → 类。确定性构建，零额外 LLM 成本。
+def normalize_kind(raw, name=""):
+    """把自由文本 kind 确定性归一到预设品类词表（无 LLM、无随机）。
 
-    返回 {"parent": {类: kind}, "groups": {kind: [类…]}, "ungrouped": [类…]}；
-    kind 缺失或与类名相同（未上位抽象）进 ungrouped，validate_ontology 会同时记复核。
+    优先级：原值已在词表 → 类名后缀品类词（命名规则保证 name 含品类词）→
+    原值子串（多字词优先）→ 类名子串 → 「其他」。历史复合值（如"包装辅材/建材"）由此稳定落桶。
+    """
+    r = str(raw or "").strip()
+    if r in ONTOLOGY_KIND_PRESETS:
+        return r
+    ordered = sorted((p for p in ONTOLOGY_KIND_PRESETS if p != "其他"),
+                     key=len, reverse=True)
+    for p in ordered:
+        if name.endswith(p):
+            return p
+    for p in ordered:
+        if p in r:
+            return p
+    for p in ordered:
+        if p in name:
+            return p
+    return "其他"
+
+
+def build_hierarchy(names, meta):
+    """is-a 层级：物料 → 预设品类 → 类。确定性构建，零额外 LLM 成本。
+
+    返回 {"parent": {类: 品类}, "groups": {品类: [类…]}, "ungrouped": [类…]}；
+    归一后仍为「其他」（未匹配预设）的进 ungrouped；kind 缺失/越级由 validate_ontology 记复核。
     """
     parent, groups, ungrouped = {}, {}, []
     for n in names:
-        k = str((meta.get(n) or {}).get("kind", "") or "").strip()
-        if not k or k == n:
-            parent[n] = ""
+        raw = str((meta.get(n) or {}).get("kind", "") or "").strip()
+        k = normalize_kind(raw, n)
+        parent[n] = k
+        if k == "其他":
             ungrouped.append(n)
             continue
-        parent[n] = k
         groups.setdefault(k, []).append(n)
     return {"parent": parent, "groups": groups, "ungrouped": ungrouped}
 
