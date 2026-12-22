@@ -235,7 +235,7 @@ _ICON_GLYPHS = {
     "⊕": "merge", "↓": "import", "↑": "export", "⌨": "keyboard",
     "↖": "select", "▭": "rect", "⬡": "polygon", "↶": "undo",
     "▤": "pane_left", "▦": "pane_mid", "▥": "pane_right",
-    "☀": "sun", "☾": "moon",
+    "☀": "sun", "☾": "moon", "≣": "tree",
 }
 _ICON_PHOTOS = {}
 
@@ -341,6 +341,13 @@ def _draw_vector_icon(d, name, color, S):
                 rr = 0.75 * k
                 d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), fill=color)
         line([(8, 15.2), (16, 15.2)], int(1.8 * k))
+    elif name == "tree":
+        # 层级树：根节点 + 两个子节点（is-a 层级）
+        rect(9, 3, 15, 7.5, 1.5)
+        rect(3.5, 16, 9.5, 20.5, 1.5)
+        rect(14.5, 16, 20.5, 20.5, 1.5)
+        line([(12, 7.5), (12, 11.5)])
+        line([(6.5, 16), (6.5, 11.5), (17.5, 11.5), (17.5, 16)])
     elif name in ("pane_left", "pane_mid", "pane_right"):
         rect(3, 5, 21, 19, 2)
         if name == "pane_left":
@@ -4835,8 +4842,8 @@ class App:
     def _review_frame_map(self):
         return {self._img_display_name(p): p for p in self.images}
 
-    def _review_crop_photo(self, fmap, rel, box, height=150):
-        """按相对帧名 + 归一化框裁出缩略图（深色背景居中）。失败返回 None。"""
+    def _review_crop_photo(self, fmap, rel, box, height=150, max_width=640):
+        """按相对帧名 + 归一化框裁出缩略图（深色背景居中，限宽防撑破布局）。失败返回 None。"""
         p = fmap.get(rel)
         if p is None or not box:
             return None
@@ -4845,11 +4852,11 @@ class App:
                 im = src.convert("RGB")
             crop = _crop_rect(im, _padded_rect(box, 0.05))
             w, h = crop.size
-            scale = height / max(1, h)
-            nw = max(1, int(w * scale))
-            crop = crop.resize((nw, height), Image.LANCZOS)
+            scale = min(height / max(1, h), max_width / max(1, w))
+            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+            crop = crop.resize((nw, nh), Image.LANCZOS)
             canvas = Image.new("RGB", (max(nw, 120), height), (24, 28, 34))
-            canvas.paste(crop, ((canvas.width - nw) // 2, 0))
+            canvas.paste(crop, ((canvas.width - nw) // 2, (height - nh) // 2))
             return ImageTk.PhotoImage(canvas)
         except Exception:
             return None
@@ -4935,7 +4942,10 @@ class App:
         sb = ttk.Scrollbar(body, style="Slim.Vertical.TScrollbar", command=canvas.yview)
         inner = tk.Frame(canvas, bg=PANEL)
         inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=inner, anchor="nw")
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        # 内容宽度锁定为画布宽：宽裁剪图不再把卡片撑出可视区（否则右侧被裁且无横向滚动）
+        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(win_id, width=e.width),
+                                              canvas.configure(scrollregion=canvas.bbox("all"))))
         canvas.configure(yscrollcommand=sb.set)
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
@@ -5030,6 +5040,7 @@ class App:
     def _show_hierarchy_win(self):
         """is-a 层级视图：物料 → kind（上位品类词） → 类；双击叶子定位到列表。
         品类词表按项目隔离（预设种子 + 自动新增），「品类维护」可增删改合并。"""
+        px = self._px
         pid = self._project_id()
         win = tk.Toplevel(self.root)
         win.title("物料 is-a 层级")
@@ -5082,6 +5093,7 @@ class App:
 
     def _show_kind_vocab_win(self, parent, on_change):
         """品类维护：项目品类词表增删改合并；在用物料按归一品类同步改归并持久化。"""
+        px = self._px
         pid = self._project_id()
         if not pid:
             messagebox.showinfo("品类维护", "品类词表按项目隔离，请先打开项目。", parent=parent)
@@ -5242,6 +5254,7 @@ class App:
     def _show_tracks_win(self):
         """轨迹浏览：全部短轨列表（类/框数/帧范围/复核），选中看最佳视角与成员裁剪，
         双击或「跳到首帧并高亮」定位到对应帧并在画布高亮该轨迹成员框。"""
+        px = self._px
         tracks = (self.ai_manifest or {}).get("tracks") or []
         if not tracks:
             messagebox.showinfo("轨迹", "暂无轨迹数据，先跑一次 AI 批量标注。", parent=self.root)
