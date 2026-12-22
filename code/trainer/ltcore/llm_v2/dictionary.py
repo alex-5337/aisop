@@ -43,6 +43,8 @@ ONTOLOGY_ACCIDENTAL_WORDS = ("红", "橙", "黄", "绿", "青", "蓝", "紫", "�
 
 ONTOLOGY_LABEL_CONTENT_WORDS = ("叉号", "对勾", "箭头", "字母", "文字", "数字", "条码", "二维码", "图案")
 
+GENERIC_CLASS_NAMES = ("包装", "支架", "配件", "零件", "部件", "组件", "器件", "物品", "物料", "物体")
+
 
 def validate_ontology(names, desc, meta, baseline=(), kinds=None):
     """程序化本体校验（仅新增类；基线类为用户/历史认可，不重复挑刺）。
@@ -62,6 +64,8 @@ def validate_ontology(names, desc, meta, baseline=(), kinds=None):
         hit = [w for w in ONTOLOGY_ACCIDENTAL_WORDS if w in n]
         if hit:
             issues.append("名称含偶然属性词：" + "/".join(hit))
+        if n in GENERIC_CLASS_NAMES:
+            issues.append("名称过于宽泛，缺少本质区分特征")
         mt = meta.get(n) or {}
         blob = n + str(desc.get(n, "") or "") + str(mt.get("structure", "") or "")
         if "标签" in n and any(t in blob for t in ("标签", "贴纸", "标牌")):

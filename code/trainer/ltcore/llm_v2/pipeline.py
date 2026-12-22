@@ -73,8 +73,8 @@ SAME_FRAME_DUP_CONTAIN = 0.75
 GLOBAL_IMG_DIST = 45
 GLOBAL_BOX_IOU = 0.35
 MAX_GLOBAL_MERGE_GROUP = 12
-MIN_CLASS_BOXES = 4
-MIN_CLASS_FRAMES = 3
+MIN_CLASS_BOXES = 8
+MIN_CLASS_FRAMES = 5
 MULTI_OBJ_MIN_AREA = 0.06
 KIND_SAMPLES_PER_GROUP = 3
 GLOBAL_SAMPLES_PER_CLASS = 3
@@ -522,6 +522,32 @@ def _class_summary(entry, obs_by_id):
     }
 
 
+def _class_essence_conflict(entries, obs_by_id):
+    """归并前硬校验：来源类之间本质形态冲突（长条/扁平/团状/块状…或单根/多股）则禁止合并。"""
+    shapes = set()
+    singles, bundles = 0, 0
+    for e in entries:
+        s = _class_summary(e, obs_by_id).get("shape") or "unknown"
+        if s != "unknown":
+            shapes.add(s)
+        text = " ".join([
+            str(e.get("name") or ""), str(e.get("desc") or ""),
+            str((e.get("meta") or {}).get("form") or ""),
+            str((e.get("meta") or {}).get("structure") or ""),
+        ])
+        is_bundle = any(w in text for w in ("多股", "线束", "线缆束", "成束", "缠绕成束", "盘绕"))
+        is_single = any(w in text for w in ("单根", "单条", "单线", "单芯"))
+        if is_bundle and not is_single:
+            bundles += 1
+        if is_single and not is_bundle:
+            singles += 1
+    if len(shapes) >= 2:
+        return True
+    if singles and bundles:
+        return True
+    return False
+
+
 def _global_merge_groups(entries, obs_by_id):
     """找可能重复的类：图片相近 / 中位框重叠 / 同材质且同用途；按边分数联通且限制单组上限。"""
     n = len(entries)
@@ -535,8 +561,11 @@ def _global_merge_groups(entries, obs_by_id):
             sj = sums[j]
             hd = _hash_dist_safe(si["hash"], sj["hash"])
             iv = _iou(si["box"], sj["box"])
+            shape_ok = (si["shape"] == "unknown" or sj["shape"] == "unknown"
+                        or si["shape"] == sj["shape"])
             same_attr = (si["mat"] != "unknown" and si["mat"] == sj["mat"]
-                         and si["fg"] != "unknown" and si["fg"] == sj["fg"])
+                         and si["fg"] != "unknown" and si["fg"] == sj["fg"]
+                         and shape_ok)
             if hd <= GLOBAL_IMG_DIST or iv >= GLOBAL_BOX_IOU or same_attr:
                 score = 0.0
                 if hd <= GLOBAL_IMG_DIST:
@@ -630,6 +659,13 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
         new_entries = []
         for cl, srcs in new_specs:
             src_entries = [merged[group[si]] for si in srcs]
+            if len(src_entries) > 1 and _class_essence_conflict(src_entries, obs_by_id):
+                if on_log:
+                    on_log("跨品类归并否决（本质形态/结构冲突）：%s" % "、".join(
+                        str(e.get("name") or "") for e in src_entries))
+                for se in src_entries:
+                    new_entries.append(se)
+                continue
             src_sorted = sorted(src_entries,
                                 key=lambda e: len(e.get("members") or []), reverse=True)
             primary = src_sorted[0]
@@ -1298,6 +1334,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 progress.update({"stage": "writeback", "label": "归并回写与复核",
                                  "done": 0, "total": 3})
 
+    tiny_entries = []
+    tiny_unresolved = 0
     if not auto_add:
         by_name = {e["name"]: e for e in merged}
         final_entries = []
@@ -1326,12 +1364,18 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if n_boxes < MIN_CLASS_BOXES or n_frames < MIN_CLASS_FRAMES:
                 tiny_classes.append((e["name"], n_boxes, n_frames))
                 tiny_boxes += n_boxes
+                reason = ("小样本类「%s」（%d框/%d帧）未自动建类，需人工确认"
+                          % (e["name"], n_boxes, n_frames))
+                tiny_entries.append({
+                    "name": e["name"], "members": list(e.get("members") or []),
+                    "reason": reason,
+                })
                 for o in ms:
-                    o["review"].append("小样本类「%s」（%d框/%d帧）未自动建类，需人工确认"
-                                       % (e["name"], n_boxes, n_frames))
+                    o["review_handled"] = True
             else:
                 kept.append(e)
         final_entries = kept
+        tiny_unresolved = tiny_boxes
         if tiny_classes and on_log:
             on_log("小样本类转复核：%d 类/%d 框（低于 %d 框或 %d 帧）"
                    % (len(tiny_classes), tiny_boxes, MIN_CLASS_BOXES, MIN_CLASS_FRAMES))
@@ -1515,9 +1559,37 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             tracks_out.append({"track_id": tid, "class": name, "members": members,
                                "views": views, "review": [], "links": []})
 
-    unresolved = 0
+    # 小样本类按类聚合为一条复核轨迹（不再每框一条）
+    for te in tiny_entries:
+        objs = [obs_by_id[i] for i in (te.get("members") or []) if i in obs_by_id]
+        if not objs:
+            continue
+        objs.sort(key=lambda o: (o["fi"], o["box"][0], o["box"][1]))
+        tid += 1
+        members = [{"frame": o["frame"], "box": list(o["box"]),
+                    "confidence": o.get("confidence", "high")} for o in objs]
+        picked, seen_frames = [], set()
+        for o in sorted(objs, key=lambda o: (
+                str(o.get("confidence") or "high").lower() == "high",
+                float(o.get("sharp") or 0.0), _area(o["box"])), reverse=True):
+            if len(picked) >= 3:
+                break
+            if o["frame"] in seen_frames:
+                continue
+            picked.append(o)
+            seen_frames.add(o["frame"])
+        if not picked:
+            picked = objs[:1]
+        views = [{"frame": o["frame"], "box": list(o["box"]),
+                  "crop": o.get("crop")} for o in picked]
+        reasons = [te["reason"]]
+        tracks_out.append({"track_id": tid, "class": None, "members": members,
+                           "views": views, "review": reasons, "links": []})
+        review.append({"track_id": tid, "kind": "track", "reasons": reasons, "views": views})
+
+    unresolved = tiny_unresolved
     for o in obs:
-        if o.get("class") or o.get("suppressed"):
+        if o.get("class") or o.get("suppressed") or o.get("review_handled"):
             continue
         unresolved += 1
         tid += 1
@@ -1547,11 +1619,12 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         frames[o["frame"]].append([cls] + [float(v) for v in o["box"]])
         assigned_boxes += 1
 
-    # 新品类落项目词表（及本轮用到的品类，便于下次提示词/UI 维护）
+    # 只把最终保留类别实际使用的合法品类写入项目词表（被合并/转复核的候选 kind 不再落库）
+    persist_kinds = [k for k in dict.fromkeys(used_kinds) if k and not is_invalid_kind(k)]
+    final_kind_set = set(persist_kinds)
+    final_kinds_new = [k for k in kinds_new if k in final_kind_set]
     if cache is not None and pid:
-        for k in list(dict.fromkeys(kinds_new + used_kinds)):
-            if not k or is_invalid_kind(k):
-                continue
+        for k in persist_kinds:
             try:
                 cache.kind_vocab_add(pid, k)
             except Exception:
@@ -1575,7 +1648,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "candidates": total_cands,
         "boxes": len(obs),
         "assigned_boxes": assigned_boxes,
-        "kinds_new": len(kinds_new),
+        "kinds_new": len(final_kinds_new),
         "global_merge_groups": global_merge_groups,
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
@@ -1602,6 +1675,6 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "v2": True,
         "keyframes": [],
         "kinds": kinds_final,
-        "kinds_new": list(kinds_new),
+        "kinds_new": list(final_kinds_new),
         "hierarchy": build_hierarchy(final_names, meta_out, kinds_final),
     }

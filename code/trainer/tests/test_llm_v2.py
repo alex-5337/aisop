@@ -384,7 +384,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertTrue(any(v.get("crop") for tr in res["tracks"] for v in tr["views"]))
 
     def test_miss_pass_adds_non_overlapping_box(self):
-        frames = self._make_seq(3, sub="vid_miss")
+        frames = self._make_seq(5, sub="vid_miss")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
@@ -405,7 +405,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             self.assertEqual(len(boxes), 2)
 
     def test_kind_repair_fixes_other_kind_and_writes_label(self):
-        frames = self._make_seq(4, sub="vid_repair")
+        frames = self._make_seq(8, sub="vid_repair")
         repair_calls = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -428,11 +428,11 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                               project_root=self.root, auto_add=True, workers=2,
                               kinds=("线缆",))
         self.assertTrue(repair_calls)
-        self.assertEqual(res["stats"]["repaired_kinds"], 4)  # 4 帧各 1 框
+        self.assertEqual(res["stats"]["repaired_kinds"], 8)  # 8 帧各 1 框
         self.assertEqual(res["stats"]["repaired_failed"], 0)
         self.assertEqual(res["names"], ["测试线缆"])
         self.assertEqual(res["meta"]["测试线缆"]["kind"], "线缆")
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 4)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
         self.assertEqual(res["stats"]["unresolved"], 0)
 
     def test_kind_repair_failure_goes_review_not_labeled(self):
@@ -460,7 +460,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertNotIn("其他", res["kinds"])
 
     def test_repair_new_kind_is_registered(self):
-        frames = self._make_seq(4, sub="vid_newkind")
+        frames = self._make_seq(8, sub="vid_newkind")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
@@ -509,7 +509,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertTrue(all(b[0] == "测试蓝盒" for v in res["frames"].values() for b in v))
 
     def test_same_frame_same_kind_duplicates_deduped(self):
-        frames = self._make_seq(4, sub="vid_dup")
+        frames = self._make_seq(8, sub="vid_dup")
         dup_box = [0.14, 0.12, 0.20, 0.20]  # 与 BOX_A 重叠但 IoU<0.85
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -527,8 +527,8 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        self.assertEqual(res["stats"]["dropped_duplicate_boxes"], 4)
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 4)
+        self.assertEqual(res["stats"]["dropped_duplicate_boxes"], 8)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
 
     def test_progress_done_never_exceeds_total(self):
         frames = self._make_seq(4, sub="vid_prog")
@@ -564,7 +564,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             self.assertLessEqual(done, max(1, total), (done, total))
 
     def test_kind_merge_failure_falls_back_by_attribute_group(self):
-        frames = self._make_seq(4, sub="vid_mergefail")
+        frames = self._make_seq(8, sub="vid_mergefail")
         logs = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -585,11 +585,11 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         name = res["names"][0]
         self.assertIn("盒", name)
         self.assertEqual(res["meta"][name]["kind"], "盒")
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 4)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
         self.assertTrue(any("合并调用失败" in m for m in logs))
 
     def test_global_merge_merges_cross_kind_duplicate_classes(self):
-        frames = self._make_seq(4, sub="vid_gmerge")
+        frames = self._make_seq(5, sub="vid_gmerge")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
@@ -623,7 +623,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], ["弧形支架"])
         self.assertEqual(res["stats"]["global_merge_groups"], 1)
         self.assertEqual(res["stats"]["classes"], 1)
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 10)
         self.assertEqual(res["stats"]["unresolved"], 0)
         self.assertEqual(res["aliases"].get("长条连接件"), "弧形支架")
 
@@ -668,7 +668,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
 
     def test_kind_merge_receives_multiple_sample_images(self):
         frames = [_make_image(self.root / "images" / "video" / "vid_samples" /
-                              ("f%03d.png" % i), seed=0, size=400) for i in range(4)]
+                              ("f%03d.png" % i), seed=0, size=400) for i in range(8)]
         seen = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -1176,6 +1176,24 @@ class TestKindMergeHelpers(unittest.TestCase):
         p2 = llm_v2.build_kind_merge_prompt("包", ["- 组1：样本 2 个"],
                                             existing_names=["长条纸包"], auto_add=False)
         self.assertIn("只允许使用以下已有类别", p2)
+
+    def test_generic_name_and_essence_conflict(self):
+        issues = llm_v2.validate_ontology(
+            ["包装"], {}, {"包装": {"kind": "包", "material": "牛皮纸"}}, kinds=["包"])
+        self.assertTrue(any("过于宽泛" in i for x in issues for i in x["issues"]))
+        from ltcore.llm_v2 import pipeline as pl
+        self.assertTrue(pl._class_essence_conflict([
+            {"name": "长条纸包", "meta": {"form": "长条圆柱状"}},
+            {"name": "扁平纸包", "meta": {"form": "扁平矩形"}},
+        ], {}))
+        self.assertTrue(pl._class_essence_conflict([
+            {"name": "单根线缆", "meta": {"form": "细长线", "structure": "单根"}},
+            {"name": "多股线缆束", "meta": {"form": "线束", "structure": "多股缠绕成束"}},
+        ], {}))
+        self.assertFalse(pl._class_essence_conflict([
+            {"name": "长条纸包", "meta": {"form": "长条圆柱状"}},
+            {"name": "长圆纸包", "meta": {"form": "长条状"}},
+        ], {}))
 
     def test_parse_mixed_groups_and_split(self):
         from ltcore.llm_v2 import kindmerge, pipeline as pl

@@ -998,6 +998,10 @@ class AiMixin:
                 self.save_classes(silent=True)
             except Exception:
                 pass
+        try:
+            self._prune_unused_kinds()
+        except Exception:
+            pass
         idx = {n: i for i, n in enumerate(self.classes)}
         frames = res.get("frames") or {}
         n_written = 0
