@@ -32,8 +32,8 @@ from ltcore.db import Database, LlmConfigStore, ProjectStore
 from ltcore.keyframes import select_keyframes_for_project, split_images_by_source
 from ltcore.llm import (_crop_rect, _padded_rect, annotate_batch, build_manifest,
                         detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature)
-from ltcore.llm_v2 import (annotate_v2, archive_manual_crops, build_hierarchy,
-                           normalize_kind, pipeline_signature_v2)
+from ltcore.llm_v2 import (annotate_v2, archive_manual_crops, normalize_kind,
+                           pipeline_signature_v2)
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
                           img_display_name, label_path, probe_video, read_classes,
@@ -2628,8 +2628,9 @@ class App:
         self._icon_btn(row, "↑", self.export_material_template,
                        "导出物料清单模板（含本体元数据）"
                        ).grid(row=0, column=5, sticky="ew", padx=(px(2), 0))
-        self._icon_btn(row, "≣", self._show_hierarchy_win,
-                       "is-a 层级视图（物料 → 品类 → 类），双击叶子定位到列表"
+        self._icon_btn(row, "≣",
+                       lambda: self._show_kind_vocab_win(self.root, self._refresh_classes),
+                       "品类维护（增删改合并品类词；物料列表行首显示品类归属）"
                        ).grid(row=0, column=6, sticky="ew", padx=(px(2), 0))
         lf2 = tk.Frame(mat, bg=PANEL)
         lf2.pack(fill="both", expand=True, padx=px(12), pady=(px(6), px(2)))
@@ -3206,8 +3207,13 @@ class App:
         self.list_title.configure(text=f"图片列表 {len(self.images)} 张")
 
     def _refresh_classes(self):
-        fulls = [f"{i + 1:>2}  {c}    {self.counts[i] if i < len(self.counts) else 0}"
-                 for i, c in enumerate(self.classes)]
+        pid = self._project_id()
+        kinds = self.project_store.kind_vocab(pid) if pid else None
+        fulls = []
+        for i, c in enumerate(self.classes):
+            k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, kinds)
+            n = self.counts[i] if i < len(self.counts) else 0
+            fulls.append(f"{i + 1:>2}  {k}｜{c}    {n}")
         self._set_list_items(self.class_list, "cls", fulls)
         for i in range(len(self.classes)):
             self.class_list.itemconfigure(i, foreground=class_color(i))
@@ -5037,60 +5043,6 @@ class App:
         win.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>"))
         win.focus_set()
 
-    def _show_hierarchy_win(self):
-        """is-a 层级视图：物料 → kind（上位品类词） → 类；双击叶子定位到列表。
-        品类词表按项目隔离（预设种子 + 自动新增），「品类维护」可增删改合并。"""
-        px = self._px
-        pid = self._project_id()
-        win = tk.Toplevel(self.root)
-        win.title("物料 is-a 层级")
-        win.configure(bg=PANEL)
-        win.geometry(f"{px(520)}x{px(560)}")
-        st = ttk.Style(win)
-        st.configure("Hier.Treeview", background=FIELD, foreground=TEXT,
-                     fieldbackground=FIELD, font=FONT_S, rowheight=px(22))
-        st.map("Hier.Treeview", background=[("selected", GREEN_DIM)],
-               foreground=[("selected", GREEN)])
-        bar = tk.Frame(win, bg=PANEL)
-        bar.pack(fill="x", padx=px(8), pady=(px(8), 0))
-        self._btn(bar, "品类维护…", lambda: self._show_kind_vocab_win(win, render),
-                  style="Small.TButton").pack(side="left")
-        tree = ttk.Treeview(win, style="Hier.Treeview", show="tree", selectmode="browse")
-        sb = ttk.Scrollbar(win, orient="vertical", command=tree.yview,
-                           style="Slim.Vertical.TScrollbar")
-        tree.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        tree.pack(side="left", fill="both", expand=True, padx=px(8), pady=px(8))
-
-        def render():
-            kinds = self.project_store.kind_vocab(pid) if pid else None
-            h = build_hierarchy(self.classes, self.material_metas, kinds)
-            tree.delete(*tree.get_children())
-            root = tree.insert("", "end", text="物料", open=True)
-
-            def add_group(label, names):
-                gid = tree.insert(root, "end", text=f"{label}（{len(names)}）", open=True)
-                for n in names:
-                    idx = self.classes.index(n)
-                    tag = f"hier{idx}"
-                    tree.tag_configure(tag, foreground=class_color(idx))
-                    tree.insert(gid, "end", text=n, tags=(tag,))
-
-            for k in sorted(h["groups"]):
-                add_group(k, h["groups"][k])
-            if h["ungrouped"]:
-                add_group("其他（未匹配品类）", h["ungrouped"])
-
-        render()
-
-        def dbl(_e):
-            txt = tree.item(tree.focus(), "text")
-            if txt in self.classes:
-                self.sel_class = self.classes.index(txt)
-                self._refresh_classes()
-        tree.bind("<Double-Button-1>", dbl)
-        win.bind("<Escape>", lambda e: win.destroy())
-
     def _show_kind_vocab_win(self, parent, on_change):
         """品类维护：项目品类词表增删改合并；在用物料按归一品类同步改归并持久化。"""
         px = self._px
@@ -5103,7 +5055,7 @@ class App:
         win.configure(bg=PANEL)
         win.geometry(f"{px(420)}x{px(480)}")
         win.transient(parent)
-        tk.Label(win, text="品类词表（is-a 层级上位节点；删/改/合并时在用物料同步改归）",
+        tk.Label(win, text="品类词表（物料列表行首显示品类归属；删/改/合并时在用物料同步改归）",
                  bg=PANEL, fg=DIM, font=FONT_S, wraplength=px(380),
                  justify="left").pack(anchor="w", padx=px(10), pady=(px(10), px(6)))
         lb = tk.Listbox(win, selectmode="extended", bg=FIELD, fg=TEXT, font=FONT_S,
