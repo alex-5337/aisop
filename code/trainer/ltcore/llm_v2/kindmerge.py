@@ -12,9 +12,11 @@ from collections import Counter, defaultdict
 from ..config import ONTOLOGY_FIELDS
 from ..llm import _hash_dist
 
-MAX_KIND_CANDIDATES = 12     # 单品类一次交给大模型的候选组上限（每组最多 3 张样例图）
+MAX_KIND_CANDIDATES = 16     # 单品类一次交给大模型的候选组上限（每组至少 1 张、最多 3 张样例图，总图数≤16）
 IMG_HASH_THR = 34            # 16x16 均值哈希汉明距离：同候选组图片相似阈值
 ABSORB_HASH_MAX = 48         # 小簇并入显著簇的最大图片距离；超过则单独成候选组，避免混入异类
+COLOR_LUMA_MAX = 65          # 中心亮度差上限：避免深色件与白色件被归并到同一候选
+ORPHAN_LUMA_GAP = 45         # 零散候选按中心亮度分组时的相邻间隔阈值
 MAJOR_CLUSTER_RATIO = 0.08   # 属性组内达到该占比（且≥3个）才算一个独立视觉候选
 MAJOR_CLUSTER_MIN = 3
 ASPECT_NARROW_MAX = 0.34      # w/h < 0.34 视为细长（如长条纸包、支架）
@@ -50,7 +52,7 @@ def _primary_shape(form):
         return "crumple"
     if any(w in f for w in ("长条", "圆柱", "柱状", "细长", "线状", "细条", "杆", "管", "条状")):
         return "strip"
-    if any(w in f for w in ("扁平", "片状", "薄片", "板状", "平板", "薄板")):
+    if any(w in f for w in ("扁平", "片状", "薄片", "板状", "平板", "薄板", "板", "片")):
         return "flat"
     if any(w in f for w in ("环", "圈")):
         return "ring"
@@ -217,12 +219,15 @@ def summarize_meta(members):
 def _make_candidate(members, sig):
     members = sorted(members, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
     rep = _choose_rep(members)
+    lumas = sorted(float(o["cluma"]) for o in members if o.get("cluma") is not None)
+    cluma = lumas[len(lumas) // 2] if lumas else None
     return {
         "members": [o["id"] for o in members],
         "rep": rep,
         "sig": sig,
         "count": len(members),
         "hash": rep.get("hash"),
+        "cluma": cluma,
         "meta_summary": summarize_meta(members),
         "aspect": _median_aspect(members),
     }
@@ -262,18 +267,47 @@ def _image_clusters(group, thr=IMG_HASH_THR):
     return sorted(buckets.values(), key=len, reverse=True)
 
 
-def build_candidates(obs_list, img_thr=IMG_HASH_THR):
-    """同品类内：先按本质属性大类分属性组，组内按图片哈希聚成候选组。
+def _split_orphans_by_color(orphans, sig):
+    """零散小簇按中心亮度 + 框长宽比分段成候选，避免白色/深色或细长/扁宽异类被塞进同一候选组。"""
+    if not orphans:
+        return []
+    ors = sorted(orphans, key=lambda o: (
+        float(o["cluma"]) if o.get("cluma") is not None else 128.0,
+        str(o.get("frame")), str(o.get("id"))))
+    groups = []
+    for o in ors:
+        oc = o.get("cluma")
+        oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
+        placed = False
+        for g in groups:
+            cs = sorted(float(x["cluma"]) for x in g if x.get("cluma") is not None)
+            gc = cs[len(cs) // 2] if cs else None
+            if oc is not None and gc is not None and abs(float(oc) - gc) > ORPHAN_LUMA_GAP:
+                continue
+            aps = sorted(_box_aspect(x.get("box") or [0, 0, 1, 1]) for x in g)
+            ga = aps[len(aps) // 2]
+            if not _aspects_compatible(oa, ga):
+                continue
+            g.append(o)
+            placed = True
+            break
+        if not placed:
+            groups.append([o])
+    return [_make_candidate(g, sig) for g in groups]
 
-    属性组内没有显著视觉分簇时整组作为一个候选；显著分簇（≥8% 且≥3个）各成候选，
-    零散小簇并入图片最相近的显著簇。返回候选列表（未做数量裁剪）。
+
+def build_candidates(obs_list, img_thr=IMG_HASH_THR):
+    """同品类内：先按材质/形态大类分属性组，组内按图片哈希聚成候选组。
+
+    不再把易受描述措辞影响的功能词/粗长宽比分组当作硬切分条件；
+    属性组内没有显著视觉分簇时按图片簇拆分；零散小簇先尝试并入图片相近的显著簇，
+    无法并入的按中心亮度分段成候选（防止白色/深色异类被合并）。返回候选列表（未做数量裁剪）。
     """
     obs_list = [o for o in (obs_list or []) if o.get("id") is not None]
     sigs = defaultdict(list)
     for o in obs_list:
         f = obs_features(o)
-        abin = _aspect_bin_value(_box_aspect(o.get("box") or [0, 0, 1, 1]))
-        sigs[(f["mat"], f["shape"], f["fg"], abin)].append(o)
+        sigs[(f["mat"], f["shape"], "any")].append(o)
     candidates = []
     for sig, group in sigs.items():
         clusters = _image_clusters(group, img_thr)
@@ -281,7 +315,9 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
         threshold = max(MAJOR_CLUSTER_MIN, int(math.ceil(MAJOR_CLUSTER_RATIO * n)))
         major = [c for c in clusters if len(c) >= threshold]
         if not major:
-            candidates.append(_make_candidate(group, sig))
+            # 没有显著大簇时保留各图片簇（含长宽比不兼容的簇），不能整组混成一个候选
+            for c in clusters:
+                candidates.append(_make_candidate(c, sig))
             continue
         # 小簇：图片相近的观测并入显著簇；明显不同（如深色件混入白色支架）则单独成候选
         orphans = []
@@ -304,41 +340,53 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
                     orphans.append(o)
         for m in major:
             candidates.append(_make_candidate(m, sig))
-        if orphans:
-            candidates.append(_make_candidate(orphans, sig))
+        candidates.extend(_split_orphans_by_color(orphans, sig))
     candidates.sort(key=lambda c: (-c["count"], c["sig"]))
     return candidates
 
 
 def _compat_score(a, b):
     if not _aspects_compatible(a.get("aspect") or 0, b.get("aspect") or 0):
-        return -1000.0
+        return None
     score = 0.0
     for fa, fb in zip(a.get("sig") or (), b.get("sig") or ()):
-        if fa and fb and fa != "unknown" and fb != "unknown":
+        if fa and fb and fa not in ("unknown", "any") and fb not in ("unknown", "any"):
             if fa != fb:
-                return -1000.0
+                return None
             score += 10.0
+    ca, cb = a.get("cluma"), b.get("cluma")
+    if ca is not None and cb is not None:
+        ca, cb = float(ca), float(cb)
+        if abs(ca - cb) > COLOR_LUMA_MAX:
+            return None
+        score -= abs(ca - cb) / 20.0
     score -= _hash_dist_safe(a.get("hash"), b.get("hash")) / 10.0
     return score
 
 
 def reduce_candidates(candidates, obs_by_id, max_n=MAX_KIND_CANDIDATES):
-    """候选组超过上限时，把最小的候选并入最兼容（属性不冲突且图片相近）的候选。"""
+    """候选组超过上限时，把最小的候选并入最兼容的候选；没有兼容目标时宁可不并。
+
+    这样超过上限且与任何候选都不兼容的零散小簇会被排除出本轮自动归类（后续转复核），
+    不会被硬塞进形态/颜色不兼容的大类里造成混类。
+    """
     cands = list(candidates or [])
     while len(cands) > max_n:
-        cands.sort(key=lambda c: (-c["count"], c["sig"]))
+        cands.sort(key=lambda c: (-c["count"], str(c["sig"])))
         small = cands.pop()
-        best_i, best_score = 0, -1e18
+        best_i, best_score = None, -1e18
         for i, c in enumerate(cands):
             sc = _compat_score(small, c)
-            if sc > best_score:
+            if sc is not None and sc > best_score:
                 best_score, best_i = sc, i
+        if best_i is None:
+            continue
         target = cands[best_i]
         members_ids = list(dict.fromkeys(list(target["members"]) + list(small["members"])))
         members = [obs_by_id[i] for i in members_ids if i in obs_by_id]
         merged = _make_candidate(members, target["sig"])
         cands[best_i] = merged
+    cands.sort(key=lambda c: (-c["count"], str(c["sig"])))
     return cands
 
 

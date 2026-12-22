@@ -563,6 +563,130 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         for done, total in snaps:
             self.assertLessEqual(done, max(1, total), (done, total))
 
+    def test_kind_merge_failure_keeps_signature_groups(self):
+        frames = self._make_seq(8, sub="vid_fallback2")
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [
+                    {"box": _px(BOX_A), "confidence": "high",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}},
+                    {"box": _px(BOX_B), "confidence": "high",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "扁平矩形"}},
+                ]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                raise RuntimeError("merge down")
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        self.assertEqual(len(res["names"]), 2)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 16)
+
+    def test_kind_merge_audit_failure_retries_rep_only(self):
+        frames = self._make_seq(8, sub="vid_audit")
+        calls = []
+        logs = []
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒", "material": "硬塑料",
+                                              "form": "方形"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                calls.append(len(images))
+                if len(images) > 1:
+                    raise RuntimeError("data_inspection_failed inappropriate content")
+                return {"classes": [{"name": "测试蓝盒", "desc": "",
+                                     "meta": {"kind": "盒"}, "groups": [1],
+                                     "aliases": []}]}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2,
+                              on_log=logs.append)
+        self.assertEqual(res["names"], ["测试蓝盒"])
+        self.assertTrue(any(n == 1 for n in calls))
+        self.assertTrue(any("审核失败" in m for m in logs))
+
+    def test_refine_paper_packaging_moves_box_by_sample_assignment(self):
+        from ltcore.llm_v2 import pipeline as pl
+        h = np.ones(256, dtype=bool)
+        def obs(i, frame, form):
+            return {"id": i, "frame": frame, "box": [0.1, 0.1, .15, .3],
+                    "confidence": "high", "sharp": 1.0, "hash": h,
+                    "meta": {"kind": "包", "material": "牛皮纸", "form": form,
+                             "structure": "", "function": "包装"}}
+        obs_by_id = {
+            1: obs(1, "f1", "扁平矩形"), 2: obs(2, "f2", "扁平矩形"),
+            3: obs(3, "f3", "长条圆柱状"), 4: obs(4, "f4", "长条圆柱状"),
+            5: obs(5, "f5", "揉皱的片状"),
+        }
+        entries = [
+            {"name": "扁平包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
+                                                    "form": "扁平矩形", "function": "包装"},
+             "members": [1, 2], "cand_members": [[1, 2]]},
+            {"name": "长条包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
+                                                    "form": "长条圆柱状", "function": "包装"},
+             "members": [3, 4], "cand_members": [[3, 4]]},
+            {"name": "揉皱包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
+                                                    "form": "揉皱的片状", "function": "包装"},
+             "members": [5], "cand_members": [[5]]},
+        ]
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            return {"assignments": [{"id": 1, "class": "长条包"},
+                                    {"id": 2, "class": "扁平包"},
+                                    {"id": 3, "class": "长条包"},
+                                    {"id": 4, "class": "长条包"},
+                                    {"id": 5, "class": "扁平包"}]}
+        new_entries, moved, reviewed = pl._refine_paper_packaging(
+            {}, entries, obs_by_id, None, {}, fake, on_log=None, w=1,
+            cancel=__import__("threading").Event())
+        by_name = {e["name"]: e for e in new_entries}
+        self.assertEqual(moved, 2)
+        self.assertEqual(reviewed, 0)
+        self.assertEqual(by_name["扁平包"]["members"], [2, 5])
+        self.assertEqual(sorted(by_name["长条包"]["members"]), [1, 3, 4])
+        self.assertNotIn("揉皱包", by_name)  # 移空的纸包类必须删除，不能残留 0 框类名
+
+    def test_rebalance_paper_outliers_moves_visual_mismatch(self):
+        from ltcore.llm_v2 import pipeline as pl
+        def o(i, frame, x, asp, cl):
+            return {"id": i, "frame": frame, "box": [x, 0.0, 0.2 * asp, 0.2], "cluma": cl,
+                    "meta": {"material": "牛皮纸"}}
+        obs_by_id = {}
+        ids = {}
+        k = 1
+        for name, n, x, asp, cl in (("缓冲包", 5, .12, .50, 60), ("长条纸包", 5, .30, .29, 115),
+                                    ("扁平矩形纸包", 5, .55, .47, 160)):
+            ids[name] = []
+            for j in range(n):
+                obs_by_id[k] = o(k, f"f{name}{j}", x, asp, cl + (j % 2) * 4)
+                ids[name].append(k); k += 1
+        # 深色揉皱袋框被误分进亮色扁平纸包
+        obs_by_id[k] = o(k, "fX", .12, .50, 56)
+        ids["扁平矩形纸包"].append(k); k += 1
+        entries = [
+            {"name": "缓冲包", "desc": "", "members": ids["缓冲包"],
+             "meta": {"kind": "袋", "material": "牛皮纸", "form": "不规则团状", "function": "缓冲"},
+             "cand_members": [ids["缓冲包"]]},
+            {"name": "长条纸包", "desc": "", "members": ids["长条纸包"],
+             "meta": {"kind": "包", "material": "牛皮纸", "form": "长条圆柱状", "function": "包装"},
+             "cand_members": [ids["长条纸包"]]},
+            {"name": "扁平矩形纸包", "desc": "", "members": ids["扁平矩形纸包"],
+             "meta": {"kind": "包", "material": "牛皮纸", "form": "扁平矩形", "function": "包装"},
+             "cand_members": [ids["扁平矩形纸包"]]},
+        ]
+        out, moved = pl._rebalance_paper_outliers(entries, obs_by_id)
+        self.assertEqual(moved, 1)
+        by_name = {e["name"]: e for e in out}
+        self.assertIn(k - 1, by_name["缓冲包"]["members"])
+        self.assertNotIn(k - 1, by_name["扁平矩形纸包"]["members"])
+
     def test_kind_merge_failure_falls_back_by_attribute_group(self):
         frames = self._make_seq(8, sub="vid_mergefail")
         logs = []
@@ -1153,11 +1277,53 @@ class TestKindMergeHelpers(unittest.TestCase):
         self.assertEqual(len(cands), 2)
         sizes = sorted(c["count"] for c in cands)
         self.assertEqual(sizes, [1, 2])
-        # 超过上限时最小组并入兼容候选（同属性/相邻图片）
+        # 超过上限时只并入兼容候选；形态/长宽比不兼容的候选宁可剔除，绝不能硬塞进大类
         small = list(cands)
         merged = kindmerge.reduce_candidates(small, {o["id"]: o for o in obs}, max_n=1)
         self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["count"], 3)
+        self.assertEqual(merged[0]["count"], 2)
+        self.assertEqual(merged[0]["sig"][1], "strip")
+
+    def test_reduce_candidates_respects_luma_and_aspect(self):
+        from ltcore.llm_v2 import kindmerge
+        h = np.ones(256, dtype=bool)
+        base = {"confidence": "high", "sharp": 1.0, "hash": h, "meta": {
+            "kind": "配件", "material": "塑料", "form": "长条状",
+            "structure": "", "function": "支撑"}}
+        def o(i, frame, w, cluma):
+            return dict(base, id=i, frame=frame, box=[0, 0, w, 0.3], cluma=cluma)
+        objs = [o(1, "f1", .08, 185), o(2, "f2", .085, 180),
+                o(3, "f3", .08, 25), o(4, "f4", .08, 30), o(5, "f5", .08, 180)]
+        obs_by_id = {x["id"]: x for x in objs}
+        sig = ("塑料", "strip", "any")
+        white_big = kindmerge._make_candidate([objs[0], objs[1]], sig)
+        dark_big = kindmerge._make_candidate([objs[2], objs[3]], sig)
+        white_small = kindmerge._make_candidate([objs[4]], sig)
+        kept = kindmerge.reduce_candidates([white_big, dark_big, white_small], obs_by_id, max_n=2)
+        self.assertEqual(len(kept), 2)
+        by_luma = {round(c["cluma"]): c for c in kept}
+        self.assertEqual(by_luma[30]["members"], [3, 4])   # 深色件不会并入白色候选
+        self.assertEqual(sorted(by_luma[180]["members"]), [1, 2, 5])  # 同色同形态可安全合并
+
+    def test_strong_duplicate_merge_keeps_larger_target_when_second(self):
+        from ltcore.llm_v2 import pipeline as pl
+        h = np.ones(256, dtype=bool)
+        obs_by_id = {}
+        for i in range(1, 7):
+            obs_by_id[i] = {"id": i, "frame": f"f{i}", "box": [0.1, 0.1, .12, .3],
+                            "confidence": "high", "sharp": 1.0, "hash": h,
+                            "meta": {"kind": "片", "material": "铝合金",
+                                     "form": "密集平行条纹板状", "function": "散热"}}
+        small = {"name": "小类", "desc": "", "meta": {"kind": "片", "material": "铝合金",
+                                                      "form": "密集平行条纹板状"}, "aliases": [],
+                 "members": [1, 2], "cand_members": [[1, 2]], "fallback": False}
+        large = {"name": "散热鳍片铝板", "desc": "", "meta": {"kind": "片", "material": "铝合金",
+                                                             "form": "密集平行条纹板状"}, "aliases": [],
+                 "members": [3, 4, 5, 6], "cand_members": [[3, 4, 5, 6]], "fallback": False}
+        out = pl._merge_strong_duplicate_entries([small, large], obs_by_id)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["name"], "散热鳍片铝板")
+        self.assertEqual(sorted(out[0]["members"]), [1, 2, 3, 4, 5, 6])
 
     def test_parse_kind_classes_and_prompt(self):
         from ltcore.llm_v2 import kindmerge

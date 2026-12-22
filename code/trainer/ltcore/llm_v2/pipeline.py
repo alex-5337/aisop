@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import shutil
 from collections import Counter, defaultdict
@@ -34,6 +35,7 @@ from .prompts import (
     build_kind_repair_prompt,
     build_kind_merge_prompt,
     build_class_merge_prompt,
+    build_box_classify_prompt,
 )
 from .geometry import (
     _parse_detections,
@@ -91,6 +93,11 @@ class _Cancelled(Exception):
 class _NeverCancel:
     def is_set(self):
         return False
+
+
+def _is_content_audit_error(err):
+    s = str(err).lower()
+    return "data_inspection_failed" in s or "inappropriate content" in s
 
 
 def _area(box):
@@ -157,6 +164,21 @@ def _obs_crop_im(obs, img_cache=None, project_root=None):
     return None
 
 
+def _center_luma(im):
+    """裁剪图中心 50% 区域的平均亮度，用于区分白色件与深色件。"""
+    try:
+        w, h = im.size
+        if w <= 0 or h <= 0:
+            return None
+        x1, y1 = int(w * 0.25), int(h * 0.25)
+        x2, y2 = max(x1 + 1, int(w * 0.75)), max(y1 + 1, int(h * 0.75))
+        g = im.crop((x1, y1, min(w, x2), min(h, y2))).convert("L").resize((8, 8))
+        px = list(g.getdata())
+        return round(sum(px) / float(len(px)), 1) if px else None
+    except Exception:
+        return None
+
+
 def _load_obs_hashes(obs_list, project_root, img_cache, w, cancel, on_log, progress=None):
     if not obs_list:
         return
@@ -169,19 +191,20 @@ def _load_obs_hashes(obs_list, project_root, img_cache, w, cancel, on_log, progr
         try:
             im = _obs_crop_im(o, img_cache, project_root)
             if im is None:
-                return None, 0.0
-            return _ahash(im), float(_crop_sharpness(im))
+                return None, 0.0, None
+            return _ahash(im), float(_crop_sharpness(im)), _center_luma(im)
         except Exception:
-            return None, 0.0
+            return None, 0.0, None
 
     res = _run_pool(list(range(len(obs_list))), _job, w, cancel, progress,
                     on_log, 50, "提取图片特征")
     for i, o in enumerate(obs_list):
         r = res.get(i)
-        if isinstance(r, tuple) and len(r) == 2:
-            o["hash"], o["sharp"] = r
+        if isinstance(r, tuple) and len(r) >= 2:
+            o["hash"], o["sharp"] = r[0], r[1]
+            o["cluma"] = r[2] if len(r) >= 3 else None
         else:
-            o["hash"], o["sharp"] = None, 0.0
+            o["hash"], o["sharp"], o["cluma"] = None, 0.0, None
 
 
 def _parse_repair_response(obj, n):
@@ -466,6 +489,29 @@ def _pick_diverse_obs(members, obs_by_id, limit=3, rep=None):
     return picked
 
 
+def _allocate_sample_limits(cands, total=MAX_MERGE_IMAGES, max_each=KIND_SAMPLES_PER_GROUP):
+    """在总图数上限内为每个候选组分配样例图数量：每组至少 1 张，余量按样本数轮转补到最多 3 张。"""
+    n = len(cands)
+    if n <= 0:
+        return []
+    limits = [1] * n
+    remaining = max(0, int(total) - n)
+    order = sorted(range(n), key=lambda i: (-int(cands[i].get("count") or 0), i))
+    while remaining > 0:
+        moved = False
+        for i in order:
+            if limits[i] >= max_each:
+                continue
+            limits[i] += 1
+            remaining -= 1
+            moved = True
+            if remaining <= 0:
+                break
+        if not moved:
+            break
+    return limits
+
+
 def _entry_samples(entry, obs_by_id, limit=3):
     rep = _rep_obs_of(entry, obs_by_id)
     return _pick_diverse_obs(entry.get("members") or [], obs_by_id, limit, rep=rep)
@@ -512,6 +558,358 @@ def _split_mixed_candidate(cand, flag, obs_by_id):
     return keep_ids, removed
 
 
+def _absorb_entry(target, other):
+    """把 other 并入 target，保留 target 的规范名与主要元数据。"""
+    old_name = str(other.get("name") or "").strip()
+    if old_name and old_name != target.get("name"):
+        if old_name not in target.setdefault("aliases", []):
+            target["aliases"].append(old_name)
+    for a in other.get("aliases") or []:
+        if a and a not in target["aliases"]:
+            target["aliases"].append(a)
+    for k, v in (other.get("meta") or {}).items():
+        if v and not (target.get("meta") or {}).get(k):
+            target.setdefault("meta", {})[k] = v
+    if not target.get("desc") and other.get("desc"):
+        target["desc"] = other["desc"]
+    target["members"] = sorted(set(target.get("members") or [])
+                               | set(other.get("members") or []))
+    target["cand_members"] = list(target.get("cand_members") or []) + list(
+        other.get("cand_members") or [])
+    target["fallback"] = bool(target.get("fallback")) and bool(other.get("fallback"))
+    return target
+
+
+def _merge_strong_duplicate_entries(entries, obs_by_id, on_log=None):
+    """高置信强重复类归并：同材质、长宽比兼容、中位框重合且样例图片高度相似。"""
+    out = list(entries or [])
+    changed = True
+    while changed:
+        changed = False
+        n = len(out)
+        for i in range(n):
+            if changed:
+                break
+            for j in range(i + 1, n):
+                a, b = out[i], out[j]
+                sa = _class_summary(a, obs_by_id)
+                sb = _class_summary(b, obs_by_id)
+                if (sa["mat"] != "unknown" and sb["mat"] != "unknown"
+                        and sa["mat"] != sb["mat"]):
+                    continue
+                if not _aspects_compatible(_box_aspect(sa["box"]),
+                                           _box_aspect(sb["box"])):
+                    continue
+                if _iou(sa["box"], sb["box"]) < 0.45:
+                    continue
+                ha = [o.get("hash") for o in _entry_samples(a, obs_by_id, 3)
+                      if o.get("hash") is not None]
+                hb = [o.get("hash") for o in _entry_samples(b, obs_by_id, 3)
+                      if o.get("hash") is not None]
+                if not ha or not hb:
+                    continue
+                if min(_hash_dist_safe(x, y) for x in ha for y in hb) > 40:
+                    continue
+                if len(a.get("members") or []) >= len(b.get("members") or []):
+                    ti, oi = i, j
+                else:
+                    ti, oi = j, i
+                target, other = out[ti], out[oi]
+                keep_name = target.get("name")
+                _absorb_entry(target, other)
+                if on_log:
+                    on_log("强重复类归并：「%s」+「%s」→「%s」"
+                           % (keep_name, other.get("name"), target.get("name")))
+                # 必须移除被吸收的一方，不能误删合并后的 target（target 可能排在后面）
+                out.pop(oi)
+                changed = True
+                break
+    return out
+
+
+def _class_brief(entry):
+    m = entry.get("meta") or {}
+    parts = []
+    if entry.get("desc"):
+        parts.append(str(entry.get("desc"))[:80])
+    for f in ("material", "form", "structure", "function"):
+        v = str(m.get(f) or "").strip()
+        if v:
+            parts.append("%s=%s" % (f, v[:40]))
+    return "；".join(parts) or str(entry.get("name") or "")
+
+
+def _parse_box_assignments(obj, n):
+    out = {}
+    if not isinstance(obj, dict):
+        return out
+    raw = obj.get("assignments")
+    if raw is None:
+        raw = obj.get("results")
+    if raw is None:
+        raw = obj.get("items")
+    if isinstance(raw, dict):
+        iterable = []
+        for k, v in raw.items():
+            try:
+                idx = int(k)
+            except Exception:
+                continue
+            if isinstance(v, dict):
+                cls = v.get("class") or v.get("label") or v.get("name") or v.get("category")
+            else:
+                cls = v
+            if 1 <= idx <= n and str(cls or "").strip():
+                iterable.append((idx, str(cls).strip()))
+        for idx, cls in iterable:
+            out[idx] = cls
+    elif isinstance(raw, list):
+        for i, item in enumerate(raw):
+            if not isinstance(item, dict):
+                continue
+            idx = item.get("id", item.get("index", i + 1))
+            try:
+                idx = int(idx)
+            except Exception:
+                continue
+            cls = (item.get("class") or item.get("label") or item.get("name")
+                   or item.get("category") or "")
+            cls = str(cls).strip()
+            if 1 <= idx <= n and cls:
+                out[idx] = cls
+    return out
+
+
+def _is_paper_packaging_entry(entry, obs_by_id):
+    members = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
+    if not members:
+        return False
+    meta = entry.get("meta") or {}
+    mat = _material_cat(meta)
+    if mat == "unknown":
+        cats = Counter(_material_cat(o.get("meta") or {}) for o in members)
+        mat = cats.most_common(1)[0][0] if cats else "unknown"
+    if mat != "纸":
+        return False
+    text = " ".join([
+        str(entry.get("name") or ""), str(entry.get("desc") or ""),
+        str(meta.get("form") or ""), str(meta.get("function") or ""),
+    ])
+    return any(w in text for w in ("包", "袋", "包装", "衬垫", "包裹"))
+
+
+def _refine_paper_packaging(cfg, entries, obs_by_id, project_root, img_cache, ask_json,
+                            on_log=None, w=8, cancel=None, progress=None):
+    """样例图逐框归位：易混纸包类按类别示例图逐框重判，改类或转复核。"""
+    paper = [e for e in entries if _is_paper_packaging_entry(e, obs_by_id)]
+    if len(paper) < 2:
+        return entries, 0, 0
+    base_imgs = []
+    class_lines = []
+    name_map = {}
+    class_geom = {}
+    for e in paper:
+        ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
+        if ms:
+            box = _median_box([m.get("box") for m in ms])
+            cs = sorted(float(m["cluma"]) for m in ms if m.get("cluma") is not None)
+            class_geom[e["name"]] = (
+                _box_aspect(box), cs[len(cs) // 2] if cs else None)
+    img_no = 1
+    for ci, e in enumerate(paper, 1):
+        samples = _entry_samples(e, obs_by_id, 2 if len(paper) <= 4 else 1)
+        if not samples:
+            rep = _rep_obs_of(e, obs_by_id)
+            samples = [rep] if rep else []
+        imgs = []
+        for s in samples:
+            im = _obs_crop_im(s, img_cache, project_root)
+            imgs.append(_prep_llm_crop(im) if im is not None
+                        else Image.new("RGB", (64, 64), (128, 128, 128)))
+        if not imgs:
+            imgs = [Image.new("RGB", (64, 64), (128, 128, 128))]
+        class_lines.append("- 类别%d：「%s」：%s；示例图=%s" % (
+            ci, e["name"], _class_brief(e), _image_range_label(img_no, len(imgs))))
+        base_imgs.extend(imgs)
+        img_no += len(imgs)
+        name_map[e["name"]] = e
+        name_map.setdefault("__canon__" + _class_name_key(e["name"]), e)
+    tasks = []
+    for e in paper:
+        for oid in e.get("members") or []:
+            o = obs_by_id.get(oid)
+            if o is not None:
+                tasks.append((oid, e["name"], o))
+    if not tasks:
+        return entries, 0, 0
+    batch_size = 8
+    batches = [tasks[i:i + batch_size] for i in range(0, len(tasks), batch_size)]
+
+    def _job(bi):
+        batch = batches[bi]
+        test_lines = []
+        imgs = list(base_imgs)
+        cur = len(base_imgs) + 1
+        for k, (oid, old_name, o) in enumerate(batch, 1):
+            im = _obs_crop_im(o, img_cache, project_root)
+            imgs.append(_prep_llm_crop(im) if im is not None
+                        else Image.new("RGB", (64, 64), (128, 128, 128)))
+            asp = _box_aspect(o.get("box") or [0, 0, 1, 1])
+            test_lines.append("- 待判定 %d：原类别=%s；框长宽比=%.2f；样例图=%s" % (
+                k, old_name, asp, _image_range_label(cur, 1)))
+            cur += 1
+        prompt = build_box_classify_prompt(class_lines, test_lines, len(batch))
+        try:
+            obj = ask_json(cfg, prompt, imgs)
+            return _parse_box_assignments(obj, len(batch))
+        except Exception:
+            return None
+
+    res = _run_pool(list(range(len(batches))), _job, min(max(1, int(w)), 8),
+                    cancel, progress, on_log, 10, "样例图逐框归位")
+    moves = []
+    reviews = []
+    failed = 0
+    for bi, batch in enumerate(batches):
+        r = res.get(bi)
+        if not isinstance(r, dict):
+            failed += len(batch)
+            continue
+        for k, (oid, old_name, o) in enumerate(batch, 1):
+            target = r.get(k)
+            if not target:
+                failed += 1
+                continue
+            target = str(target).strip()
+            if target in ("待复核", "复核", "不确定", "unknown", "Unknown"):
+                reviews.append((oid, old_name))
+                continue
+            te = name_map.get(target) or name_map.get(
+                "__canon__" + _class_name_key(target))
+            if te is None:
+                failed += 1
+                continue
+            if te["name"] != old_name:
+                # 形态/亮度硬校验：长条包与扁平包、深色揉皱袋与亮色扁平包长宽比或亮度相差过大，
+                # 即使模型判错也不允许改类，避免归位阶段把整类箱子换乱。
+                ga = class_geom.get(te["name"]) or (None, None)
+                oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
+                oc = o.get("cluma")
+                if ga[0] is not None and not _aspects_compatible(oa, ga[0], 1.45):
+                    failed += 1
+                    continue
+                if (oc is not None and ga[1] is not None
+                        and abs(float(oc) - float(ga[1])) > 45):
+                    failed += 1
+                    continue
+                moves.append((oid, old_name, te["name"]))
+    by_name = {e["name"]: e for e in entries}
+    moved_out, moved_in = {}, {}
+    for oid, old_name, new_name in moves:
+        moved_out.setdefault(old_name, set()).add(oid)
+        moved_in.setdefault(new_name, set()).add(oid)
+    for oid, old_name in reviews:
+        moved_out.setdefault(old_name, set()).add(oid)
+        o = obs_by_id.get(oid)
+        if o is not None:
+            o["review"].append("样例图逐框归位无法确认纸包类别，待复核")
+    for name, e in by_name.items():
+        out_set = moved_out.get(name, set())
+        in_set = moved_in.get(name, set())
+        if not out_set and not in_set:
+            continue
+        new_members = [i for i in (e.get("members") or []) if i not in out_set]
+        for i in sorted(in_set):
+            if i not in new_members:
+                new_members.append(i)
+        e["members"] = new_members
+        mset = set(new_members)
+        seen, newc = set(), []
+        for grp in e.get("cand_members") or []:
+            ng = [i for i in grp if i in mset and i not in seen]
+            if ng:
+                newc.append(ng)
+                seen.update(ng)
+        rest = [i for i in new_members if i not in seen]
+        if rest:
+            newc.append(rest)
+        e["cand_members"] = newc
+    # 归位后可能把某些纸包类全部移空，必须连带清掉空类（否则会残留 0 框的类别名）
+    new_entries = [e for e in entries if e.get("members")]
+    if on_log and (moves or reviews or failed):
+        on_log("样例图逐框归位：改类 %d 框，转复核 %d 框，保留原类 %d 框"
+               % (len(moves), len(reviews), failed))
+    return new_entries, len(moves), len(reviews)
+
+
+def _rebalance_paper_outliers(entries, obs_by_id, on_log=None):
+    """纸包类视觉一致性校正：按各类中心亮度+长宽比原型，把明显离群的框归回更接近的纸包类。
+
+    只处理差距悬殊的明显离群框（如深色揉皱袋整框落在亮色扁平纸包类里），避免大模型偶发误分组残留。
+    """
+    paper = [e for e in entries if _is_paper_packaging_entry(e, obs_by_id)]
+    if len(paper) < 2:
+        return entries, 0
+    proto = {}
+    for e in paper:
+        ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
+        cs = sorted(float(m["cluma"]) for m in ms if m.get("cluma") is not None)
+        aps = sorted(_box_aspect(m.get("box") or [0, 0, 1, 1]) for m in ms)
+        if cs and aps:
+            proto[e["name"]] = (cs[len(cs) // 2], aps[len(aps) // 2])
+    if len(proto) < 2:
+        return entries, 0
+    names = list(proto)
+    by_name = {e["name"]: e for e in paper}
+    moves = []
+    for e in paper:
+        for oid in e.get("members") or []:
+            o = obs_by_id.get(oid)
+            if o is None or o.get("cluma") is None:
+                continue
+            cl = float(o["cluma"])
+            la = math.log(max(_box_aspect(o.get("box") or [0, 0, 1, 1]), 1e-6))
+            ds = {n: abs(cl - proto[n][0]) / 60.0
+                  + abs(la - math.log(max(proto[n][1], 1e-6))) / 0.35 for n in names}
+            cur = e["name"]
+            others = sorted((n for n in names if n != cur), key=lambda n: ds[n])
+            if not others:
+                continue
+            best = others[0]
+            if ds[cur] > 1.35 and ds[best] < 0.9 and ds[best] * 2.0 < ds[cur]:
+                moves.append((oid, cur, best))
+    if not moves:
+        return entries, 0
+    moved_out, moved_in = defaultdict(set), defaultdict(set)
+    for oid, a, b in moves:
+        moved_out[a].add(oid)
+        moved_in[b].add(oid)
+    for name, e in by_name.items():
+        out_set = moved_out.get(name, set())
+        in_set = moved_in.get(name, set())
+        if not out_set and not in_set:
+            continue
+        new_members = [i for i in (e.get("members") or []) if i not in out_set]
+        for i in sorted(in_set):
+            if i not in new_members:
+                new_members.append(i)
+        e["members"] = new_members
+        mset = set(new_members)
+        seen, newc = set(), []
+        for grp in e.get("cand_members") or []:
+            ng = [i for i in grp if i in mset and i not in seen]
+            if ng:
+                newc.append(ng)
+                seen.update(ng)
+        rest = [i for i in new_members if i not in seen]
+        if rest:
+            newc.append(rest)
+        e["cand_members"] = newc
+    if on_log:
+        on_log("纸包视觉一致性校正：移动 %d 框" % len(moves))
+    return [e for e in entries if e.get("members")], len(moves)
+
+
 def _class_summary(entry, obs_by_id):
     members = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
     rep = _rep_obs_of(entry, obs_by_id)
@@ -531,11 +929,15 @@ def _class_essence_conflict(entries, obs_by_id):
     aspect_bins = set()
     singles, bundles = 0, 0
     for e in entries:
-        s = _class_summary(e, obs_by_id).get("shape") or "unknown"
+        cs = _class_summary(e, obs_by_id)
+        s = cs.get("shape") or "unknown"
         if s != "unknown":
             shapes.add(s)
-        if e.get("box"):
-            aspect_bins.add(_aspect_bin_value(_box_aspect(e["box"])))
+        box = cs.get("box") if cs else None
+        if not (box and any(float(v) > 0 for v in box[2:4])):
+            box = e.get("box")
+        if box and any(float(v) > 0 for v in box[2:4]):
+            aspect_bins.add(_aspect_bin_value(_box_aspect(box)))
         text = " ".join([
             str(e.get("name") or ""), str(e.get("desc") or ""),
             str((e.get("meta") or {}).get("form") or ""),
@@ -670,13 +1072,32 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
         new_entries = []
         for cl, srcs in new_specs:
             src_entries = [merged[group[si]] for si in srcs]
-            if len(src_entries) > 1 and _class_essence_conflict(src_entries, obs_by_id):
-                if on_log:
-                    on_log("跨品类归并否决（本质形态/结构冲突）：%s" % "、".join(
-                        str(e.get("name") or "") for e in src_entries))
+            if len(src_entries) > 1:
+                # 不整组连坐否决：按本质形态/长宽比/单根多股把来源类分成兼容子组，
+                # 最大兼容子组按模型结果合并，冲突子组保留原类别（后续可再由强重复归并）
+                compat_groups = []
                 for se in src_entries:
-                    new_entries.append(se)
-                continue
+                    placed = False
+                    for cg in compat_groups:
+                        if not any(_class_essence_conflict([x, se], obs_by_id) for x in cg):
+                            cg.append(se)
+                            placed = True
+                            break
+                    if not placed:
+                        compat_groups.append([se])
+                if len(compat_groups) > 1:
+                    compat_groups.sort(
+                        key=lambda cg: sum(len(x.get("members") or []) for x in cg),
+                        reverse=True)
+                    main_group = compat_groups[0]
+                    restored = [se for cg in compat_groups[1:] for se in cg]
+                    if on_log:
+                        on_log("跨品类归并部分否决（本质形态/结构冲突）：合并 %s；保留独立 %s"
+                               % ("、".join(str(e.get("name") or "") for e in main_group),
+                                  "、".join(str(e.get("name") or "") for e in restored)))
+                    for se in restored:
+                        new_entries.append(se)
+                    src_entries = main_group
             src_sorted = sorted(src_entries,
                                 key=lambda e: len(e.get("members") or []), reverse=True)
             primary = src_sorted[0]
@@ -851,21 +1272,42 @@ def _finalize_kind_classes(kind, cands, parsed, obs_by_id, existing_names,
     # 没有任何候选组的类别删掉，避免空类抢走未分组候选
     entries = [e for e in entries if e["cand_idxs"]]
     by_name = {e["name"]: e for e in entries}
-    # 未分组候选：优先并入最相近的已有类别；没有类别则按属性组回退新建
-    for idx in range(n):
-        if assign[idx] is not None:
-            continue
-        if entries:
-            ent = max(entries, key=lambda e: _cand_class_score(cands[idx], e))
-            assign[idx] = ent
-            ent["cand_idxs"].add(idx)
-        elif not auto_add and existing_names:
+    # 未分组候选：闭集模式归到最相近已有类；自动新增模式按属性签名分组回退，
+    # 绝不把所有未归类候选塌缩进第一个 fallback 类，也不强行并入属性不兼容的已有类。
+    if not auto_add and existing_names:
+        for idx in range(n):
+            if assign[idx] is not None:
+                continue
             name = _closest_existing_name(cands[idx], existing_names, existing_meta)
             ent = _existing_entry(name)
             ent["cand_idxs"].add(idx)
             assign[idx] = ent
-        else:
-            _fallback_entry(idx)
+    else:
+        sig_groups = {}
+        for idx in range(n):
+            if assign[idx] is not None:
+                continue
+            sig = tuple(cands[idx].get("sig") or ("unknown", "unknown", "unknown"))
+            sig_groups.setdefault(sig, []).append(idx)
+        for sig, idxs in sig_groups.items():
+            ent = None
+            cand0 = cands[idxs[0]]
+            sig_mat = sig[0] if len(sig) > 0 else "unknown"
+            sig_shape = sig[1] if len(sig) > 1 else "unknown"
+            for e in entries:
+                meta = e.get("meta") or {}
+                mat_ok = (sig_mat == "unknown" or _material_cat(meta) == sig_mat)
+                shape_ok = (sig_shape == "unknown"
+                            or _primary_shape(meta.get("form", "")) == sig_shape)
+                if mat_ok and shape_ok and _cand_class_score(cand0, e) >= 6.0:
+                    ent = e
+                    break
+            if ent is None:
+                ent = _new_entry(_fallback_class_name(cand0, kind, used_names),
+                                 "", {}, fallback=True)
+            for idx in idxs:
+                assign[idx] = ent
+                ent["cand_idxs"].add(idx)
 
     for ent in entries:
         idxs = sorted(ent["cand_idxs"])
@@ -1006,7 +1448,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                  "det_box_index": di, "box": [float(v) for v in d["box"]],
                  "confidence": d.get("confidence", "high"), "meta": mt,
                  "crop": d.get("crop"), "kind": "", "hash": None, "sharp": 0.0,
-                 "review": [], "_feat": None}
+                 "cluma": None, "review": [], "_feat": None}
             obs.append(o)
 
     # ---------------- 阶段一 C：kind 强制校验 / 条件 AI 修复 ----------------
@@ -1148,19 +1590,12 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                       "sig": ("unknown", "unknown", "unknown"), "count": len(bucket),
                       "hash": bucket[0].get("hash"),
                       "meta_summary": summarize_meta(bucket), "aspect": 1.0}]
-        samples_per = max(1, min(KIND_SAMPLES_PER_GROUP,
-                                 MAX_MERGE_IMAGES // max(1, len(cands))))
+        sample_limits = _allocate_sample_limits(cands)
         sample_lists = []
-        lines = []
-        img_no = 1
         for i, c in enumerate(cands):
             rep = obs_by_id.get(c.get("rep", {}).get("id")) if isinstance(c.get("rep"), dict) else None
-            samples = _pick_diverse_obs(c.get("members") or [], obs_by_id, samples_per, rep=rep)
+            samples = _pick_diverse_obs(c.get("members") or [], obs_by_id, sample_limits[i], rep=rep)
             sample_lists.append(samples)
-            n_imgs = max(1, len(samples))
-            base = candidate_line(i + 1, c)
-            lines.append(base + "；样例图=" + _image_range_label(img_no, n_imgs))
-            img_no += n_imgs
         if auto_add:
             # 自动新增模式只给同品类的旧类名作参考，避免其它品类/旧兜底类名干扰
             ref_names = []
@@ -1172,36 +1607,121 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             ref_desc = {n: existing_desc.get(n, "") for n in ref_names}
         else:
             ref_names, ref_desc = existing_names, existing_desc
-        prompt = build_kind_merge_prompt(kind, lines, ref_names, ref_desc, auto_add,
-                                         img_count=max(1, img_no - 1))
-        imgs = []
-        for samples in sample_lists:
-            if not samples:
-                imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
-                continue
-            for s in samples:
-                im = _obs_crop_im(s, img_cache, project_root)
-                imgs.append(_prep_llm_crop(im) if im is not None
-                            else Image.new("RGB", (64, 64), (128, 128, 128)))
-        try:
+
+        def _call_subset(indices, sample_limit, allow_mixed=True):
+            lines = []
+            sub_samples = []
+            imgs = []
+            img_no = 1
+            for li, ci in enumerate(indices):
+                c = cands[ci]
+                cap = (sample_limit[ci] if isinstance(sample_limit, (list, tuple, dict))
+                       else sample_limit)
+                samples = list((sample_lists[ci] or [])[:cap])
+                sub_samples.append(samples)
+                n_imgs = max(1, len(samples))
+                lines.append(candidate_line(li + 1, c)
+                             + "；样例图=" + _image_range_label(img_no, n_imgs))
+                img_no += n_imgs
+                if not samples:
+                    imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
+                    continue
+                for s in samples:
+                    im = _obs_crop_im(s, img_cache, project_root)
+                    imgs.append(_prep_llm_crop(im) if im is not None
+                                else Image.new("RGB", (64, 64), (128, 128, 128)))
+            prompt = build_kind_merge_prompt(kind, lines, ref_names, ref_desc, auto_add,
+                                             img_count=max(1, img_no - 1))
             obj = ask_json(cfg, prompt, imgs)
-            parsed = parse_kind_classes(obj, len(cands))
-            mixed_parsed = parse_mixed_groups(obj, len(cands),
-                                              [len(s) for s in sample_lists])
-            mixed = {}
-            for gi, out_ords in mixed_parsed.items():
-                ss = sample_lists[gi] if 0 <= gi < len(sample_lists) else []
-                out_ids = [ss[j]["id"] for j in out_ords if 0 <= j < len(ss)]
-                keep_ids = [o["id"] for j, o in enumerate(ss) if j not in out_ords]
-                if out_ids:
-                    mixed[gi] = {"outlier_ids": out_ids, "keep_ids": keep_ids}
+            parsed_local = parse_kind_classes(obj, len(indices))
+            parsed_global = []
+            for cl in parsed_local:
+                if not isinstance(cl, dict):
+                    continue
+                gs = []
+                for g in cl.get("groups") or []:
+                    try:
+                        li = int(g) - 1
+                    except Exception:
+                        continue
+                    if 0 <= li < len(indices):
+                        gi = indices[li] + 1
+                        if gi not in gs:
+                            gs.append(gi)
+                if gs:
+                    cl2 = dict(cl)
+                    cl2["groups"] = gs
+                    parsed_global.append(cl2)
+            mixed_out = {}
+            if allow_mixed:
+                mixed_parsed = parse_mixed_groups(
+                    obj, len(indices), [len(s) for s in sub_samples])
+                for li, out_ords in mixed_parsed.items():
+                    if not (0 <= li < len(indices)):
+                        continue
+                    ss = sub_samples[li]
+                    out_ids = [ss[j]["id"] for j in out_ords if 0 <= j < len(ss)]
+                    keep_ids = [o["id"] for j, o in enumerate(ss) if j not in out_ords]
+                    if out_ids:
+                        mixed_out[indices[li]] = {
+                            "outlier_ids": out_ids, "keep_ids": keep_ids}
+            return parsed_global, mixed_out
+
+        retry_mode = ""
+        try:
+            parsed, mixed = _call_subset(list(range(len(cands))), sample_limits)
             err = ""
         except Exception as ex:
-            parsed = []
-            mixed = {}
             err = str(ex)[:160]
+            parsed, mixed = [], {}
+            low = err.lower()
+            audit_fail = (_is_content_audit_error(ex) or "inspection" in low
+                          or "inappropriate" in low or "审核" in err)
+            if audit_fail:
+                # 1) 每组仅传代表图重试；2) 拆小批次；3) 单候选重试，只让真正失败的候选回退
+                try:
+                    parsed, mixed = _call_subset(list(range(len(cands))), 1)
+                    retry_mode = "rep_only"
+                    err = ""
+                except Exception as ex2:
+                    err = str(ex2)[:160]
+                    idxs = list(range(len(cands)))
+                    chunks = [idxs[i:i + 4] for i in range(0, len(idxs), 4)]
+                    parsed, mixed = [], {}
+                    any_ok = False
+                    failed = []
+                    for ch in chunks:
+                        done = False
+                        for lim, allow_mixed in ((2, True), (1, False)):
+                            try:
+                                p2, m2 = _call_subset(ch, lim, allow_mixed=allow_mixed)
+                                parsed.extend(p2)
+                                mixed.update(m2)
+                                done = True
+                                any_ok = True
+                                break
+                            except Exception as ex3:
+                                err = str(ex3)[:160]
+                        if not done:
+                            for ci in ch:
+                                try:
+                                    p3, m3 = _call_subset([ci], 1, allow_mixed=False)
+                                    parsed.extend(p3)
+                                    mixed.update(m3)
+                                    any_ok = True
+                                except Exception:
+                                    failed.append(ci)
+                    if any_ok:
+                        retry_mode = "chunks"
+                        if failed:
+                            err = "部分候选组审核失败，按属性组回退"
+                        else:
+                            err = ""
+                    else:
+                        parsed, mixed = [], {}
+                        retry_mode = "chunks_failed"
         return {"cands": cands, "parsed": parsed, "mixed": mixed,
-                "error": err, "cand_error": cand_err}
+                "error": err, "retry_mode": retry_mode, "cand_error": cand_err}
 
     used_names = set()
     all_entries = []
@@ -1229,6 +1749,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             r = r or {}
             cands = r.get("cands") or []
             parsed = r.get("parsed") or []
+            if r.get("retry_mode") and on_log:
+                mode = {"rep_only": "代表图重试", "chunks": "候选分批重试",
+                        "chunks_failed": "分批重试仍失败"}.get(r.get("retry_mode"), r.get("retry_mode"))
+                on_log("品类「%s」合并调用审核失败，已按%s处理" % (kind, mode))
             if r.get("cand_error") and on_log:
                 on_log("品类「%s」候选聚类失败，按整桶回退：%s" % (kind, r["cand_error"]))
             if not parsed and r.get("error"):
@@ -1345,6 +1869,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 progress.update({"stage": "writeback", "label": "归并回写与复核",
                                  "done": 0, "total": 3})
 
+    if auto_add and len(merged) > 1:
+        merged = _merge_strong_duplicate_entries(merged, obs_by_id, on_log)
+
     tiny_entries = []
     tiny_unresolved = 0
     if not auto_add:
@@ -1413,6 +1940,23 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                     o["review"].append("多物体大框，已忽略")
             if on_log:
                 on_log("多物体大框过滤：丢弃 %d 个框" % len(dropped_multi))
+
+    paper_moved, paper_reviewed = 0, 0
+    paper_rebalanced = 0
+    if auto_add and final_entries:
+        try:
+            final_entries, paper_moved, paper_reviewed = _refine_paper_packaging(
+                cfg, final_entries, obs_by_id, project_root, img_cache, ask_json,
+                on_log=on_log, w=w, cancel=cancel, progress=progress)
+        except Exception as ex:
+            if on_log:
+                on_log("样例图逐框归位跳过：%s" % str(ex)[:120])
+        try:
+            final_entries, paper_rebalanced = _rebalance_paper_outliers(
+                final_entries, obs_by_id, on_log=on_log)
+        except Exception as ex:
+            if on_log:
+                on_log("纸包视觉一致性校正跳过：%s" % str(ex)[:120])
 
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
@@ -1664,6 +2208,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
         "mixed_reviewed": mixed_reviewed,
+        "paper_reassigned": paper_moved,
+        "paper_reviewed": paper_reviewed,
+        "paper_rebalanced": paper_rebalanced,
         "multi_object_dropped": len(dropped_multi),
     }
     if progress is not None:
