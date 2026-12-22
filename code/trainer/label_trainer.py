@@ -1816,6 +1816,7 @@ class App:
         self.verify = False
         self.onnx_path = None
         self.verify_boxes = []
+        self.track_hl = []      # 轨迹浏览高亮：当前帧内该轨迹成员框（归一化 x,y,w,h）
         self.verify_busy = False
         self._vmodel = {}
         self.cfg = {"epochs": 100, "imgsz": 640, "batch": 16,
@@ -2818,6 +2819,10 @@ class App:
                                        style="Small.TButton")
         self.ai_review_btn.pack(side="right", padx=(px(6), 0))
         self.ai_review_btn.configure(state="disabled")
+        self.ai_tracks_btn = self._btn(row, "轨迹 0", self._show_tracks_win,
+                                       style="Small.TButton")
+        self.ai_tracks_btn.pack(side="right", padx=(px(6), 0))
+        self.ai_tracks_btn.configure(state="disabled")
         # 原「关键帧」手动标星 / 智能关键帧按钮已删除：视频帧现由「AI 看图间隔」自动取锚点帧，
         # 其余帧由本地 ViT 跟踪补齐；这里只显示当前间隔提示。
         row = tk.Frame(right, bg=PANEL)
@@ -4226,6 +4231,10 @@ class App:
             nr = len((self.ai_manifest or {}).get("review") or []) if self.ai_manifest else 0
             self.ai_review_btn.configure(text=f"待复核 {nr}",
                                          state="normal" if nr else "disabled")
+        if hasattr(self, "ai_tracks_btn"):
+            nt = len((self.ai_manifest or {}).get("tracks") or []) if self.ai_manifest else 0
+            self.ai_tracks_btn.configure(text=f"轨迹 {nt}",
+                                         state="normal" if nt else "disabled")
 
     def _persist_v2_result(self, res):
         """把 v2 结果落库：物料清单/别名 + v2_state JSON（含 track/词典/待复核）。"""
@@ -5230,6 +5239,152 @@ class App:
         refresh()
         win.bind("<Escape>", lambda e: win.destroy())
 
+    def _show_tracks_win(self):
+        """轨迹浏览：全部短轨列表（类/框数/帧范围/复核），选中看最佳视角与成员裁剪，
+        双击或「跳到首帧并高亮」定位到对应帧并在画布高亮该轨迹成员框。"""
+        tracks = (self.ai_manifest or {}).get("tracks") or []
+        if not tracks:
+            messagebox.showinfo("轨迹", "暂无轨迹数据，先跑一次 AI 批量标注。", parent=self.root)
+            return
+        by_id = {str(tr.get("track_id")): tr for tr in tracks}
+        fmap = self._review_frame_map()
+        win = tk.Toplevel(self.root)
+        win.title("轨迹浏览")
+        win.configure(bg=PANEL)
+        win.geometry(f"{px(900)}x{px(560)}")
+        top = tk.Frame(win, bg=PANEL)
+        top.pack(fill="x", padx=px(10), pady=(px(10), px(4)))
+        tk.Label(top, text="筛选", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left")
+        fvar = tk.StringVar(value="全部")
+        cb = ttk.Combobox(top, textvariable=fvar, state="readonly", width=18,
+                          values=["全部", "待复核"] + list(self.classes), font=FONT_S)
+        cb.pack(side="left", padx=px(6))
+        cnt_var = tk.StringVar()
+        tk.Label(top, textvariable=cnt_var, bg=PANEL, fg=DIM, font=FONT_S).pack(
+            side="left", padx=px(8))
+        tk.Label(top, text="双击行：跳到首帧并高亮成员框", bg=PANEL, fg=DIM,
+                 font=FONT_S).pack(side="right")
+        body = tk.Frame(win, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=px(10), pady=px(6))
+        left = tk.Frame(body, bg=PANEL)
+        left.pack(side="left", fill="both", expand=True)
+        st = ttk.Style(win)
+        st.configure("Tracks.Treeview", background=FIELD, foreground=TEXT,
+                     fieldbackground=FIELD, font=FONT_S, rowheight=px(22))
+        st.map("Tracks.Treeview", background=[("selected", GREEN_DIM)],
+               foreground=[("selected", GREEN)])
+        tree = ttk.Treeview(left, columns=("cls", "n", "span", "rev"), show="headings",
+                            selectmode="browse", style="Tracks.Treeview")
+        for c, t, w in (("cls", "类", 130), ("n", "框数", 50),
+                        ("span", "帧范围", 180), ("rev", "复核", 150)):
+            tree.heading(c, text=t)
+            tree.column(c, width=px(w), anchor="w")
+        tsb = ttk.Scrollbar(left, orient="vertical", command=tree.yview,
+                            style="Slim.Vertical.TScrollbar")
+        tree.configure(yscrollcommand=tsb.set)
+        tsb.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        right = tk.Frame(body, bg=PANEL, width=px(360))
+        right.pack(side="right", fill="both", padx=(px(10), 0))
+        right.pack_propagate(False)
+        info_var = tk.StringVar(value="选中一条轨迹")
+        tk.Label(right, textvariable=info_var, bg=PANEL, fg=TEXT, font=FONT_S,
+                 wraplength=px(340), justify="left").pack(anchor="w")
+        preview = tk.Label(right, bg=FIELD, fg=DIM, font=FONT_S, text="（无视图）")
+        preview.pack(fill="x", pady=px(6))
+        tk.Label(right, text="成员裁剪（点击跳帧）", bg=PANEL, fg=DIM,
+                 font=FONT_S).pack(anchor="w")
+        strip = tk.Frame(right, bg=PANEL)
+        strip.pack(fill="both", expand=True)
+        btns = tk.Frame(right, bg=PANEL)
+        btns.pack(fill="x", pady=px(8))
+        self._track_photos = []
+
+        def jump(rel, tr):
+            for i, p in enumerate(self.images):
+                if self._img_display_name(p) == rel:
+                    self.load_image(i)
+                    self.track_hl = [list(m["box"]) for m in tr.get("members") or []
+                                     if m.get("frame") == rel]
+                    self._redraw()
+                    return
+
+        def show(tr):
+            self._track_photos = []
+            for w in strip.winfo_children():
+                w.destroy()
+            members = tr.get("members") or []
+            rev = "、".join(tr.get("review") or []) or "无"
+            info_var.set(f"轨迹 {tr.get('track_id')} · {tr.get('class') or '未定类'}"
+                         f" · {len(members)} 框\n复核：{rev}")
+            v = (tr.get("views") or [{}])[0]
+            ph = self._review_crop_photo(fmap, v.get("frame"), v.get("box"), height=px(140))
+            if ph is None:
+                preview.configure(image="", text="（无视图）")
+            else:
+                self._track_photos.append(ph)
+                preview.configure(image=ph, text="")
+            for i, m in enumerate(members[:12]):
+                mph = self._review_crop_photo(fmap, m.get("frame"), m.get("box"), height=px(64))
+                if mph is None:
+                    continue
+                self._track_photos.append(mph)
+                b = tk.Button(strip, image=mph, bg=FIELD, bd=0, relief="flat",
+                              activebackground=GREEN_DIM, cursor="hand2",
+                              command=lambda r=m.get("frame"), t=tr: jump(r, t))
+                b.grid(row=i // 3, column=i % 3, padx=px(3), pady=px(3))
+            if len(members) > 12:
+                tk.Label(strip, text=f"…共{len(members)}框", bg=PANEL, fg=DIM,
+                         font=FONT_S).grid(row=4, column=0, sticky="w", padx=px(3))
+
+        def refresh():
+            tree.delete(*tree.get_children())
+            f = fvar.get()
+            n = 0
+            for tr in tracks:
+                cls = tr.get("class") or "未定类"
+                rev = tr.get("review") or []
+                if f == "待复核" and not rev:
+                    continue
+                if f not in ("全部", "待复核") and cls != f:
+                    continue
+                members = tr.get("members") or []
+                fr = [Path(str(m.get("frame") or "")).name for m in members]
+                span = (fr[0] + " … " + fr[-1]) if fr else "-"
+                tree.insert("", "end", iid=str(tr.get("track_id")),
+                            values=(cls, len(members), span, "、".join(rev) or "—"))
+                n += 1
+            cnt_var.set(f"{n} 条轨迹")
+
+        def sel(_e=None):
+            it = tree.focus()
+            if it and it in by_id:
+                show(by_id[it])
+
+        def locate(_e=None):
+            tr = by_id.get(tree.focus())
+            if tr and tr.get("members"):
+                jump(tr["members"][0].get("frame"), tr)
+
+        self._btn(btns, "跳到首帧并高亮", locate, green=True,
+                  style="Small.TButton").pack(side="left")
+        tree.bind("<<TreeviewSelect>>", sel)
+        tree.bind("<Double-Button-1>", locate)
+        cb.bind("<<ComboboxSelected>>", lambda e: refresh())
+        refresh()
+        kids = tree.get_children()
+        if kids:
+            tree.focus(kids[0])
+            tree.selection_set(kids[0])
+            sel()
+
+        def close():
+            self.track_hl = []
+            self._redraw()
+            win.destroy()
+        win.bind("<Escape>", lambda e: close())
+        win.protocol("WM_DELETE_WINDOW", close)
+
     def _refresh_counts(self):
         self.counts = [0] * len(self.classes)
         self.unlabeled = 0
@@ -5255,6 +5410,7 @@ class App:
         self.sel_box = -1
         self.dirty = False
         self.verify_boxes = []
+        self.track_hl = []
         self._undo = []
         self.poly = []
         self.poly_hover = None
@@ -6881,6 +7037,9 @@ class App:
             else:
                 label = "未指定物料"
             c.create_text(px, py - off, anchor="sw", fill=color, font=FONT_S, text=label)
+        for (x, y, w, h) in self.track_hl:
+            px, py, pw, ph = ox + x * dw, oy + y * dh, w * dw, h * dh
+            c.create_rectangle(px, py, px + pw, py + ph, outline=YELLOW, width=lw, dash=dash)
         if self.mode == "select" and 0 <= self.sel_box < len(self.boxes):
             hs = max(3, self._px(4))
             for hx, hy in self._handle_points(self.sel_box):
