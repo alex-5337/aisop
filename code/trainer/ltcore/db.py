@@ -727,6 +727,24 @@ class ProjectStore:
                       "WHERE project_id=? AND kind=?", (pid, name))
         return True
 
+    def kind_vocab_prune(self, pid, used):
+        """清理已无物料使用的品类词（预设与自建一视同仁），返回被删词列表。
+
+        「其他」始终保留作兜底桶，因此词表不会变空、预设种子不会被重新播回。
+        """
+        self.kind_vocab(pid)  # 确保预设种子已落库
+        keep = set(used or ()) | {"其他"}
+        rows = self.db.query(
+            "SELECT name FROM project_kind_vocab WHERE project_id=? ORDER BY rowid", (pid,))
+        gone = [r["name"] for r in rows if r["name"] not in keep]
+        if not gone:
+            return []
+        with self.db.transaction() as c:
+            for w in gone:
+                c.execute("DELETE FROM project_kind_vocab WHERE project_id=? AND name=?",
+                          (pid, w))
+        return gone
+
     def kind_vocab_rename(self, pid, old, new):
         """改品类词名；「其他」不可改。在用物料的 kind 同步改名。"""
         new = str(new or "").strip()

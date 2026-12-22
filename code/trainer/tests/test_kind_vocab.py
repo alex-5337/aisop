@@ -87,6 +87,20 @@ class TestKindVocab(unittest.TestCase):
         self.assertEqual(m["方形纸包"], "包")
         self.assertFalse(self.store.kind_vocab_merge(self.pid, [], "容器"))
 
+    def test_prune_keeps_used_and_other(self):
+        self.store.save_materials(self.pid, [("白色泡沫", "", {"kind": "泡沫"})])
+        self.store.kind_vocab_add(self.pid, "伞架")
+        gone = self.store.kind_vocab_prune(self.pid, {"泡沫"})
+        self.assertNotIn("泡沫", gone)
+        self.assertIn("伞架", gone)
+        self.assertEqual(set(gone), (set(ONTOLOGY_KIND_PRESETS) - {"泡沫", "其他"}) | {"伞架"})
+        self.assertEqual(set(self.store.kind_vocab(self.pid)), {"其他", "泡沫"})
+        self.assertEqual(self.store.kind_vocab_prune(self.pid, {"泡沫"}), [])
+
+    def test_prune_all_materials_only_keeps_other(self):
+        self.store.kind_vocab_prune(self.pid, set())
+        self.assertEqual(self.store.kind_vocab(self.pid), ["其他"])
+
     def test_vocab_isolated_per_project(self):
         self.store.register("p2")
         self.store.kind_vocab_add(self.pid, "伞架")

@@ -6763,6 +6763,25 @@ class App:
             self.log(f"已保存标注：{lp.name}（{len(self.boxes)} 框）")
 
     # ---- 类别 ----
+    def _prune_unused_kinds(self):
+        """物料删除/合并后，清理品类词表里已无物料使用的词（「其他」保留）。"""
+        pid = self._project_id()
+        if not pid:
+            return []
+        try:
+            words = self.project_store.kind_vocab(pid)
+            used = {"其他"}
+            for c in self.classes:
+                k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, words)
+                used.add(k)
+            gone = self.project_store.kind_vocab_prune(pid, used)
+            if gone:
+                self.log(f"品类词表清理（无物料使用）：{'、'.join(gone)}")
+            return gone
+        except Exception as e:
+            self.log(f"品类词表清理失败：{e}")
+            return []
+
     def _remember_kind(self, word):
         """属性窗里输入的品类词若不在项目词表，自动并入词表（成为独立分组）；返回原词。"""
         w = (word or "").strip()
@@ -7364,6 +7383,7 @@ class App:
         self._redraw()
         self._refresh_status()
         self.save_classes(silent=True)
+        self._prune_unused_kinds()
         if self.project_root is not None:
             try:
                 pid = self._project_id()
@@ -7373,6 +7393,7 @@ class App:
                 self._load_manifest()  # 别名/物料变更后刷新基准视图
             except Exception as e:
                 self.log(f"别名登记失败：{e}")
+        self._refresh_classes()
         self.log(f"已合并物料：{'、'.join(source_names)} → {target}"
                  f"（改写标注框 {changed_boxes} 个）")
 
@@ -7421,8 +7442,10 @@ class App:
         self._redraw()
         self._refresh_status()
         self.save_classes(silent=True)
+        self._prune_unused_kinds()
         if self.project_root is not None:
             self._load_manifest()  # 统一物料清单变更后刷新基准视图
+        self._refresh_classes()
         self.log(f"已删除物料「{'、'.join(names)}」及其标注")
 
     def import_material_list(self):
