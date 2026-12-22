@@ -32,8 +32,8 @@ from ltcore.db import Database, LlmConfigStore, ProjectStore
 from ltcore.keyframes import select_keyframes_for_project, split_images_by_source
 from ltcore.llm import (_crop_rect, _padded_rect, annotate_batch, build_manifest,
                         detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature)
-from ltcore.llm_v2 import (annotate_v2, archive_manual_crops, normalize_kind,
-                           pipeline_signature_v2)
+from ltcore.llm_v2 import (annotate_v2, archive_manual_crops, build_hierarchy,
+                           normalize_kind, pipeline_signature_v2)
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
                           img_display_name, label_path, probe_video, read_classes,
@@ -6782,6 +6782,153 @@ class App:
             self.log(f"品类词表清理失败：{e}")
             return []
 
+    def _purge_material_artifacts(self, removed_names):
+        """物料删除/合并后清理其派生内容：示例隐藏记录、参考图、crops 切图与 v2 状态。"""
+        removed = {str(n) for n in (removed_names or []) if n}
+        pid = self._project_id()
+        if not removed or not pid or self.project_root is None:
+            return
+        root = Path(self.project_root)
+        keep = [c for c in self.classes if c not in removed]
+        n_ref = n_crop = 0
+        # 1) sample_hidden.json：只保留剩余物料的隐藏记录
+        try:
+            hidden = self._hidden_refs()
+            gone = [n for n in list(hidden) if n not in keep]
+            if gone:
+                for n in gone:
+                    hidden.pop(n, None)
+                self._save_hidden_refs()
+        except Exception as e:
+            self.log(f"清理示例隐藏记录失败：{e}")
+        # 2) material_refs：只保留仍存在物料对应的参考图
+        ref_dir = root / "material_refs"
+        if ref_dir.is_dir():
+            allowed = {safe_dir_name(c) + ".jpg" for c in keep}
+            for p in ref_dir.glob("*.jpg"):
+                if p.name in allowed:
+                    continue
+                try:
+                    p.unlink()
+                    n_ref += 1
+                except OSError:
+                    pass
+        # 3) v2_state：裁剪掉被删物料的轨迹/词典/待复核等，用剩余轨迹重算 crops 白名单
+        st = None
+        try:
+            raw = self.project_store.get_app_state(f"v2_state_{pid}")
+            if raw:
+                st = json.loads(raw)
+        except Exception:
+            st = None
+        if not isinstance(st, dict):
+            st = None
+        refs = set()
+        if st is not None:
+            refs = self._prune_v2_state(pid, st, removed, keep)
+        elif not keep:
+            refs = set()
+        # 4) crops：删除不再被任何保留轨迹/待复核视图引用的切图（含历史孤儿）
+        crop_dir = root / "crops"
+        if crop_dir.is_dir() and (st is not None or not keep):
+            for p in crop_dir.iterdir():
+                if not p.is_file():
+                    continue
+                if ("crops/" + p.name) in refs:
+                    continue
+                try:
+                    p.unlink()
+                    n_crop += 1
+                except OSError:
+                    pass
+        self._ref_hidden_epoch = getattr(self, "_ref_hidden_epoch", 0) + 1
+        if n_ref or n_crop:
+            self.log(f"已清理物料派生文件：参考图 {n_ref} 张，切图 {n_crop} 张")
+
+    def _prune_v2_state(self, pid, st, removed, keep):
+        """按剩余物料裁剪 v2_state 并落库，返回仍被保留视图引用的 crops 相对路径集合。"""
+        def _keep_map(d):
+            if not isinstance(d, dict):
+                return {}
+            return {k: v for k, v in d.items() if k in keep}
+
+        st["v2"] = True
+        st["names"] = list(keep)
+        st["desc"] = _keep_map(st.get("desc"))
+        meta = _keep_map(st.get("meta"))
+        st["meta"] = meta
+        st["refs"] = _keep_map(st.get("refs"))
+        st["aliases"] = ({a: c for a, c in st["aliases"].items() if a in keep and c in keep}
+                         if isinstance(st.get("aliases"), dict) else {})
+        st["dictionary"] = [d for d in (st.get("dictionary") or [])
+                            if isinstance(d, dict) and d.get("name") in keep]
+        tracks = ([t for t in (st.get("tracks") or [])
+                   if isinstance(t, dict) and t.get("class") not in removed] if keep else [])
+        st["tracks"] = tracks
+        kept_ids = {t.get("track_id") for t in tracks if t.get("track_id") is not None}
+        frames = {}
+        if keep:
+            for fr, items in (st.get("frames") or {}).items():
+                if isinstance(items, list):
+                    frames[fr] = [it for it in items
+                                  if isinstance(it, (list, tuple)) and it and it[0] not in removed]
+        st["frames"] = frames
+        review = []
+        if keep:
+            for r in (st.get("review") or []):
+                if not isinstance(r, dict):
+                    continue
+                if r.get("kind") == "ontology":
+                    if r.get("name") in removed:
+                        continue
+                elif r.get("track_id") is not None and r.get("track_id") not in kept_ids:
+                    continue
+                review.append(r)
+        st["review"] = review
+        stats = dict(st.get("stats") or {})
+        stats["classes"] = len(keep)
+        stats["tracks"] = len(tracks)
+        stats["review"] = len(review)
+        st["stats"] = stats
+        kinds = st.get("kinds")
+        try:
+            vocab = self.project_store.kind_vocab(pid)
+            if vocab:
+                kinds = list(vocab)
+        except Exception:
+            pass
+        st["kinds"] = kinds or []
+        st["hierarchy"] = build_hierarchy(keep, meta, st["kinds"])
+        try:
+            if keep:
+                self.project_store.set_app_state(
+                    f"v2_state_{pid}", json.dumps(st, ensure_ascii=False))
+            else:
+                deleter = getattr(self.project_store, "delete_app_state", None)
+                if deleter:
+                    deleter(f"v2_state_{pid}")
+                    deleter(f"v2_sig_{pid}")
+                else:
+                    empty = {"v2": True, "names": [], "desc": {}, "meta": {}, "aliases": {},
+                             "refs": {}, "frames": {}, "tracks": [], "dictionary": [],
+                             "review": [], "stats": {}, "keyframes": [], "kinds": [],
+                             "kinds_new": [],
+                             "hierarchy": {"parent": {}, "groups": {}, "ungrouped": []}}
+                    self.project_store.set_app_state(
+                        f"v2_state_{pid}", json.dumps(empty, ensure_ascii=False))
+        except Exception as e:
+            self.log(f"清理 v2 标注状态失败：{e}")
+        refs = set()
+        for t in tracks:
+            for v in (t.get("views") or []):
+                if isinstance(v, dict) and v.get("crop"):
+                    refs.add(str(v["crop"]).replace("\\", "/"))
+        for r in review:
+            for v in (r.get("views") or []):
+                if isinstance(v, dict) and v.get("crop"):
+                    refs.add(str(v["crop"]).replace("\\", "/"))
+        return refs
+
     def _remember_kind(self, word):
         """属性窗里输入的品类词若不在项目词表，自动并入词表（成为独立分组）；返回原词。"""
         w = (word or "").strip()
@@ -7390,6 +7537,7 @@ class App:
                 if pid:
                     self.project_store.add_material_aliases(
                         pid, {n: target for n in source_names})
+                self._purge_material_artifacts(source_names)
                 self._load_manifest()  # 别名/物料变更后刷新基准视图
             except Exception as e:
                 self.log(f"别名登记失败：{e}")
@@ -7444,6 +7592,7 @@ class App:
         self.save_classes(silent=True)
         self._prune_unused_kinds()
         if self.project_root is not None:
+            self._purge_material_artifacts(names)
             self._load_manifest()  # 统一物料清单变更后刷新基准视图
         self._refresh_classes()
         self.log(f"已删除物料「{'、'.join(names)}」及其标注")

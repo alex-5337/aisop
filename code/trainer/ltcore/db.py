@@ -929,6 +929,9 @@ class ProjectStore:
             "INSERT INTO app_state(key, value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
+    def delete_app_state(self, key):
+        self.db.execute("DELETE FROM app_state WHERE key=?", (key,))
+
     # ---- 逐帧盘点缓存 ----
     def inv_cache_get(self, pid, path, sig):
         row = self.db.query_one(
