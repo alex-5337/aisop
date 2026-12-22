@@ -537,16 +537,18 @@ class ReferenceMixin:
                        if 0 <= ci2 < len(getattr(self, "counts", [])) else len(samples))
         brow = tk.Frame(box, bg=theme.PANEL)
         brow.pack(fill="x", pady=(px(2), 0))
-        all_btn = self._btn(brow, "查看全部标注框（%d）" % total_boxes,
-                            lambda n=name: self.open_all_class_boxes(n),
-                            style="Small.TButton")
-        all_btn.pack(side="left")
+        tk.Label(brow, text="代表 %d 张 · 标注 " % len(samples), bg=theme.PANEL,
+                 fg=theme.DIM, font=FONT_S).pack(side="left")
+        cnt_lbl = tk.Label(brow, text="%d 框" % total_boxes, bg=theme.PANEL,
+                           fg=theme.GREEN, font=FONT_B, cursor="hand2")
+        cnt_lbl.pack(side="left")
+        cnt_lbl.bind("<Button-1>", lambda e, n=name: self.open_all_class_boxes(n))
         self._attach_tip(
-            all_btn,
-            "示意图是代表视角（%d 张）；点击查看该物料全部 %d 个标注框，"
+            cnt_lbl,
+            "示意图是代表视角（%d 张）；点击数字查看该物料全部 %d 个标注框，"
             "可点缩略图跳到原图并选中框" % (len(samples), total_boxes))
 
-    def open_all_class_boxes(self, name=None):
+    def open_all_class_boxes(self, name=None, parent=None):
         """查看某物料全部标注框（分页缩略图，点击跳转原图并选中对应框）。"""
         px = self._px
         if name is None:
@@ -568,6 +570,17 @@ class ReferenceMixin:
             messagebox.showinfo("全部标注框", "「%s」暂无标注框。" % name, parent=self.root)
             return None
 
+        owner = parent if parent is not None else self.root
+        # 若从物料属性弹窗打开，先释放其模态抓取，避免新窗被遮挡/无法点击
+        released_parent = False
+        if parent is not None and parent is not self.root:
+            try:
+                if parent.grab_current() == parent:
+                    parent.grab_release()
+                    released_parent = True
+            except Exception:
+                released_parent = False
+
         PAGE_SIZE, COLS = 16, 4
         total = len(samples)
         pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -575,8 +588,24 @@ class ReferenceMixin:
         self._all_boxes_win = win
         win.title("全部标注框 · " + name)
         win.configure(bg=theme.PANEL)
-        win.transient(self.root)
+        win.transient(owner)
         win.resizable(False, False)
+
+        def close():
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            if released_parent:
+                try:
+                    if parent is not None and parent.winfo_exists():
+                        parent.grab_set()
+                        parent.lift()
+                except Exception:
+                    pass
+
+        win.protocol("WM_DELETE_WINDOW", close)
 
         head = tk.Frame(win, bg=theme.PANEL)
         head.pack(fill="x", padx=px(16), pady=(px(12), px(6)))
@@ -602,11 +631,7 @@ class ReferenceMixin:
             try:
                 self._goto_sample(sample)
             finally:
-                try:
-                    if win.winfo_exists():
-                        win.destroy()
-                except Exception:
-                    pass
+                close()
 
         def render():
             for w in grid.winfo_children():
@@ -664,7 +689,7 @@ class ReferenceMixin:
         next_btn.pack(side="right")
         prev_btn = self._btn(foot, "上一页", lambda: go(-1), style="Small.TButton")
         prev_btn.pack(side="right", padx=(0, px(6)))
-        win.bind("<Escape>", lambda e: win.destroy())
+        win.bind("<Escape>", lambda e: close())
         win.bind("<Left>", lambda e: go(-1))
         win.bind("<Right>", lambda e: go(1))
         render()
@@ -675,7 +700,19 @@ class ReferenceMixin:
         x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2)
         y = max(0, self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2)
         win.geometry("%dx%d+%d+%d" % (w, h, x, y))
-        win.focus_set()
+        # 提到最前并短暂置顶，避免被主窗口或属性弹窗遮住
+        win.lift()
+        win.focus_force()
+        def _unpin():
+            try:
+                win.attributes("-topmost", False)
+            except Exception:
+                pass
+        try:
+            win.attributes("-topmost", True)
+            win.after(350, _unpin)
+        except Exception:
+            pass
         return win
 
     def _refresh_verify_bar(self):

@@ -13,7 +13,7 @@ from ltcore.llm_v2 import (build_hierarchy, effective_kind_vocab, is_invalid_kin
 from ltcore.media import MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS, read_material_entries, write_classes, write_data_yaml, write_material_template
 from ltcore.paths import safe_dir_name
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from .. import theme
 from ..theme import FONT_B, FONT_H, FONT_S, class_color
@@ -311,6 +311,47 @@ class MaterialMixin:
                 self.sel_class = idx
                 self.edit_class_properties(idx)
 
+    def _on_class_click_count(self, e):
+        """点击物料行末尾的标注数量数字 → 弹出该物料全部标注框。"""
+        tree = self.class_tree
+        iid = tree.identify_row(e.y)
+        if not iid or iid.startswith("kind:"):
+            return None
+        try:
+            idx = int(iid)
+        except ValueError:
+            return None
+        if not (0 <= idx < len(self.classes)):
+            return None
+        text = str(tree.item(iid, "text") or "")
+        n = int(self.counts[idx]) if idx < len(getattr(self, "counts", [])) else 0
+        cnt = str(n)
+        rest = text.rstrip()
+        if not rest.endswith(cnt):
+            return None
+        prefix = rest[:-len(cnt)]
+        try:
+            style_name = tree.cget("style") or "Cls.Treeview"
+            fspec = ttk.Style(tree).lookup(style_name, "font") or FONT_S
+            f = tkfont.Font(font=fspec)
+            bbox = tree.bbox(iid, "#0")
+            if not bbox:
+                return None
+            x0 = bbox[0]
+            cnt_x0 = x0 + f.measure(prefix)
+            cnt_x1 = x0 + f.measure(rest)
+        except Exception:
+            return None
+        if cnt_x0 - 5 <= e.x <= cnt_x1 + 5:
+            self.sel_class = idx
+            try:
+                tree.selection_set(iid)
+            except Exception:
+                pass
+            self._refresh_class_ref()
+            self.open_all_class_boxes(self.classes[idx])
+        return None
+
     def _class_drag_press(self, e):
         """按下物料叶节点：记录起点；带 Ctrl/Shift 的多选操作与品类节点不进入拖动。"""
         self._cls_drag = None
@@ -584,11 +625,16 @@ class MaterialMixin:
             ci = self.classes.index(name) if name in getattr(self, "classes", []) else -1
             total_boxes = (int(self.counts[ci])
                            if 0 <= ci < len(getattr(self, "counts", [])) else len(items))
-            tk.Label(hrow, text=f" · {name}（代表 {len(items)} 张 / 标注 {total_boxes} 框）",
-                     bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-            self._btn(hrow, "查看全部标注框",
-                      lambda n=name: self.open_all_class_boxes(n),
-                      style="Small.TButton").pack(side="right", padx=(0, px(8)))
+            tk.Label(hrow, text=f" · {name}（代表 {len(items)} 张 / 标注 ", bg=theme.PANEL,
+                     fg=theme.DIM, font=FONT_S).pack(side="left")
+            cnt_lbl = tk.Label(hrow, text=f"{total_boxes} 框", bg=theme.PANEL,
+                               fg=theme.GREEN, font=FONT_B, cursor="hand2")
+            cnt_lbl.pack(side="left")
+            cnt_lbl.bind("<Button-1>",
+                         lambda e, n=name, p=win: self.open_all_class_boxes(n, parent=p))
+            self._attach_tip(cnt_lbl, "点击数字查看该物料全部 %d 个标注框" % total_boxes)
+            tk.Label(hrow, text="）", bg=theme.PANEL, fg=theme.DIM,
+                     font=FONT_S).pack(side="left")
             tk.Label(hrow, text="等比不拉伸 · 右上角 × 移除",
                      bg=theme.PANEL, fg=theme.MUTED, font=FONT_S).pack(side="right")
             holder = tk.Frame(top_row, bg=theme.PANEL)
