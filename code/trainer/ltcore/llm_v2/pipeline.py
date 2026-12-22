@@ -1,11 +1,12 @@
 """大模型标注流程 v2 新主线（品类先行合并）。
 
-流程：
-1. 每帧一次找框（带本质属性初判 + 即裁切图存档）；过滤整场景大框；
-2. kind 强制校验：空 / “其他/未知/未分类”等兜底词触发定向 AI 修复，仍无效则记复核、不写标签；
-3. 按归一后的品类分桶；桶内只用第一轮每个框自身的本质属性 + 裁剪图（感知哈希）聚类成候选组；
-4. 每个品类一次多图合并：大模型按属性 + 图片把候选组合并/划分为规范类别并命名；
-5. 把类别写回每个框；轨迹仅按最终类别把框整理成界面可浏览的分组，不参与任何命名/归类判断。
+流程（4 个阶段）：
+1. 找框与品类确认：每帧找框（框 + 本质属性 + 裁剪）→ 过滤场景大框 → kind 强制校验
+   （空 / “其他/未知/未分类”等触发定向 AI 修复，仍无效记复核不写标签）→ 修复结果回写缓存、同帧同品类去重；
+2. 按品类合并成规范类别：按 kind 分桶，桶内用第一轮每个框自身的属性 + 裁剪图感知哈希聚类候选组，
+   再把候选摘要与代表图交给大模型合并/拆分命名；每个品类一个任务内完成「聚类 → 多图调用 → 解析」；
+3. 归并回写与复核：同名/近名跨品类归并、强制 kind、生成参考图与展示分组、写回标签、整理复核队列。
+轨迹仅按最终类别把框整理成界面可浏览的分组，不参与任何命名/归类判断。
 
 本模块不依赖 Tk、不直接写数据库；数据库缓存的读写通过传入的 cache 对象完成。
 """
@@ -144,7 +145,7 @@ def _load_obs_hashes(obs_list, project_root, img_cache, w, cancel, on_log, progr
     if not obs_list:
         return
     if progress is not None:
-        progress.update({"stage": "group", "label": "属性与图片特征", "done": 0,
+        progress.update({"stage": "merge", "label": "按品类合并 · 图片特征", "done": 0,
                          "total": len(obs_list)})
 
     def _job(i):
@@ -534,7 +535,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 "hierarchy": build_hierarchy(existing_names, existing_meta, kinds_in)}
     if progress is not None:
         progress.clear()
-        progress.update({"stage": "detect", "label": "找框", "done": 0, "total": len(images)})
+        progress.update({"stage": "confirm", "label": "找框与品类确认 · 找框",
+                         "done": 0, "total": len(images)})
     display_name = display_name or (lambda p: Path(p).name)
     w = max(1, min(MAX_WORKERS, int(workers or cfg.get("workers") or 32)))
     cancel = cancel or _NeverCancel()
@@ -543,7 +545,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     img_cache = {}
     sigs = {}
 
-    # ---------------- 1) 全帧找框（每帧只调用一次） ----------------
+    # ---------------- 阶段一 A：全帧找框（每帧只调用一次） ----------------
     dets = {}
     pend = []
     failed = set()
@@ -596,8 +598,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     crop_frames = [p for p in images if dets[p]] if project_root is not None else []
     if crop_frames:
         if progress is not None:
-            progress.update({"stage": "crop", "label": "切图存档", "done": 0,
-                             "total": len(crop_frames)})
+            progress.update({"stage": "confirm", "label": "找框与品类确认 · 切图",
+                             "done": 0, "total": len(crop_frames)})
         if on_log:
             on_log("切图存档：%d 帧检测框…" % len(crop_frames))
 
@@ -607,7 +609,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         if cancel.is_set():
             raise _Cancelled()
 
-    # ---------------- 2) 观测 = 每个框 + 属性 + 裁剪（不建轨迹） ----------------
+    # ---------------- 阶段一 B：观测 = 每个框 + 属性 + 裁剪（不建轨迹） ----------------
     obs = []
     for fi, p in enumerate(images):
         for di, d in enumerate(dets[p]):
@@ -619,7 +621,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                  "review": [], "_feat": None}
             obs.append(o)
 
-    # ---------------- 3) kind 强制校验 / AI 修复 ----------------
+    # ---------------- 阶段一 C：kind 强制校验 / 条件 AI 修复 ----------------
     pending = []
     for o in obs:
         raw = o["meta"].get("kind", "")
@@ -639,8 +641,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     repaired_ok = repaired_fail = 0
     if pending:
         if progress is not None:
-            progress.update({"stage": "kind", "label": "品类修复", "done": 0,
-                             "total": len(pending)})
+            progress.update({"stage": "confirm", "label": "找框与品类确认 · 品类修复",
+                             "done": 0, "total": len(pending)})
         by_frame = defaultdict(list)
         for o in pending:
             by_frame[o["frame_path"]].append(o)
@@ -735,82 +737,101 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if cancel.is_set():
         raise _Cancelled()
 
-    # ---------------- 4) 按品类分桶 + 桶内属性/图片候选组 ----------------
+    # ---------------- 阶段二：按品类分桶 → 桶内候选聚类 → 多图合并 → 解析 ----------------
     buckets = defaultdict(list)
     for o in valid_obs:
         buckets[o["kind"]].append(o)
     if progress is not None:
-        progress.update({"stage": "group", "label": "按品类合并", "done": 0,
-                         "total": max(1, len(buckets))})
-    kind_cands = {}
-    total_cands = 0
-    for kind, bucket in buckets.items():
+        progress.update({"stage": "merge", "label": "按品类合并 · 合并命名",
+                         "done": 0, "total": max(1, len(buckets))})
+    if on_log:
+        on_log("按品类分桶：%d 个品类，开始桶内候选聚类与多图合并…" % len(buckets))
+
+    def _kind_job(kind):
+        """单品类任务：属性/图片候选聚类 → 多图合并调用 → 解析（每品类只过一次阶段同步）。"""
+        bucket = buckets[kind]
+        cand_err = ""
         try:
             cands = build_candidates(bucket)
             cands = reduce_candidates(cands, obs_by_id, max_n=MAX_KIND_CANDIDATES)
         except Exception as ex:
-            if on_log:
-                on_log("品类「%s」候选聚类失败，按整桶回退：%s" % (kind, str(ex)[:160]))
+            cand_err = str(ex)[:160]
             cands = [{"members": [o["id"] for o in bucket], "rep": bucket[0],
                       "sig": ("unknown", "unknown", "unknown"), "count": len(bucket),
                       "hash": bucket[0].get("hash"),
                       "meta_summary": summarize_meta(bucket), "aspect": 1.0}]
-        kind_cands[kind] = cands
-        total_cands += len(cands)
-    if on_log:
-        on_log("按品类分桶：%d 个品类，%d 个候选属性/图片组" % (len(kind_cands), total_cands))
+        lines = [candidate_line(i + 1, c) for i, c in enumerate(cands)]
+        if auto_add:
+            # 自动新增模式只给同品类的旧类名作参考，避免其它品类/旧兜底类名干扰
+            ref_names = []
+            for n in existing_names:
+                mk = normalize_kind((existing_meta.get(n) or {}).get("kind", ""),
+                                    n, kind_list)
+                if mk == kind:
+                    ref_names.append(n)
+            ref_desc = {n: existing_desc.get(n, "") for n in ref_names}
+        else:
+            ref_names, ref_desc = existing_names, existing_desc
+        prompt = build_kind_merge_prompt(kind, lines, ref_names, ref_desc, auto_add)
+        imgs = []
+        for c in cands:
+            rep = obs_by_id.get(c.get("rep", {}).get("id")) if isinstance(c.get("rep"), dict) else None
+            im = _obs_crop_im(rep, img_cache, project_root) if rep else None
+            imgs.append(_prep_llm_crop(im) if im is not None
+                        else Image.new("RGB", (64, 64), (128, 128, 128)))
+        try:
+            obj = ask_json(cfg, prompt, imgs)
+            parsed = parse_kind_classes(obj, len(cands))
+            err = ""
+        except Exception as ex:
+            parsed = []
+            err = str(ex)[:160]
+        return {"cands": cands, "parsed": parsed, "error": err, "cand_error": cand_err}
 
-    # ---------------- 5) 每个品类一次多图合并 / 命名 ----------------
-    res_kinds = {}
-    if kind_cands:
-        def _merge_job(kind):
-            cands = kind_cands[kind]
-            lines = [candidate_line(i + 1, c) for i, c in enumerate(cands)]
-            if auto_add:
-                # 自动新增模式只给同品类的旧类名作参考，避免其它品类/旧兜底类名干扰
-                ref_names = []
-                for n in existing_names:
-                    mk = normalize_kind((existing_meta.get(n) or {}).get("kind", ""),
-                                        n, kind_list)
-                    if mk == kind:
-                        ref_names.append(n)
-                ref_desc = {n: existing_desc.get(n, "") for n in ref_names}
-            else:
-                ref_names, ref_desc = existing_names, existing_desc
-            prompt = build_kind_merge_prompt(kind, lines, ref_names,
-                                             ref_desc, auto_add)
-            imgs = []
-            for c in cands:
-                rep = obs_by_id.get(c.get("rep", {}).get("id")) if isinstance(c.get("rep"), dict) else None
-                im = _obs_crop_im(rep, img_cache, project_root) if rep else None
-                imgs.append(_prep_llm_crop(im) if im is not None
-                            else Image.new("RGB", (64, 64), (128, 128, 128)))
-            return ask_json(cfg, prompt, imgs)
-        res_kinds = _run_pool(list(kind_cands.keys()), _merge_job, w, cancel,
-                              progress, on_log, 5, "按品类合并")
+    used_names = set()
+    all_entries = []
+    total_cands = 0
+    kind_results = {}
+    if buckets:
+        kind_results = _run_pool(list(buckets.keys()), _kind_job, w, cancel,
+                                 progress, on_log, 5, "按品类合并")
         if cancel.is_set():
             raise _Cancelled()
 
-    # ---------------- 6) 归并成规范类别并写回每个框 ----------------
-    used_names = set()
-    all_entries = []
-    for kind in kind_cands:
-        cands = kind_cands[kind]
-        r = res_kinds.get(kind)
-        parsed = []
+    for kind in buckets:
+        r = kind_results.get(kind)
         if isinstance(r, Exception):
             if on_log:
-                on_log("品类「%s」合并调用失败，按属性组回退：%s" % (kind, str(r)[:160]))
+                on_log("品类「%s」合并任务异常，按整桶回退：%s" % (kind, str(r)[:160]))
+            bucket = buckets[kind]
+            cands = [{"members": [o["id"] for o in bucket], "rep": bucket[0],
+                      "sig": ("unknown", "unknown", "unknown"), "count": len(bucket),
+                      "hash": bucket[0].get("hash"),
+                      "meta_summary": summarize_meta(bucket), "aspect": 1.0}]
+            parsed = []
         else:
-            parsed = parse_kind_classes(r, len(cands))
-            if not parsed and on_log:
+            r = r or {}
+            cands = r.get("cands") or []
+            parsed = r.get("parsed") or []
+            if r.get("cand_error") and on_log:
+                on_log("品类「%s」候选聚类失败，按整桶回退：%s" % (kind, r["cand_error"]))
+            if not parsed and r.get("error"):
+                if on_log:
+                    on_log("品类「%s」合并调用失败，按属性组回退：%s" % (kind, r["error"]))
+            elif not parsed and on_log:
                 on_log("品类「%s」返回空结果，按属性组回退" % kind)
+        total_cands += len(cands)
         entries = _finalize_kind_classes(
             kind, cands, parsed, obs_by_id, existing_names, existing_desc,
             existing_meta, auto_add, used_names)
         if on_log and any(e.get("fallback") for e in entries):
             on_log("品类「%s」部分候选组未获模型归类，已按属性组命名" % kind)
         all_entries.extend(entries)
+
+    # ---------------- 阶段三：归并回写与复核 ----------------
+    if progress is not None:
+        progress.update({"stage": "writeback", "label": "归并回写与复核",
+                         "done": 0, "total": 3})
 
     # 同名/近名（去掉“型”等变体）跨品类归并
     merged = []
@@ -902,6 +923,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         for a in aliases:
             if a not in final_name_set:
                 aliases_out.setdefault(a, name)
+    if progress is not None:
+        progress["done"] = 1
 
     # 写回每个框的最终类别
     for e in final_entries:
@@ -956,6 +979,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 refs[name] = str(dst.relative_to(Path(project_root))).replace("\\", "/")
         if on_log:
             on_log("物料参考图：%d 类已存图" % len(refs))
+    if progress is not None:
+        progress["done"] = 2
 
     # 界面兼容的 tracks：只按最终类别把候选组整理成分组展示，不参与任何判断
     tracks_out = []
@@ -1051,8 +1076,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "kinds_new": len(kinds_new),
     }
     if progress is not None:
-        progress.update({"stage": "done", "label": "完成", "done": len(kind_cands),
-                         "total": max(1, len(kind_cands))})
+        progress.update({"stage": "done", "label": "完成", "done": 1, "total": 1})
     if on_log:
         on_log("品类合并完成：%d 箱 → %d 类（品类 %d，候选组 %d，修复品类 %d，未定 %d，复核 %d）" % (
             assigned_boxes, len(final_names), len(buckets), total_cands,

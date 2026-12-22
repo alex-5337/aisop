@@ -561,6 +561,31 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         for done, total in snaps:
             self.assertLessEqual(done, max(1, total), (done, total))
 
+    def test_kind_merge_failure_falls_back_by_attribute_group(self):
+        frames = self._make_seq(1, sub="vid_mergefail")
+        logs = []
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒", "material": "硬塑料",
+                                              "form": "方形"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                raise RuntimeError("merge down")
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2,
+                              on_log=logs.append)
+        self.assertEqual(len(res["names"]), 1)
+        name = res["names"][0]
+        self.assertIn("盒", name)
+        self.assertEqual(res["meta"][name]["kind"], "盒")
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 1)
+        self.assertTrue(any("合并调用失败" in m for m in logs))
+
     def test_cancel_raises_and_writes_nothing(self):
         frames = self._make_seq(3, sub="vid_cancel")
         cancel = __import__("threading").Event()
