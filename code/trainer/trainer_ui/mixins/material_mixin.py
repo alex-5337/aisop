@@ -72,8 +72,7 @@ class MaterialMixin:
                 k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, words)
                 if k:
                     used.add(k)
-            if not used:
-                return []  # 全部未分类时不动词表，避免把项目词表清空
+            # 注意：删除全部物料时 used 为空，也必须清空品类词表，不能残留旧品类
             gone = self.project_store.kind_vocab_prune(pid, used)
             if gone:
                 self.log(f"品类词表清理（无物料使用）：{'、'.join(gone)}")

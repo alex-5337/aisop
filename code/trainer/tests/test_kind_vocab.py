@@ -126,6 +126,14 @@ class TestKindVocab(unittest.TestCase):
         self.store.kind_vocab_prune(self.pid, set())
         self.assertEqual(self.store.kind_vocab(self.pid), [])
 
+    def test_prune_empty_clears_all_and_can_add_again(self):
+        self.store.save_materials(self.pid, [])
+        gone = self.store.kind_vocab_prune(self.pid, set())
+        self.assertEqual(set(gone), set(ONTOLOGY_KIND_PRESETS))
+        self.assertEqual(self.store.kind_vocab(self.pid), [])
+        self.assertTrue(self.store.kind_vocab_add(self.pid, "盒"))
+        self.assertEqual(self.store.kind_vocab(self.pid), ["盒"])
+
     def test_vocab_isolated_per_project(self):
         self.store.register("p2")
         self.store.kind_vocab_add(self.pid, "伞架")
