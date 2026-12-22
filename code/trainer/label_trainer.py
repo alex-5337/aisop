@@ -33,7 +33,7 @@ from ltcore.keyframes import select_keyframes_for_project, split_images_by_sourc
 from ltcore.llm import (_crop_rect, _padded_rect, annotate_batch, build_manifest,
                         detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature)
 from ltcore.llm_v2 import (annotate_v2, archive_manual_crops, build_hierarchy,
-                           pipeline_signature_v2)
+                           normalize_kind, pipeline_signature_v2)
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
                           img_display_name, label_path, probe_video, read_classes,
@@ -4544,6 +4544,7 @@ class App:
         desc_snapshot = dict(self.material_descs)
         meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
         pid = self._project_id()
+        kinds_snapshot = self.project_store.kind_vocab(pid) if pid else None
         mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 类）"
         self.log(f"AI 标注中（v2）：{p.name}（模式：{mode_txt}，模型 {self.llm_cfg['model']}）…")
 
@@ -4557,7 +4558,7 @@ class App:
                                   auto_add=auto_add, workers=self.ai_workers,
                                   cancel=self._ai_cancel,
                                   on_log=lambda m: self.q.put(("ai_log", m)),
-                                  cache=self.project_store, pid=pid)
+                                  cache=self.project_store, pid=pid, kinds=kinds_snapshot)
                 self.q.put(("ai_manifest", res))
                 rel = disp(p)
                 named = [tuple(b) for b in (res.get("frames") or {}).get(rel, [])]
@@ -4722,6 +4723,7 @@ class App:
         desc_snapshot = dict(self.material_descs)
         meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
         pid = self._project_id()
+        kinds_snapshot = self.project_store.kind_vocab(pid) if pid else None
         workers = self.ai_workers
         progress = {}
 
@@ -4735,7 +4737,8 @@ class App:
                                   auto_add=auto_add, workers=workers,
                                   cancel=self._ai_cancel,
                                   on_log=lambda m: self.q.put(("ai_log", m)),
-                                  cache=self.project_store, pid=pid, progress=progress)
+                                  cache=self.project_store, pid=pid, progress=progress,
+                                  kinds=kinds_snapshot)
                 self.q.put(("ai_v2_result", (res, list(targets), time.time() - t0)))
             except Exception as e:
                 elapsed = time.time() - t0
@@ -5076,8 +5079,9 @@ class App:
         win.focus_set()
 
     def _show_hierarchy_win(self):
-        """is-a 层级视图：物料 → kind（上位品类词） → 类；只读，双击叶子定位到列表。"""
-        h = build_hierarchy(self.classes, self.material_metas)
+        """is-a 层级视图：物料 → kind（上位品类词） → 类；双击叶子定位到列表。
+        品类词表按项目隔离（预设种子 + 自动新增），「品类维护」可增删改合并。"""
+        pid = self._project_id()
         win = tk.Toplevel(self.root)
         win.title("物料 is-a 层级")
         win.configure(bg=PANEL)
@@ -5087,26 +5091,37 @@ class App:
                      fieldbackground=FIELD, font=FONT_S, rowheight=px(22))
         st.map("Hier.Treeview", background=[("selected", GREEN_DIM)],
                foreground=[("selected", GREEN)])
+        bar = tk.Frame(win, bg=PANEL)
+        bar.pack(fill="x", padx=px(8), pady=(px(8), 0))
+        self._btn(bar, "品类维护…", lambda: self._show_kind_vocab_win(win, render),
+                  style="Small.TButton").pack(side="left")
         tree = ttk.Treeview(win, style="Hier.Treeview", show="tree", selectmode="browse")
         sb = ttk.Scrollbar(win, orient="vertical", command=tree.yview,
                            style="Slim.Vertical.TScrollbar")
         tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True, padx=px(8), pady=px(8))
-        root = tree.insert("", "end", text="物料", open=True)
 
-        def add_group(label, names):
-            gid = tree.insert(root, "end", text=f"{label}（{len(names)}）", open=True)
-            for n in names:
-                idx = self.classes.index(n)
-                tag = f"hier{idx}"
-                tree.tag_configure(tag, foreground=class_color(idx))
-                tree.insert(gid, "end", text=n, tags=(tag,))
+        def render():
+            kinds = self.project_store.kind_vocab(pid) if pid else None
+            h = build_hierarchy(self.classes, self.material_metas, kinds)
+            tree.delete(*tree.get_children())
+            root = tree.insert("", "end", text="物料", open=True)
 
-        for k in sorted(h["groups"]):
-            add_group(k, h["groups"][k])
-        if h["ungrouped"]:
-            add_group("其他（未匹配预设品类）", h["ungrouped"])
+            def add_group(label, names):
+                gid = tree.insert(root, "end", text=f"{label}（{len(names)}）", open=True)
+                for n in names:
+                    idx = self.classes.index(n)
+                    tag = f"hier{idx}"
+                    tree.tag_configure(tag, foreground=class_color(idx))
+                    tree.insert(gid, "end", text=n, tags=(tag,))
+
+            for k in sorted(h["groups"]):
+                add_group(k, h["groups"][k])
+            if h["ungrouped"]:
+                add_group("其他（未匹配品类）", h["ungrouped"])
+
+        render()
 
         def dbl(_e):
             txt = tree.item(tree.focus(), "text")
@@ -5114,6 +5129,165 @@ class App:
                 self.sel_class = self.classes.index(txt)
                 self._refresh_classes()
         tree.bind("<Double-Button-1>", dbl)
+        win.bind("<Escape>", lambda e: win.destroy())
+
+    def _show_kind_vocab_win(self, parent, on_change):
+        """品类维护：项目品类词表增删改合并；在用物料按归一品类同步改归并持久化。"""
+        pid = self._project_id()
+        if not pid:
+            messagebox.showinfo("品类维护", "品类词表按项目隔离，请先打开项目。", parent=parent)
+            return
+        win = tk.Toplevel(parent)
+        win.title("品类维护")
+        win.configure(bg=PANEL)
+        win.geometry(f"{px(420)}x{px(480)}")
+        win.transient(parent)
+        tk.Label(win, text="品类词表（is-a 层级上位节点；删/改/合并时在用物料同步改归）",
+                 bg=PANEL, fg=DIM, font=FONT_S, wraplength=px(380),
+                 justify="left").pack(anchor="w", padx=px(10), pady=(px(10), px(6)))
+        lb = tk.Listbox(win, selectmode="extended", bg=FIELD, fg=TEXT, font=FONT_S,
+                        bd=0, highlightthickness=1, highlightbackground=BORDER,
+                        selectbackground=GREEN_DIM, selectforeground=GREEN,
+                        activestyle="none")
+        lb.pack(fill="both", expand=True, padx=px(10))
+        bar = tk.Frame(win, bg=PANEL)
+        bar.pack(fill="x", padx=px(10), pady=px(10))
+
+        def vocab():
+            return self.project_store.kind_vocab(pid)
+
+        def counts(words):
+            cnt = {w: 0 for w in words}
+            for n in self.classes:
+                k = normalize_kind((self.material_metas.get(n) or {}).get("kind", ""),
+                                   n, words)
+                if k in cnt:
+                    cnt[k] += 1
+            return cnt
+
+        def refresh():
+            words = vocab()
+            cnt = counts(words)
+            lb.delete(0, "end")
+            for w in words:
+                lb.insert("end", f"{w}（{cnt.get(w, 0)} 类）")
+            on_change()
+
+        def selected():
+            words = vocab()
+            return [words[i] for i in lb.curselection()]
+
+        def ask(title, prompt, initial=""):
+            dlg = tk.Toplevel(win)
+            dlg.title(title)
+            dlg.configure(bg=PANEL)
+            dlg.transient(win)
+            dlg.resizable(False, False)
+            tk.Label(dlg, text=prompt, bg=PANEL, fg=TEXT, font=FONT_S,
+                     wraplength=px(320), justify="left").pack(
+                anchor="w", padx=px(16), pady=(px(12), px(6)))
+            var = tk.StringVar(value=initial)
+            e = tk.Entry(dlg, textvariable=var, width=24, bg=FIELD, fg=TEXT,
+                         insertbackground=TEXT, bd=0, relief="flat", highlightthickness=1,
+                         highlightbackground=BORDER, highlightcolor=GREEN, font=FONT_S)
+            e.pack(fill="x", padx=px(16), ipady=px(4))
+            row = tk.Frame(dlg, bg=PANEL)
+            row.pack(fill="x", padx=px(16), pady=px(12))
+            res = {"v": None}
+
+            def ok():
+                res["v"] = var.get().strip()
+                dlg.destroy()
+            self._btn(row, "确定", ok, green=True).pack(side="right")
+            self._btn(row, "取消", dlg.destroy).pack(side="right", padx=(0, px(8)))
+            e.bind("<Return>", lambda ev: ok())
+            dlg.bind("<Escape>", lambda ev: dlg.destroy())
+            dlg.grab_set()
+            e.focus_set()
+            win.wait_window(dlg)
+            return res["v"] or None
+
+        def reassign(mapping, old_words):
+            changed = False
+            for n in self.classes:
+                meta = self.material_metas.setdefault(n, {})
+                k = normalize_kind(meta.get("kind", ""), n, old_words)
+                if k in mapping and meta.get("kind") != mapping[k]:
+                    meta["kind"] = mapping[k]
+                    changed = True
+            if changed:
+                self.save_classes(silent=True)
+
+        def check_len(w):
+            if not 2 <= len(w) <= 4:
+                messagebox.showwarning("品类维护", "品类词须为 2~4 字。", parent=win)
+                return False
+            return True
+
+        def add():
+            w = ask("新增品类", "品类词（2~4 字通用上位词）：")
+            if not w or not check_len(w):
+                return
+            if self.project_store.kind_vocab_add(pid, w):
+                self.log(f"品类词表新增：{w}")
+                refresh()
+
+        def rename():
+            sel = selected()
+            if len(sel) != 1:
+                messagebox.showinfo("改名", "请选中一个品类词。", parent=win)
+                return
+            old = sel[0]
+            if old == "其他":
+                messagebox.showinfo("改名", "「其他」是兜底桶，不能改名。", parent=win)
+                return
+            new = ask("品类改名", f"「{old}」改名为：", old)
+            if not new or new == old or not check_len(new):
+                return
+            old_words = vocab()
+            if self.project_store.kind_vocab_rename(pid, old, new):
+                reassign({old: new}, old_words)
+                self.log(f"品类改名：{old} → {new}")
+                refresh()
+
+        def remove():
+            sel = selected()
+            if "其他" in sel:
+                messagebox.showinfo("删除", "「其他」是兜底桶不能删除，其余选中词将删除。",
+                                    parent=win)
+                sel = [w for w in sel if w != "其他"]
+            if not sel:
+                return
+            n_used = sum(counts(vocab()).get(w, 0) for w in sel)
+            msg = f"删除品类词：{'、'.join(sel)}？"
+            if n_used:
+                msg += f"\n{n_used} 个在用物料将改归「其他」。"
+            if not messagebox.askyesno("删除品类", msg, parent=win):
+                return
+            old_words = vocab()
+            for w in sel:
+                self.project_store.kind_vocab_remove(pid, w)
+            reassign({w: "其他" for w in sel}, old_words)
+            self.log(f"品类词表删除：{'、'.join(sel)}")
+            refresh()
+
+        def merge():
+            sel = selected()
+            if not sel:
+                messagebox.showinfo("合并", "请选中要合并的品类词（可多选）。", parent=win)
+                return
+            target = ask("合并品类", f"将「{'、'.join(sel)}」合并到哪个品类词？", sel[0])
+            if not target or not check_len(target):
+                return
+            old_words = vocab()
+            if self.project_store.kind_vocab_merge(pid, sel, target):
+                reassign({w: target for w in sel if w != target}, old_words)
+                self.log(f"品类合并：{'、'.join(sel)} → {target}")
+                refresh()
+
+        for txt, fn in (("新增", add), ("改名", rename), ("删除", remove), ("合并", merge)):
+            self._btn(bar, txt, fn, style="Small.TButton").pack(side="left", padx=(0, px(6)))
+        refresh()
         win.bind("<Escape>", lambda e: win.destroy())
 
     def _refresh_counts(self):

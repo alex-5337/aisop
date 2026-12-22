@@ -16,10 +16,11 @@ from pathlib import Path
 from .config import (CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR,
                      DEFAULT_LLM_BASE, DEFAULT_LLM_MODEL, DEFAULT_WORKERS,
                      INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, ONTOLOGY_FIELDS,
-                     TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg)
+                     ONTOLOGY_KIND_PRESETS, TRACK_TUNING_DEFAULTS, UNLIMITED,
+                     normalize_track_cfg)
 from .security import decrypt_secret, encrypt_secret
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 
 def _now():
@@ -94,6 +95,7 @@ class Database:
         self._ensure_imports(c)
         self._ensure_manifests(c)
         self._ensure_materials(c)
+        self._ensure_kind_vocab(c)
         self._ensure_video_keys(c)
         self._ensure_videos(c)
         self._ensure_keyframe_overrides(c)
@@ -321,6 +323,13 @@ class Database:
                   "PRIMARY KEY(project_id, alias))")
 
     @staticmethod
+    def _ensure_kind_vocab(c):
+        """项目品类词表（is-a 层级父节点）：预设种子 + 自动/手动新增词，按项目隔离。"""
+        c.execute("CREATE TABLE IF NOT EXISTS project_kind_vocab ("
+                  "project_id TEXT NOT NULL REFERENCES projects(id), "
+                  "name TEXT NOT NULL, PRIMARY KEY(project_id, name))")
+
+    @staticmethod
     def _ensure_video_keys(c):
         """视频关键帧预选结果（导入时前置计算）：按(项目,视频,阈值,帧签名)缓存。"""
         c.execute("CREATE TABLE IF NOT EXISTS project_video_keys ("
@@ -391,6 +400,7 @@ class Database:
         c.execute("DELETE FROM project_imports WHERE project_id NOT IN (SELECT id FROM projects)")
         c.execute("DELETE FROM project_inventory_cache WHERE project_id NOT IN (SELECT id FROM projects)")
         c.execute("DELETE FROM project_material_aliases WHERE project_id NOT IN (SELECT id FROM projects)")
+        c.execute("DELETE FROM project_kind_vocab WHERE project_id NOT IN (SELECT id FROM projects)")
         c.execute("DELETE FROM project_keyframe_overrides WHERE project_id NOT IN (SELECT id FROM projects)")
         c.execute("DELETE FROM project_version_labels WHERE version_id NOT IN "
                   "(SELECT version_id FROM project_annotation_versions)")
@@ -601,6 +611,8 @@ class ProjectStore:
                       (new, old))
             c.execute("UPDATE project_material_aliases SET project_id=? WHERE project_id=?",
                       (new, old))
+            c.execute("UPDATE project_kind_vocab SET project_id=? WHERE project_id=?",
+                      (new, old))
             c.execute("UPDATE project_video_keys SET project_id=? WHERE project_id=?",
                       (new, old))
             c.execute("UPDATE project_videos SET project_id=? WHERE project_id=?",
@@ -618,7 +630,8 @@ class ProjectStore:
                       "(SELECT version_id FROM project_annotation_versions WHERE project_id=?)", (pid,))
             c.execute("DELETE FROM project_version_classes WHERE version_id IN "
                       "(SELECT version_id FROM project_annotation_versions WHERE project_id=?)", (pid,))
-            for t in ("project_material_aliases", "project_materials", "project_video_keys",
+            for t in ("project_material_aliases", "project_kind_vocab", "project_materials",
+                      "project_video_keys",
                       "project_videos", "project_keyframe_overrides",
                       "project_annotation_versions", "project_inventory_cache",
                       "project_manifest_items", "project_manifest_keyframes",
@@ -677,6 +690,78 @@ class ProjectStore:
         materials 可为 [(name, descr)…] 或 [(name, descr, meta)…]。"""
         with self.db.transaction() as c:
             self._write_materials(c, pid, list(materials))
+
+    # ---- 项目品类词表（is-a 层级父节点；首次访问用预设种子，增删改合并同步物料 kind） ----
+    def kind_vocab(self, pid):
+        rows = self.db.query(
+            "SELECT name FROM project_kind_vocab WHERE project_id=? ORDER BY rowid", (pid,))
+        if rows:
+            return [r["name"] for r in rows]
+        with self.db.transaction() as c:
+            for k in ONTOLOGY_KIND_PRESETS:
+                c.execute("INSERT OR IGNORE INTO project_kind_vocab(project_id, name) "
+                          "VALUES(?,?)", (pid, k))
+        return list(ONTOLOGY_KIND_PRESETS)
+
+    def kind_vocab_add(self, pid, name):
+        name = str(name or "").strip()
+        if not name:
+            return False
+        self.kind_vocab(pid)  # 确保预设种子已落库
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO project_kind_vocab(project_id, name) VALUES(?,?)",
+            (pid, name))
+        return cur.rowcount > 0
+
+    def kind_vocab_remove(self, pid, name):
+        """删除品类词；兜底桶「其他」不可删。在用物料的 kind 改归「其他」。"""
+        if name == "其他":
+            return False
+        self.kind_vocab(pid)
+        with self.db.transaction() as c:
+            cur = c.execute("DELETE FROM project_kind_vocab "
+                            "WHERE project_id=? AND name=?", (pid, name))
+            if cur.rowcount == 0:
+                return False
+            c.execute("UPDATE project_materials SET kind='其他' "
+                      "WHERE project_id=? AND kind=?", (pid, name))
+        return True
+
+    def kind_vocab_rename(self, pid, old, new):
+        """改品类词名；「其他」不可改。在用物料的 kind 同步改名。"""
+        new = str(new or "").strip()
+        if not new or old == new or old == "其他":
+            return False
+        self.kind_vocab(pid)
+        with self.db.transaction() as c:
+            if c.execute("SELECT 1 FROM project_kind_vocab "
+                         "WHERE project_id=? AND name=?", (pid, old)).fetchone() is None:
+                return False
+            c.execute("INSERT OR IGNORE INTO project_kind_vocab(project_id, name) "
+                      "VALUES(?,?)", (pid, new))
+            c.execute("DELETE FROM project_kind_vocab WHERE project_id=? AND name=?",
+                      (pid, old))
+            c.execute("UPDATE project_materials SET kind=? WHERE project_id=? AND kind=?",
+                      (new, pid, old))
+        return True
+
+    def kind_vocab_merge(self, pid, sources, target):
+        """合并品类词到目标词：目标自动入表，源词删除，在用物料 kind 改归目标。"""
+        target = str(target or "").strip()
+        srcs = [str(s).strip() for s in sources
+                if str(s).strip() and str(s).strip() != target]
+        if not target or not srcs:
+            return False
+        self.kind_vocab(pid)
+        with self.db.transaction() as c:
+            c.execute("INSERT OR IGNORE INTO project_kind_vocab(project_id, name) "
+                      "VALUES(?,?)", (pid, target))
+            for s in srcs:
+                c.execute("DELETE FROM project_kind_vocab WHERE project_id=? AND name=?",
+                          (pid, s))
+                c.execute("UPDATE project_materials SET kind=? "
+                          "WHERE project_id=? AND kind=?", (target, pid, s))
+        return True
 
     def legacy_manifest_items(self, pid):
         """旧版独立基准条目（仅用于首次迁移到统一物料清单）。"""

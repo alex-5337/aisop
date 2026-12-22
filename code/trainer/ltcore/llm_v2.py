@@ -977,8 +977,8 @@ def _gap_check(cfg, frame_path, views, im_target=None):
     return {"box": box, "confidence": "high"}
 
 
-def _describe_candidate(cfg, views):
-    obj = _ask_json(cfg, DESCRIBE_PROMPT, views)
+def _describe_candidate(cfg, views, prompt=None):
+    obj = _ask_json(cfg, prompt or DESCRIBE_PROMPT, views)
     usable = bool(obj.get("usable", True))
     name = str(obj.get("name") or "").strip()
     if not name:
@@ -1160,7 +1160,7 @@ ONTOLOGY_ACCIDENTAL_WORDS = ("红", "橙", "黄", "绿", "青", "蓝", "紫", "�
 ONTOLOGY_LABEL_CONTENT_WORDS = ("叉号", "对勾", "箭头", "字母", "文字", "数字", "条码", "二维码", "图案")
 
 
-def validate_ontology(names, desc, meta, baseline=()):
+def validate_ontology(names, desc, meta, baseline=(), kinds=None):
     """程序化本体校验（仅新增类；基线类为用户/历史认可，不重复挑刺）。
 
     检查：名称长度 2~10、名称含偶然属性词、标签载体未按承载内容命名、本质属性五元组全空。
@@ -1189,27 +1189,28 @@ def validate_ontology(names, desc, meta, baseline=()):
             issues.append("缺上位品类词(kind)，未入层级")
         elif k == n:
             issues.append("kind 与类名相同，未上位抽象")
-        elif k not in ONTOLOGY_KIND_PRESETS:
-            issues.append("kind 不在预设品类词表（层级按归一值落桶）")
+        elif k not in (kinds or ONTOLOGY_KIND_PRESETS):
+            issues.append("kind 不在品类词表（层级按归一值落桶）")
         if issues:
             out.append({"name": n, "issues": issues})
     return out
 
 
-def normalize_kind(raw, name=""):
-    """把自由文本 kind 确定性归一到预设品类词表（无 LLM、无随机）。
+def normalize_kind(raw, name="", kinds=None):
+    """把自由文本 kind 确定性归一到品类词表（无 LLM、无随机）。
 
-    优先级：原值已在词表 → 类名后缀品类词（命名规则保证 name 含品类词）→
-    原值子串（多字词优先）→ 类名子串 → 「其他」。历史复合值（如"包装辅材/建材"）由此稳定落桶。
+    kinds 为本项目有效词表（默认预设闭集）。优先级：原值已在词表 → 同义词 →
+    类名后缀品类词（命名规则保证 name 含品类词）→ 原值子串（多字词优先）→
+    类名子串 → 「其他」。历史复合值（如"包装辅材/建材"）由此稳定落桶。
     """
+    vocab = tuple(kinds) if kinds else ONTOLOGY_KIND_PRESETS
     r = str(raw or "").strip()
-    if r in ONTOLOGY_KIND_PRESETS:
+    if r in vocab:
         return r
     for syn, tgt in ONTOLOGY_KIND_SYNONYMS.items():
-        if name.endswith(syn) or syn in r:
+        if tgt in vocab and (name.endswith(syn) or syn in r):
             return tgt
-    ordered = sorted((p for p in ONTOLOGY_KIND_PRESETS if p != "其他"),
-                     key=len, reverse=True)
+    ordered = sorted((p for p in vocab if p != "其他"), key=len, reverse=True)
     for p in ordered:
         if name.endswith(p):
             return p
@@ -1222,22 +1223,42 @@ def normalize_kind(raw, name=""):
     return "其他"
 
 
-def build_hierarchy(names, meta):
-    """is-a 层级：物料 → 预设品类 → 类。确定性构建，零额外 LLM 成本。
+def build_hierarchy(names, meta, kinds=None):
+    """is-a 层级：物料 → 品类 → 类。确定性构建，零额外 LLM 成本。
 
     返回 {"parent": {类: 品类}, "groups": {品类: [类…]}, "ungrouped": [类…]}；
-    归一后仍为「其他」（未匹配预设）的进 ungrouped；kind 缺失/越级由 validate_ontology 记复核。
+    归一后仍为「其他」（未匹配词表）的进 ungrouped；kind 缺失/越级由 validate_ontology 记复核。
     """
     parent, groups, ungrouped = {}, {}, []
     for n in names:
         raw = str((meta.get(n) or {}).get("kind", "") or "").strip()
-        k = normalize_kind(raw, n)
+        k = normalize_kind(raw, n, kinds)
         parent[n] = k
         if k == "其他":
             ungrouped.append(n)
             continue
         groups.setdefault(k, []).append(n)
     return {"parent": parent, "groups": groups, "ungrouped": ungrouped}
+
+
+def propose_new_kinds(names, meta, kinds=None):
+    """词表未覆盖时自主判定新品类词（确定性规则，无 LLM、无随机）。
+
+    对归一后仍落「其他」的类：优先取模型原始 kind（2~4 字、无斜杠、非类名、非空词），
+    否则取类名末 2 字（命名规则保证 name 以品类词结尾）。返回去重后的新词列表。
+    """
+    vocab = set(kinds) if kinds else set(ONTOLOGY_KIND_PRESETS)
+    out = []
+    for n in names:
+        raw = str((meta.get(n) or {}).get("kind", "") or "").strip()
+        if normalize_kind(raw, n, kinds) != "其他":
+            continue
+        cand = raw if (2 <= len(raw) <= 4 and "/" not in raw and "\\" not in raw
+                       and raw != n and raw not in ("物料", "物体", "物品")) else n[-2:]
+        if (2 <= len(cand) <= 4 and cand != "其他" and cand != n
+                and cand not in vocab and cand not in out):
+            out.append(cand)
+    return out
 
 
 def archive_manual_crops(project_root, img_path, entries):
@@ -1276,18 +1297,21 @@ def archive_manual_crops(project_root, img_path, entries):
 def annotate_v2(cfg, images, project_root=None, display_name=None,
                 existing_classes=None, existing_desc=None, existing_meta=None,
                 auto_add=True, workers=None, cancel=None, on_log=None,
-                cache=None, pid=None, progress=None):
+                cache=None, pid=None, progress=None, kinds=None):
     """执行大模型标注流程 v2，返回 manifest（含 tracks / dictionary / review / feedback）。
 
     对所有传入 images 做“每帧一次找框”；调用方决定最终写哪些帧。
     cache 是 ProjectStore（用 inv_cache_* 做找框/仲裁缓存），可为 None。
+    kinds 为本项目品类词表（默认预设）；词表未覆盖的类自动提案新词并收录（有 cache/pid 时落库）。
     """
+    kinds = list(kinds) if kinds else list(ONTOLOGY_KIND_PRESETS)
     images = [Path(p) for p in images]
     if not images:
         return {"names": list(existing_classes or []), "desc": {}, "meta": {}, "aliases": {},
                 "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [],
                 "stats": {}, "feedback": {}, "keyframes": [],
-                "hierarchy": build_hierarchy(existing_classes or [], existing_meta or {})}
+                "kinds": kinds, "kinds_new": [],
+                "hierarchy": build_hierarchy(existing_classes or [], existing_meta or {}, kinds)}
     if progress is not None:
         progress.clear()
         progress.update({"stage": "detect", "label": "找框", "done": 0, "total": len(images)})
@@ -1495,15 +1519,18 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                     continue
     candidates = []
     describes = {}
+    describe_prompt = (DESCRIBE_PROMPT
+                       + "\n本项目当前品类词表（kind 优先从中选，都不属于才自判 2~4 字新词）："
+                       + "、".join(kinds))
 
     def _desc_job(i):
         ims = _view_images(all_tracks[i]["seq"], view_specs[i], img_cache)
-        r = _describe_candidate(cfg, ims)
+        r = _describe_candidate(cfg, ims, describe_prompt)
         if r.get("usable", True) and r.get("name"):
             return r
         # 多视图合判可能被个别坏视图拖成非目标：逐视图兜底，任一视图认定即采纳。
         for im in ims:
-            r1 = _describe_candidate(cfg, [im])
+            r1 = _describe_candidate(cfg, [im], describe_prompt)
             if r1.get("usable", True) and r1.get("name"):
                 r1["rescued"] = True
                 return r1
@@ -1542,7 +1569,19 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     name_set = set(class_names)
     if on_log:
         on_log("词典：%d 类（候选 %d 个）" % (len(class_names), len(candidates)))
-    onto_issues = validate_ontology(class_names, cdesc, cmeta, existing_classes or [])
+    # 词表未覆盖 → 自主判定新品类词并收录（确定性规则；有项目库时落库供后续复用）
+    new_kinds = propose_new_kinds(class_names, cmeta, kinds)
+    if new_kinds:
+        if cache is not None and pid:
+            for k in new_kinds:
+                try:
+                    cache.kind_vocab_add(pid, k)
+                except Exception:
+                    pass
+        kinds = kinds + new_kinds
+        if on_log:
+            on_log("品类词表新增：%s" % "、".join(new_kinds))
+    onto_issues = validate_ontology(class_names, cdesc, cmeta, existing_classes or [], kinds)
     if on_log and onto_issues:
         on_log("本体校验：%d 个新增类有问题，记复核（不自动改名）" % len(onto_issues))
 
@@ -1828,7 +1867,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             "aliases": alias_map, "dictionary": final_defs, "refs": refs,
             "frames": frames, "tracks": tracks_out, "review": review, "stats": stats,
             "feedback": feedback, "v2": True, "keyframes": [],
-            "hierarchy": build_hierarchy(class_names, meta_out)}
+            "kinds": kinds, "kinds_new": new_kinds,
+            "hierarchy": build_hierarchy(class_names, meta_out, kinds)}
 
 
 class _Cancelled(Exception):

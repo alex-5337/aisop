@@ -1020,6 +1020,16 @@ class TestNormalizeKind(unittest.TestCase):
     def test_unmatched_goes_other(self):
         self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架"), "其他")
 
+    def test_custom_vocab_exact_and_suffix(self):
+        kinds = ("伞架", "容器", "其他")
+        self.assertEqual(llm_v2.normalize_kind("伞架", "任意", kinds), "伞架")
+        self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架", kinds), "伞架")
+        self.assertEqual(llm_v2.normalize_kind("泡沫", "白色泡沫", kinds), "其他")
+
+    def test_synonym_skipped_when_target_removed(self):
+        kinds = tuple(p for p in llm_v2.ONTOLOGY_KIND_PRESETS if p != "合页")
+        self.assertEqual(llm_v2.normalize_kind("零部件", "白色塑料铰链", kinds), "其他")
+
 
 class TestBuildHierarchy(unittest.TestCase):
     def test_groups_by_normalized_preset(self):
@@ -1041,6 +1051,42 @@ class TestBuildHierarchy(unittest.TestCase):
     def test_empty_names_gives_empty_tree(self):
         h = llm_v2.build_hierarchy([], {})
         self.assertEqual(h, {"parent": {}, "groups": {}, "ungrouped": []})
+
+    def test_custom_vocab_groups_new_kind(self):
+        h = llm_v2.build_hierarchy(["塑料伞架"], {"塑料伞架": {"kind": "日用品"}},
+                                   kinds=("伞架", "其他"))
+        self.assertEqual(h["groups"], {"伞架": ["塑料伞架"]})
+        self.assertEqual(h["ungrouped"], [])
+
+
+class TestProposeNewKinds(unittest.TestCase):
+    def test_raw_kind_proposed_when_valid(self):
+        self.assertEqual(
+            llm_v2.propose_new_kinds(["塑料伞架"], {"塑料伞架": {"kind": "日用品"}}),
+            ["日用品"])
+
+    def test_name_suffix_fallback(self):
+        self.assertEqual(
+            llm_v2.propose_new_kinds(["塑料伞架"], {"塑料伞架": {"kind": "物料"}}),
+            ["伞架"])
+        self.assertEqual(llm_v2.propose_new_kinds(["塑料伞架"], {}), ["伞架"])
+
+    def test_covered_classes_not_proposed(self):
+        self.assertEqual(
+            llm_v2.propose_new_kinds(["纸箱", "白色泡沫"],
+                                     {"纸箱": {"kind": "箱"}, "白色泡沫": {"kind": "泡沫"}}),
+            [])
+
+    def test_dedupe_and_exclude_other_and_classname(self):
+        meta = {"甲伞架": {"kind": "日用品"}, "乙伞架": {"kind": "日用品"},
+                "丙": {"kind": "丙"}}
+        self.assertEqual(llm_v2.propose_new_kinds(["甲伞架", "乙伞架", "丙"], meta),
+                         ["日用品"])
+
+    def test_compound_raw_falls_to_name_suffix(self):
+        self.assertEqual(
+            llm_v2.propose_new_kinds(["塑料伞架"], {"塑料伞架": {"kind": "日用/杂货"}}),
+            ["伞架"])
 
 
 class TestValidateOntology(unittest.TestCase):
@@ -1070,7 +1116,13 @@ class TestValidateOntology(unittest.TestCase):
         by = {d["name"]: d["issues"] for d in issues}
         self.assertTrue(any("上位品类词" in i for i in by["新类甲"]))
         self.assertTrue(any("上位抽象" in i for i in by["新类乙"]))
-        self.assertTrue(any("预设品类词表" in i for i in by["新类丙"]))
+        self.assertTrue(any("品类词表" in i for i in by["新类丙"]))
+
+    def test_custom_vocab_accepts_new_kind(self):
+        issues = llm_v2.validate_ontology(
+            ["塑料伞架"], {}, {"塑料伞架": {"kind": "伞架"}},
+            baseline=[], kinds=("伞架", "其他"))
+        self.assertEqual(issues, [])
 
     def test_label_carrier_must_name_by_content(self):
         issues = llm_v2.validate_ontology(
