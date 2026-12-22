@@ -3279,10 +3279,14 @@ class App:
         cache = getattr(self, "_sample_cache", None)
         if cache is None:
             cache = self._sample_cache = {}
-        key = (name, id(self.ai_manifest), id(self.images), cnt, limit)
+        key = (name, id(self.ai_manifest), id(self.images), cnt, limit,
+               getattr(self, "_ref_hidden_epoch", 0), str(self.project_root or ""))
         if cache.get("_key") == key:
             return cache["_samples"]
         samples = self._collect_material_samples(name, limit)
+        hidden = set(self._hidden_refs(name))
+        if hidden:
+            samples = [s for s in samples if self._sample_key(s) not in hidden]
         cache.clear()
         cache["_key"] = key
         cache["_samples"] = samples
@@ -3324,7 +3328,8 @@ class App:
                     bx = v.get("box")
                     if bx and len(bx) >= 4 and name in self.classes:
                         box = [self.classes.index(name)] + [float(x) for x in bx[:4]]
-                out.append({"img": img_idx, "box": box, "crop": crop})
+                out.append({"img": img_idx, "box": box, "crop": crop,
+                            "path": str(cp)})
         if out:
             return self._even_sample(out, limit) if limit else out
         if name not in self.classes:
@@ -3346,6 +3351,7 @@ class App:
                 try:
                     with Image.open(refp) as src:
                         out.append({"img": None, "box": None,
+                                    "ref": Path(refp).name,
                                     "crop": src.convert("RGB")})
                 except Exception:
                     pass
@@ -3419,8 +3425,86 @@ class App:
         cache[key] = ph
         return ph
 
+    def _sample_key(self, sample):
+        """示意图样本的稳定标识（用于隐藏记录；不含会随拖拽重排变化的物料索引）"""
+        if sample.get("path"):
+            return "C|" + str(sample["path"]).replace("\\", "/").lower()
+        if sample.get("img") is not None and sample.get("box"):
+            try:
+                nm = self._img_display_name(self.images[sample["img"]])
+            except Exception:
+                nm = f"#{sample['img']}"
+            b = sample["box"]
+            return "L|" + str(nm).replace("\\", "/").lower() + "|" + ",".join(
+                f"{float(v):.4f}" for v in b[1:5])
+        if sample.get("ref"):
+            return "R|" + str(sample["ref"]).lower()
+        return ""
+
+    def _hidden_refs(self, name=None):
+        """读取项目内“已从示意图移除”的隐藏记录（sample_hidden.json，按物料名分组）。"""
+        root = str(self.project_root or "")
+        cache = getattr(self, "_hidden_ref_cache", None)
+        if cache is None or cache.get("root") != root:
+            data = {}
+            if root:
+                p = Path(root) / "sample_hidden.json"
+                if p.is_file():
+                    try:
+                        obj = json.loads(p.read_text("utf-8"))
+                        if isinstance(obj, dict):
+                            data = {str(k): [str(x) for x in v]
+                                    for k, v in obj.items() if isinstance(v, list)}
+                    except Exception:
+                        data = {}
+            cache = self._hidden_ref_cache = {"root": root, "data": data}
+        data = cache["data"]
+        return data if name is None else data.get(str(name), [])
+
+    def _save_hidden_refs(self):
+        root = str(self.project_root or "")
+        if not root:
+            return
+        try:
+            (Path(root) / "sample_hidden.json").write_text(
+                json.dumps(self._hidden_refs(), ensure_ascii=False, indent=1),
+                encoding="utf-8")
+        except Exception as e:
+            self.log(f"示意图移除记录保存失败：{e}")
+
+    def _hide_ref_sample(self, name, sample):
+        """把某张示意图加入隐藏记录（只从示意图移除，不删标注框/原图/裁剪存档）。"""
+        key = self._sample_key(sample)
+        if not key:
+            return False
+        data = self._hidden_refs()
+        cur = data.setdefault(str(name), [])
+        if key not in cur:
+            cur.append(key)
+        self._ref_hidden_epoch = getattr(self, "_ref_hidden_epoch", 0) + 1
+        self._save_hidden_refs()
+        return True
+
+    def _delete_ref_sample(self, sample):
+        """物料面板轮播：移除当前示意图，重建轮播并停在原位置（删最后一张则停新末位）。"""
+        sel = self._tree_sel_indices()
+        idx = sel[0] if sel else self.sel_class
+        if not (0 <= idx < len(self.classes)):
+            return False
+        name = self.classes[idx]
+        ctl = getattr(self, "_ref_ctl", None)
+        pos = ctl["state"]["i"] if ctl else 0
+        if not self._hide_ref_sample(name, sample):
+            return False
+        self._refresh_class_ref()
+        ctl2 = getattr(self, "_ref_ctl", None)
+        if ctl2 is not None and ctl2["samples"]:
+            ctl2["show"](min(pos, len(ctl2["samples"]) - 1))
+        self.log(f"已从示意图移除「{name}」的一张示例（标注框与原图未动）")
+        return True
+
     def _build_ref_carousel(self, parent, samples, cw, ch, on_open=None,
-                            anchor="w", tip=None, autoplay=True):
+                            anchor="w", tip=None, autoplay=True, on_delete=None):
         """圆角单元格 + 圆形翻页按钮 + 居中计数的示意图轮播（Canvas 绘制）。
         返回控制字典 {canvas, state, show, step, cancel, samples}；首张加载失败返回 None。"""
         px = self._px
@@ -3500,6 +3584,45 @@ class App:
 
             arrow("left", px(11) + asz // 2, -1)
             arrow("right", cw - px(11) - asz // 2, 1)
+
+        if on_delete is not None and n >= 1:
+            ds = px(19) if cw < px(180) else px(22)
+            d_cx = cw - px(6) - ds // 2
+            d_cy = px(6) + ds // 2
+            pal = THEMES.get(_CURRENT_THEME, THEME_DARK)
+
+            def dhover(on, _e=None):
+                try:
+                    if on:
+                        cv.itemconfigure("refdel_bg", fill="#e5484d", outline="#e5484d")
+                        cv.itemconfigure("refdel_fg", fill="#ffffff")
+                        cv.configure(cursor="hand2")
+                    else:
+                        cv.itemconfigure("refdel_bg", fill=pal["DEEP"], outline=pal["BORDER"])
+                        cv.itemconfigure("refdel_fg", fill=pal["DIM"])
+                        if on_open is None:
+                            cv.configure(cursor="")
+                except tk.TclError:
+                    pass
+
+            cv.create_oval(d_cx - ds // 2, d_cy - ds // 2, d_cx + ds // 2, d_cy + ds // 2,
+                           fill=pal["DEEP"], outline=pal["BORDER"],
+                           tags=("refdel", "refdel_bg"))
+            arm = ds * 0.22
+            lw = max(1, int(round(px(1.6))))
+            for a, b in (((-arm, -arm), (arm, arm)), ((-arm, arm), (arm, -arm))):
+                cv.create_line(d_cx + a[0], d_cy + a[1], d_cx + b[0], d_cy + b[1],
+                               fill=pal["DIM"], width=lw, capstyle="round",
+                               tags=("refdel", "refdel_fg"))
+            cv.tag_bind("refdel", "<Enter>", lambda e: dhover(True))
+            cv.tag_bind("refdel", "<Leave>", lambda e: dhover(False))
+
+            def do_del(_e=None):
+                if samples:
+                    s = samples[state["i"]]
+                    cv.after_idle(lambda: on_delete(s))
+
+            cv.tag_bind("refdel", "<Button-1>", do_del)
 
         def cancel():
             job = state.get("job")
@@ -3581,7 +3704,8 @@ class App:
         idx = sel[0] if sel else self.sel_class
         name = self.classes[idx] if 0 <= idx < len(self.classes) else None
         samples = self._material_samples(name) if name else []
-        sig = (name, len(samples), id(self.ai_manifest), _CURRENT_THEME)
+        sig = (name, len(samples), id(self.ai_manifest), _CURRENT_THEME,
+               getattr(self, "_ref_hidden_epoch", 0))
         if getattr(self, "_ref_sig", None) == sig and getattr(self, "_ref_built", False):
             return  # 同一物料示例未变：保留轮播当前位置，不重绘不重置
         self._cancel_ref_job()
@@ -3606,7 +3730,9 @@ class App:
             return
         ctl = self._build_ref_carousel(
             box, samples, px(132), px(104), on_open=self._goto_sample, anchor="w",
-            tip="示例图轮播（从原图按标注框裁出，等比不拉伸）；点击图片跳到该原图并选中此框")
+            on_delete=self._delete_ref_sample,
+            tip="示例图轮播（从原图按标注框裁出，等比不拉伸）；左右箭头翻看，"
+                "点图跳到该原图并选中框，右上角 × 移除不适合的示意图")
         if ctl is None:
             tk.Label(box, text="示例图加载失败", bg=PANEL, fg=DIM,
                      font=FONT_S, anchor="w").pack(fill="x")
@@ -6956,36 +7082,72 @@ class App:
         win.configure(bg=PANEL)
         win.transient(self.root)
         win.resizable(False, False)
-        samples = []
-        if not is_new:
-            try:
-                samples = list(self._material_samples(name))
-            except Exception:
-                samples = []
-            if not samples and ref_path:
+        preview_wrap = tk.Frame(win, bg=PANEL)
+        preview_wrap.pack(fill="x")
+        self._mat_props_ctl = None
+
+        def build_preview(items, focus_idx=0):
+            old = getattr(self, "_mat_props_ctl", None)
+            if old is not None:
                 try:
-                    with Image.open(ref_path) as src:
-                        samples = [{"img": None, "box": None,
-                                    "crop": src.convert("RGB")}]
+                    old["cancel"]()
                 except Exception:
-                    samples = []
-        if samples:
-            top_row = tk.Frame(win, bg=PANEL)
+                    pass
+            self._mat_props_ctl = None
+            for w in preview_wrap.winfo_children():
+                w.destroy()
+            if not items:
+                if not is_new:
+                    tk.Label(preview_wrap, text="暂无示例图（该物料还没有标注框）",
+                             bg=PANEL, fg=DIM, font=FONT_S, anchor="w").pack(
+                        fill="x", padx=px(16), pady=(px(12), 0))
+                return
+            top_row = tk.Frame(preview_wrap, bg=PANEL)
             top_row.pack(fill="x", padx=px(16), pady=(px(12), 0))
             hrow = tk.Frame(top_row, bg=PANEL)
             hrow.pack(fill="x")
             tk.Frame(hrow, bg=GREEN, width=px(3), height=px(14)).pack(
                 side="left", padx=(0, px(6)))
             tk.Label(hrow, text="示意图", bg=PANEL, fg=TEXT, font=FONT_B).pack(side="left")
-            tk.Label(hrow, text=f" · {name}（{len(samples)} 张）", bg=PANEL, fg=DIM,
+            tk.Label(hrow, text=f" · {name}（{len(items)} 张）", bg=PANEL, fg=DIM,
                      font=FONT_S).pack(side="left")
-            tk.Label(hrow, text="轮播 · 原图按标注框裁出，等比不拉伸", bg=PANEL, fg=MUTED,
-                     font=FONT_S).pack(side="right")
+            tk.Label(hrow, text="轮播 · 原图按标注框裁出，等比不拉伸 · 右上角 × 移除",
+                     bg=PANEL, fg=MUTED, font=FONT_S).pack(side="right")
             holder = tk.Frame(top_row, bg=PANEL)
             holder.pack(fill="x", pady=(px(6), 0))
-            self._mat_props_ctl = self._build_ref_carousel(
-                holder, samples, px(240), px(160), on_open=None, anchor="center",
-                tip="示意图轮播（从原图按标注框裁出，等比不拉伸）；可点左右箭头翻看或自动轮播")
+
+            def on_del(sample):
+                ctl0 = getattr(self, "_mat_props_ctl", None)
+                cur = ctl0["state"]["i"] if ctl0 else 0
+                if not self._hide_ref_sample(name, sample):
+                    return
+                rest = self._material_samples(name)
+                build_preview(rest, min(cur, max(0, len(rest) - 1)))
+
+            ctl = self._build_ref_carousel(
+                holder, items, px(240), px(160), on_open=None, anchor="center",
+                on_delete=on_del,
+                tip="示意图轮播（从原图按标注框裁出，等比不拉伸）；左右箭头翻看，"
+                    "右上角 × 移除不适合的示意图")
+            self._mat_props_ctl = ctl
+            if ctl is not None and focus_idx > 0:
+                ctl["show"](focus_idx)
+
+        if not is_new:
+            init_items = []
+            try:
+                init_items = list(self._material_samples(name))
+            except Exception:
+                init_items = []
+            if not init_items and ref_path:
+                try:
+                    with Image.open(ref_path) as src:
+                        init_items = [{"img": None, "box": None,
+                                       "ref": Path(ref_path).name,
+                                       "crop": src.convert("RGB")}]
+                except Exception:
+                    init_items = []
+            build_preview(init_items, 0)
         body = tk.Frame(win, bg=PANEL)
         body.pack(fill="both", expand=True, padx=px(16), pady=px(14))
         body.columnconfigure(1, weight=1)
