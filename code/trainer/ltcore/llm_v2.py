@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw
 
 from . import llm as _llm
 from .config import (MAX_WORKERS, ONTOLOGY_FIELDS, ONTOLOGY_GUIDE,
-                     ONTOLOGY_KIND_PRESETS)
+                     ONTOLOGY_KIND_PRESETS, ONTOLOGY_KIND_SYNONYMS)
 from .paths import safe_dir_name
 from .keyframes import split_images_by_source
 from .llm import (_ahash, _crop_rect, _crop_sharpness, _hash_dist, _iou,
@@ -1205,6 +1205,9 @@ def normalize_kind(raw, name=""):
     r = str(raw or "").strip()
     if r in ONTOLOGY_KIND_PRESETS:
         return r
+    for syn, tgt in ONTOLOGY_KIND_SYNONYMS.items():
+        if name.endswith(syn) or syn in r:
+            return tgt
     ordered = sorted((p for p in ONTOLOGY_KIND_PRESETS if p != "其他"),
                      key=len, reverse=True)
     for p in ordered:

@@ -1014,6 +1014,9 @@ class TestNormalizeKind(unittest.TestCase):
     def test_missing_raw_uses_name_suffix(self):
         self.assertEqual(llm_v2.normalize_kind("", "纸箱"), "箱")
 
+    def test_synonym_maps_to_preset(self):
+        self.assertEqual(llm_v2.normalize_kind("零部件", "白色塑料铰链"), "合页")
+
     def test_unmatched_goes_other(self):
         self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架"), "其他")
 
