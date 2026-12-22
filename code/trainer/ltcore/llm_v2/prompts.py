@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from ..config import ONTOLOGY_GUIDE
+from ..config import ONTOLOGY_GUIDE, effective_kind_vocab
 
 V2_SYSTEM = "你是严谨的视觉标注引擎，只输出合法 JSON，不要解释或 Markdown。"
 
@@ -39,8 +39,10 @@ DETECT_PROMPT = (
     "7. 严禁框整箱内部、整张桌面、整面墙或整块设备屏幕等大范围场景；单个目标框面积一般不要超过画面的 40%。\n"
     "8. 同一物理对象只输出一个框：不得把同一台显示器/同一根线缆/同一个纸包的不同局部拆成多个框，"
     "也不得把大框和它内部的小框同时报成两个目标。\n"
-    "9. 每个目标同时初判本体本质属性 meta（跨照片稳定的固有属性，各≤20字，看不清留空不猜）：\n"
-    "   kind 品类（上位品类词）、material 材质（种类+质感）、form 形态（几何+比例+厚薄+轮廓）、"
+    "9. 每个目标同时初判本体本质属性 meta（跨照片稳定的固有属性，各≤20字，看不清可留空不猜，但 kind 必填）：\n"
+    "   kind 品类（必填；绝不能留空，绝不能写“其他”“未知”“未分类”，也不得写“物料”“物体”“物品”这类空词）："
+    "从项目品类词表选最贴切的上位品类词；词表都不属于时给出一个 2~4 字的具体中文新品类词（如“支架”“纸包”“散热鳍片”）；"
+    "material 材质（种类+质感）、form 形态（几何+比例+厚薄+轮廓）、"
     "structure 结构（部件/开合/连接/封装；标签类写承载内容）、function 用途（作用+对象）。\n"
     "   颜色/绝对大小/方位/姿态/数量/遮挡/光照等偶然属性不得写入 meta。\n"
     "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\","
@@ -53,8 +55,10 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
     """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）
     与本项目品类词表（供 meta.kind 初判选词）。"""
     base = DETECT_PROMPT
-    if kinds:
-        base += "\nmeta.kind 品类词优先从本项目词表选：" + "、".join(kinds) + "。"
+    vocab = effective_kind_vocab(kinds)
+    if vocab:
+        base += ("\nmeta.kind 品类必须从以下词表选最贴切的一个（绝不能留空，绝不能写“其他”“未知”“未分类”）："
+                 + "、".join(vocab) + "；若词表确实都不属于，给出一个 2~4 字的具体中文新品类词（系统会收录）。")
     names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
     if not names:
         return base
@@ -84,7 +88,8 @@ DETECT_MISS_PROMPT = (
     "已框过的物体及其局部（例如已有显示器框时其边框/底座/表面线缆）不要以任何理由重复输出；"
     "不要框整箱内部、整块背景或大范围桌面。\n"
     "box 用 0~1000 归一化整数坐标 [x1,y1,x2,y2]（相对原图）。\n"
-    "每个目标同时初判本质属性 meta（kind/material/form/structure/function，各≤20字，看不清留空，"
+    "每个目标同时初判本质属性 meta（kind/material/form/structure/function，各≤20字，看不清可留空，"
+    "但 kind 必填，绝不能写“其他”“未知”“未分类”或留空；kind 从项目品类词表选，或给出 2~4 字具体新品类词；"
     "不写颜色/大小/方位等偶然属性），不要命名。\n"
     "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\","
     "\"meta\":{\"kind\":\"\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"}}]}；"
@@ -172,9 +177,88 @@ GAP_CHECK_PROMPT = (
 )
 
 
+# 找框结果中 kind 缺失/写成“其他”等兜底词时的定向修复提示词
+KIND_REPAIR_PROMPT = (
+    "你是物料品类判定员。下面每个待定项的裁剪图按顺序给出（第1张图对应第1项，以此类推），"
+    "这些目标在找框阶段的 kind 缺失或写成了兜底词（如“其他”“未知”“未分类”），需要你重新判定品类。\n"
+    "要求：\n"
+    "1. 每一项都必须给出一个具体品类词 kind，绝不能留空，绝不能写“其他”“未知”“未分类”，"
+    "不得用“物料”“物体”“物品”“目标”“组件”这类空泛词，不得含颜色/方位/大小。\n"
+    "2. 优先从下面的品类词表选最贴切的上位品类词；词表都没有合适词时，给出一个 2~4 字的具体中文新品类词"
+    "（如“支架”“纸包”“纸板”“散热鳍片”，系统会收录）。\n"
+    "3. 按本质属性（材质、形态、结构、用途）判断，参考每项初判属性摘要与裁剪图。\n"
+    "品类词表：{vocab}\n"
+    "{items}\n"
+    "只输出 JSON：{\"kinds\":[\"品类1\",\"品类2\",...]}，数量必须与待定项数量一致。"
+)
+
+
+def build_kind_repair_prompt(kinds, items_meta=None):
+    vocab = "、".join(effective_kind_vocab(kinds))
+    items_meta = list(items_meta or [])
+    lines = ["待定项（共%d项）：" % len(items_meta)]
+    for i, mt in enumerate(items_meta, 1):
+        mt = mt or {}
+        parts = [("%s=%s" % (k, mt.get(k))) for k in ("material", "form", "structure", "function")
+                 if str(mt.get(k) or "").strip()]
+        lines.append("%d. 初判属性：%s" % (i, "；".join(parts) if parts else "无"))
+    return (KIND_REPAIR_PROMPT.replace("{vocab}", vocab)
+            .replace("{items}", "\n".join(lines)))
+
+
+# 同一品类内：按属性 + 图片把候选组归并/划分为规范物料类别
+KIND_MERGE_PROMPT = (
+    "下面第 1~{nr} 张裁剪图分别对应同一品类「{kind}」的 {nr} 个候选实例组（第 i 张图 = 组 i），"
+    "每组候选由属性与图片聚类得到，并附样本数与属性摘要：\n{candidates}\n{extra}"
+    "请根据本质属性（material/form/structure/function）和图片外观，把这些候选组合并/划分为本项目的规范物料类别。\n"
+    "规则：\n"
+    "1. 同一类看本质属性一致且外观一致；颜色、画面位置、数量、姿态、遮挡、光照、表面胶带缠绕方式、"
+    "印刷字母/数字/二维码/标签文字、可拆卸配件等偶然或附属差异不能作为拆分依据；"
+    "但形态比例/厚薄/轮廓/结构部件/材质软硬等本质属性明显不同的必须拆成不同类别，不能为凑数硬合并"
+    "（同一品类下允许有多个类别，如形态明显不同的纸包、单根线缆与线缆束）。\n"
+    "2. 每个候选组必须且只能归入一个类别（groups 列出组编号）；每个类别至少包含一个组；"
+    "不要输出没有分到组的类别。\n"
+    "3. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词/类别词]，保留品类词；"
+    "不得含颜色词、方位/大小词、字母/数字标识、二维码/标签文字、胶带缠绕等偶发词；"
+    "不得用“物料”“物体”“物品”等空词；不得生成“……内物品”“……组合”“……场景”等多物体复合类名；"
+    "标签/贴纸类必须按承载内容命名（叉号标签、字母标签、文字标签、数字标签、条码标签、二维码标签、图案标签等）。\n"
+    "4. 每个类别给出 desc（一句话补充）、meta（必须填全 kind/material/form/structure/function，"
+    "其中 kind 必须是「{kind}」）、aliases（该类别其他叫法）。\n"
+    "5. 不要新增没有候选组支撑的类别；同一类别尽量沿用本项目已有规范名。\n"
+    "只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"desc\":\"...\","
+    "\"meta\":{\"kind\":\"{kind}\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
+    "\"groups\":[1,2],\"aliases\":[\"别名\"]}]}"
+)
+
+
+def build_kind_merge_prompt(kind, candidate_lines, existing_names=None,
+                            existing_desc=None, auto_add=True):
+    cands = "\n".join(candidate_lines)
+    names = [str(x).strip() for x in (existing_names or []) if str(x).strip()]
+    if names:
+        desc = existing_desc or {}
+        listing = []
+        for n in names:
+            d = str(desc.get(n, "") or "").strip().replace("\n", " ")[:120]
+            listing.append("- " + n + ("：" + d if d else ""))
+        if auto_add:
+            extra = ("\n本项目已有类别（仅作命名参考，可按本质规则合并/改名/忽略）：\n"
+                     + "\n".join(listing) + "\n")
+        else:
+            extra = ("\n本项目只允许使用以下已有类别：name 必须逐字取自以下清单，"
+                     "可把多个候选组归入同一已有类别，不得新增类别名：\n"
+                     + "\n".join(listing) + "\n")
+    else:
+        extra = ""
+    return (KIND_MERGE_PROMPT.replace("{nr}", str(len(candidate_lines)))
+            .replace("{kind}", str(kind)).replace("{candidates}", cands)
+            .replace("{extra}", extra))
+
+
 def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
-    raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, DESCRIBE_PROMPT, LEXICON_PROMPT,
+    raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
+                      KIND_MERGE_PROMPT, DESCRIBE_PROMPT, LEXICON_PROMPT,
                       CLASSIFY_PROMPT, CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
                       str((cfg or {}).get("model", ""))])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]

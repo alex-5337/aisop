@@ -29,8 +29,8 @@ class TestPurgeMaterialArtifacts(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.store = ProjectStore(self.db)
         self.store.register("p1")
-        self.store.save_materials("p1", [("猫", "", {"kind": "其他"}),
-                                         ("狗", "", {"kind": "其他"})])
+        self.store.save_materials("p1", [("猫", "", {"kind": "盒"}),
+                                         ("狗", "", {"kind": "盒"})])
         for name in ("c1.jpg", "c2.jpg", "orphan.jpg"):
             (self.root / "crops" / name).write_bytes(b"x")
         for name in ("猫.jpg", "狗.jpg", "旧类.jpg"):
@@ -41,7 +41,7 @@ class TestPurgeMaterialArtifacts(unittest.TestCase):
         self.state = {
             "v2": True, "names": ["猫", "狗"],
             "desc": {"猫": "x", "狗": "y"},
-            "meta": {"猫": {"kind": "其他"}, "狗": {"kind": "其他"}},
+            "meta": {"猫": {"kind": "盒"}, "狗": {"kind": "盒"}},
             "aliases": {"猫": "猫", "狗": "狗"},
             "refs": {"猫": "material_refs\\猫.jpg", "狗": "material_refs\\狗.jpg"},
             "dictionary": [{"name": "猫"}, {"name": "狗"}],
@@ -59,7 +59,7 @@ class TestPurgeMaterialArtifacts(unittest.TestCase):
                 {"track_id": None, "kind": "failed_frame", "frame": "a.jpg", "views": []},
             ],
             "stats": {"classes": 2, "tracks": 2, "review": 4},
-            "kinds": ["其他"], "kinds_new": [], "hierarchy": {},
+            "kinds": ["盒"], "kinds_new": [], "hierarchy": {},
         }
         self.store.set_app_state("v2_state_p1", json.dumps(self.state, ensure_ascii=False))
         self.store.set_app_state("v2_sig_p1", "sig")

@@ -3,6 +3,7 @@
 这些值不依赖 Tk/UI，供核心层与界面层共同引用。
 """
 import json
+import re as _re
 
 IMG_EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 IMG_PATTERNS = " ".join("*" + e for e in sorted(IMG_EXTS))
@@ -69,20 +70,65 @@ def normalize_track_cfg(raw):
 # - 本体关系：同物异名=同一概念（别名→规范名）；整体与部分/容纳物=不同物料，必须分开；
 #   本质属性任一明确不同即为不同物料，不得合并。
 ONTOLOGY_FIELDS = ("kind", "material", "form", "structure", "function")
-# 预设品类词表（is-a 层级父节点闭集）：多种类词在前供子串归一优先匹配；"其他" 为兜底桶
+# 预设品类词表（is-a 层级父节点闭集）：多种类词在前供子串归一优先匹配；不含兜底桶「其他」
 ONTOLOGY_KIND_PRESETS = ("泡沫", "护角", "衬垫", "标签", "线缆", "支架", "配件", "设备", "工具",
                          "合页", "卡扣", "密封条", "凳", "环", "座",
-                         "盒", "箱", "袋", "包", "板", "片", "杆", "管", "其他")
-# 同义品类词 → 预设词（确定性归一用，如铰链=合页）
+                         "盒", "箱", "袋", "包", "板", "片", "杆", "管")
+# 同义品类词 → 预设/项目词（确定性归一用，如铰链=合页）
 ONTOLOGY_KIND_SYNONYMS = {"铰链": "合页", "珍珠棉": "泡沫", "内衬": "衬垫",
-                          "显示器": "设备", "显示屏": "设备", "端子": "配件", "连接器": "配件"}
+                          "显示器": "设备", "显示屏": "设备", "端子": "配件", "连接器": "配件",
+                          "散热片": "散热鳍片", "散热器": "散热鳍片",
+                          "连接线": "线缆", "电源线": "线缆", "数据线": "线缆",
+                          "导线": "线缆", "信号线": "线缆", "线材": "线缆",
+                          "塑料件": "配件", "五金件": "配件", "零部件": "配件"}
+# 品类词硬禁区：AI 与人工都不能把 kind 填成这些词或留空
+KIND_INVALID_WORDS = frozenset({
+    "", "其他", "其它", "其他类", "其它类", "未知", "未知类", "未分类", "未识别", "无", "无品类",
+    "unknown", "other", "none", "null", "n/a", "-",
+})
+KIND_GENERIC_WORDS = frozenset({
+    "物料", "物体", "物品", "目标", "东西", "实体", "产品", "物件", "组件",
+    "包装物", "包装辅材", "包装材料", "包装件",
+})
+_KIND_COLOR_CHARS = tuple("红橙黄绿青蓝紫白黑灰棕褐粉")
+_KIND_WORD_RE = _re.compile(r"^[\u4e00-\u9fff]{2,4}$")
+
+
+def is_invalid_kind(word):
+    w = str(word or "").strip().lower()
+    return (not w) or w in KIND_INVALID_WORDS or w in KIND_GENERIC_WORDS
+
+
+def is_valid_new_kind(word):
+    """AI/人工提出的新品类词是否可用：2~4 个汉字、具体、不含颜色/方位/含糊词。"""
+    w = str(word or "").strip()
+    if not _KIND_WORD_RE.match(w):
+        return False
+    if is_invalid_kind(w):
+        return False
+    if any(c in w for c in _KIND_COLOR_CHARS):
+        return False
+    if w.endswith(("状", "形", "的")):
+        return False
+    return True
+
+
+def effective_kind_vocab(kinds=None):
+    """当前可用品类全词表 = 预设词（无「其他」）+ 项目词表（过滤非法词），保序去重。"""
+    out = []
+    for k in list(ONTOLOGY_KIND_PRESETS) + list(kinds or []):
+        k = str(k or "").strip()
+        if k and not is_invalid_kind(k) and k not in out:
+            out.append(k)
+    return out
 ONTOLOGY_GUIDE = (
     "物料元数据按本体论定义，分本质属性与偶然属性：\n"
     "【本质属性】（决定“是什么类”，跨照片、跨视角稳定，用于命名与同类判定；"
     "每项都要写具体细节，不能只写笼统单字，细节越充分越能区分相近物料）\n"
     "- kind 品类：优先从预设品类词表选（" + "、".join(ONTOLOGY_KIND_PRESETS) + "）；"
     "都不属于时自行判定一个 2~4 字的通用上位品类词（系统会收录进本项目词表），"
-    "不要用“物料”“物体”“物品”这类空词，不要自创复合词，不要与类名相同）；\n"
+    "绝不能用“其他”“未知”“未分类”或留空，不要用“物料”“物体”“物品”这类空词，"
+    "不要自创复合词，不要与类名相同）；\n"
     "- material 材质：材质种类 + 质感细节（如“厚纸板”“薄纸”“瓦楞纸”“硬塑料”“软塑料”“发泡材”"
     "“金属”“布料”；可补充表面纹理/软硬/透明程度/表面处理等固有质感）；\n"
     "- form 形态：几何形态 + 比例与轮廓细节：形状、长宽比或高宽比（如约 1:1、2:1、3:1，估测即可）、"

@@ -7,7 +7,9 @@ import json
 import time
 import tkinter as tk
 from PIL import Image
-from ltcore.llm_v2 import build_hierarchy, normalize_kind
+from ltcore.config import ONTOLOGY_KIND_PRESETS
+from ltcore.llm_v2 import (build_hierarchy, effective_kind_vocab, is_invalid_kind,
+                           is_valid_new_kind, normalize_kind)
 from ltcore.media import MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS, read_material_entries, write_classes, write_data_yaml, write_material_template
 from ltcore.paths import safe_dir_name
 from pathlib import Path
@@ -34,13 +36,14 @@ class MaterialMixin:
         for i, c in enumerate(self.classes):
             k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, kinds)
             groups.setdefault(k, []).append(i)
-        order = sorted(k for k in groups if k != "其他")
-        if "其他" in groups:
-            order.append("其他")
+        order = sorted(k for k in groups if k)
+        if "" in groups:
+            order.append("")  # 未分类（待判定）只作展示分组，不写入 kind
         tree.tag_configure("kindnode", foreground=theme.DIM)
         for k in order:
             idxs = groups[k]
-            kid = tree.insert("", "end", iid=f"kind:{k}", text=f"{k}（{len(idxs)}）",
+            label = f"{k}（{len(idxs)}）" if k else f"未分类（待判定）（{len(idxs)}）"
+            kid = tree.insert("", "end", iid=f"kind:{k}", text=label,
                               open=open_state.get(f"kind:{k}", True), tags=("kindnode",))
             for i in idxs:
                 n = self.counts[i] if i < len(self.counts) else 0
@@ -58,16 +61,19 @@ class MaterialMixin:
         self._refresh_class_ref()
 
     def _prune_unused_kinds(self):
-        """物料删除/合并后，清理品类词表里已无物料使用的词（「其他」保留）。"""
+        """物料删除/合并后，清理品类词表里已无物料使用的词（不再保留「其他」兜底桶）。"""
         pid = self._project_id()
         if not pid:
             return []
         try:
             words = self.project_store.kind_vocab(pid)
-            used = {"其他"}
+            used = set()
             for c in self.classes:
                 k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, words)
-                used.add(k)
+                if k:
+                    used.add(k)
+            if not used:
+                return []  # 全部未分类时不动词表，避免把项目词表清空
             gone = self.project_store.kind_vocab_prune(pid, used)
             if gone:
                 self.log(f"品类词表清理（无物料使用）：{'、'.join(gone)}")
@@ -224,19 +230,23 @@ class MaterialMixin:
         return refs
 
     def _remember_kind(self, word):
-        """属性窗里输入的品类词若不在项目词表，自动并入词表（成为独立分组）；返回原词。"""
+        """属性窗里输入的品类词若不在项目词表，自动并入词表（成为独立分组）。
+        非法品类（空 / 其他 / 未知 / 未分类 / 空泛词）拒绝写入并返回空串。"""
         w = (word or "").strip()
-        if not w or w == "其他":
-            return w
+        if not w or is_invalid_kind(w):
+            return ""
         pid = self._project_id()
         if not pid:
-            return w
+            return w if (w in ONTOLOGY_KIND_PRESETS or is_valid_new_kind(w)) else ""
         try:
-            if w not in self.project_store.kind_vocab(pid) and \
-                    self.project_store.kind_vocab_add(pid, w):
+            vocab = self.project_store.kind_vocab(pid)
+            if w not in vocab:
+                if not self.project_store.kind_vocab_add(pid, w):
+                    return ""
                 self.log(f"品类词表新增：{w}")
         except Exception as e:
             self.log(f"品类词表写入失败：{e}")
+            return ""
         return w
 
     def add_class(self):
@@ -343,6 +353,8 @@ class MaterialMixin:
         if not target or target == iid:
             return "break"
         if target.startswith("kind:"):
+            if target == "kind:":
+                return "break"  # 不能拖入「未分类（待判定）」；请拖到具体品类
             if target != tree.parent(iid):
                 tree.move(iid, target, "end")
                 d["moved"] = True
@@ -379,6 +391,8 @@ class MaterialMixin:
         rekind = []
         for kid in tree.get_children():
             word = kid.split(":", 1)[1]
+            if not word:
+                continue
             for c in tree.get_children(kid):
                 idx = int(c)
                 name = self.classes[idx]
@@ -683,6 +697,24 @@ class MaterialMixin:
                 name_ent.focus_set()
                 return
             m = {k: v.get().strip() for k, v in meta_vars.items() if v.get().strip()}
+            kind_val = m.get("kind", "").strip()
+            vocab = list(kind_words) if pid else list(ONTOLOGY_KIND_PRESETS)
+            if (is_invalid_kind(kind_val)
+                    or (kind_val not in vocab and kind_val not in ONTOLOGY_KIND_PRESETS
+                        and not is_valid_new_kind(kind_val))):
+                messagebox.showwarning(
+                    "品类无效",
+                    "品类必须填写具体品类词（2~4 字，不能为空，不能是“其他/未知/未分类”）。",
+                    parent=win)
+                if "kind" in meta_vars:
+                    combo = None
+                    for ch in body.winfo_children():
+                        if isinstance(ch, DarkCombo):
+                            combo = ch
+                            break
+                    if combo is not None:
+                        combo.focus_set()
+                return
             result["val"] = (nm, desc_var.get().strip(), m)
             win.destroy()
 

@@ -36,6 +36,7 @@ _PACK_MODIFIERS = ("胶带封装", "胶带封口", "胶带捆扎", "胶带缠绕
                    "牛皮纸胶带", "牛皮纸包装", "牛皮纸", "条纹")
 _MARKER_RE = re.compile(r"带[A-Za-z0-9](?:型)?(?:标识|标)")
 _LETTER_LABEL_RE = re.compile(r"(?:带)?字母标识")
+_QR_PREFIX_RE = re.compile(r"^(?:带)?二维码(?:标签)?")
 _COMPOUND_RE = re.compile(r"(?:内物品|内含物|内部物品|箱内物品|组合场景)")
 
 
@@ -139,6 +140,9 @@ def canonical_class_name(name):
     n = _MARKER_RE.sub("", n)
     n = _LETTER_LABEL_RE.sub("", n)
     n = n.replace("带二维码标签", "").replace("带标签", "")
+    m = _QR_PREFIX_RE.match(n)
+    if m and len(n) - m.end() >= 2:
+        n = n[m.end():]
     for c in _ACCIDENTAL_COLORS:
         if n.startswith(c) and len(n) > len(c) + 1:
             idx = len(c) + (1 if n[len(c):len(c) + 1] == "色" else 0)

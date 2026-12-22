@@ -10,7 +10,8 @@ import tkinter as tk
 from PIL import Image, ImageTk
 from ltcore.config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import _crop_rect, _padded_rect, annotate_batch, build_manifest, detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature
-from ltcore.llm_v2 import annotate_v2, normalize_kind, pipeline_signature_v2
+from ltcore.llm_v2 import (annotate_v2, is_invalid_kind, is_valid_new_kind,
+                           normalize_kind, pipeline_signature_v2)
 from ltcore.media import img_display_name, write_label_file
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -904,9 +905,9 @@ class AiMixin:
             self.log("所有图片都已标注，没有需要批量标注的图片")
             return
         if auto_add:
-            mode_desc = "新流程：全帧找框 → 轨迹一致性 → 词典 → 逐轨迹定类（自动扩展词典）"
+            mode_desc = "新流程：全帧找框（含品类与属性）→ 按品类合并（属性+图片）→ 生成规范类别"
         else:
-            mode_desc = f"新流程：按现有词典（{len(self.classes)} 类）定类，不新增类别"
+            mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 类）归入，不新增类别"
         if not messagebox.askyesno(
                 "批量 AI 标注（新流程）",
                 f"将对 {len(targets)} 张未标注图片用新流程自动标注"
@@ -1322,15 +1323,22 @@ class AiMixin:
             if changed:
                 self.save_classes(silent=True)
 
-        def check_len(w):
-            if not 2 <= len(w) <= 4:
-                messagebox.showwarning("品类维护", "品类词须为 2~4 字。", parent=win)
+        def check_word(w, allow_existing=True):
+            if not w:
+                return False
+            if allow_existing and w in vocab():
+                return True
+            if is_invalid_kind(w) or not is_valid_new_kind(w):
+                messagebox.showwarning(
+                    "品类维护",
+                    "品类词须为 2~4 字具体中文词，不能为空，也不能是“其他/未知/未分类”。",
+                    parent=win)
                 return False
             return True
 
         def add():
-            w = ask("新增品类", "品类词（2~4 字通用上位词）：")
-            if not w or not check_len(w):
+            w = ask("新增品类", "品类词（2~4 字具体上位词，不含「其他」）：")
+            if not w or not check_word(w):
                 return
             if self.project_store.kind_vocab_add(pid, w):
                 self.log(f"品类词表新增：{w}")
@@ -1342,11 +1350,8 @@ class AiMixin:
                 messagebox.showinfo("改名", "请选中一个品类词。", parent=win)
                 return
             old = sel[0]
-            if old == "其他":
-                messagebox.showinfo("改名", "「其他」是兜底桶，不能改名。", parent=win)
-                return
             new = ask("品类改名", f"「{old}」改名为：", old)
-            if not new or new == old or not check_len(new):
+            if not new or new == old or not check_word(new):
                 return
             old_words = vocab()
             if self.project_store.kind_vocab_rename(pid, old, new):
@@ -1356,23 +1361,40 @@ class AiMixin:
 
         def remove():
             sel = selected()
-            if "其他" in sel:
-                messagebox.showinfo("删除", "「其他」是兜底桶不能删除，其余选中词将删除。",
-                                    parent=win)
-                sel = [w for w in sel if w != "其他"]
             if not sel:
                 return
-            n_used = sum(counts(vocab()).get(w, 0) for w in sel)
-            msg = f"删除品类词：{'、'.join(sel)}？"
-            if n_used:
-                msg += f"\n{n_used} 个在用物料将改归「其他」。"
+            cnt = counts(vocab())
+            used_sel = [w for w in sel if cnt.get(w, 0) > 0]
+            if used_sel:
+                target = ask(
+                    "删除品类",
+                    f"「{'、'.join(used_sel)}」下仍有在用物料，不能改归「其他」。\n"
+                    "请填写迁移目标品类词（2~4 字具体词）：", "")
+                if not target:
+                    return
+                if target in sel or not check_word(target, allow_existing=True):
+                    messagebox.showwarning("删除品类", "迁移目标不能是被删除的词。", parent=win)
+                    return
+                msg = (f"删除品类词：{'、'.join(sel)}？\n"
+                       f"{sum(cnt.get(w, 0) for w in used_sel)} 个在用物料将改归「{target}」。")
+            else:
+                target = None
+                msg = f"删除品类词：{'、'.join(sel)}？"
             if not messagebox.askyesno("删除品类", msg, parent=win):
                 return
             old_words = vocab()
+            removed = []
             for w in sel:
-                self.project_store.kind_vocab_remove(pid, w)
-            reassign({w: "其他" for w in sel}, old_words)
-            self.log(f"品类词表删除：{'、'.join(sel)}")
+                if w in used_sel:
+                    if self.project_store.kind_vocab_remove(pid, w, migrate_to=target):
+                        removed.append(w)
+                else:
+                    if self.project_store.kind_vocab_remove(pid, w):
+                        removed.append(w)
+            if used_sel and target:
+                reassign({w: target for w in removed if w in used_sel}, old_words)
+            if removed:
+                self.log(f"品类词表删除：{'、'.join(removed)}")
             refresh()
 
         def merge():
@@ -1381,7 +1403,7 @@ class AiMixin:
                 messagebox.showinfo("合并", "请选中要合并的品类词（可多选）。", parent=win)
                 return
             target = ask("合并品类", f"将「{'、'.join(sel)}」合并到哪个品类词？", sel[0])
-            if not target or not check_len(target):
+            if not target or not check_word(target):
                 return
             old_words = vocab()
             if self.project_store.kind_vocab_merge(pid, sel, target):

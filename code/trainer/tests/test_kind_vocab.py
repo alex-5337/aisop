@@ -34,7 +34,8 @@ class TestKindVocab(unittest.TestCase):
         return {m["name"]: (m.get("meta") or {}).get("kind", "")
                 for m in self.store.get_materials(self.pid)}
 
-    def test_first_access_seeds_presets(self):
+    def test_presets_have_no_other(self):
+        self.assertNotIn("其他", ONTOLOGY_KIND_PRESETS)
         self.assertEqual(self.store.kind_vocab(self.pid), list(ONTOLOGY_KIND_PRESETS))
         self.assertEqual(self.store.kind_vocab(self.pid), list(ONTOLOGY_KIND_PRESETS))
 
@@ -42,6 +43,7 @@ class TestKindVocab(unittest.TestCase):
         self.assertTrue(self.store.kind_vocab_add(self.pid, "伞架"))
         self.assertFalse(self.store.kind_vocab_add(self.pid, "伞架"))
         self.assertFalse(self.store.kind_vocab_add(self.pid, "  "))
+        self.assertFalse(self.store.kind_vocab_add(self.pid, "其他"))
         self.assertIn("伞架", self.store.kind_vocab(self.pid))
 
     def test_add_before_first_read_keeps_presets(self):
@@ -50,18 +52,40 @@ class TestKindVocab(unittest.TestCase):
         self.assertIn("伞架", v)
         self.assertTrue(set(ONTOLOGY_KIND_PRESETS) <= set(v))
 
-    def test_remove_reassigns_used_to_other(self):
+    def test_remove_in_use_requires_migration_target(self):
         self.store.save_materials(self.pid, [("塑料伞架", "", {"kind": "伞架"})])
+        self.store.kind_vocab_add(self.pid, "伞架")
+        # 没有迁移目标：阻止删除，物料 kind 不变
+        self.assertFalse(self.store.kind_vocab_remove(self.pid, "伞架"))
+        self.assertIn("伞架", self.store.kind_vocab(self.pid))
+        self.assertEqual(self._kinds()["塑料伞架"], "伞架")
+        # 明确迁移目标：删除并把在用物料改归目标
+        self.assertTrue(self.store.kind_vocab_remove(self.pid, "伞架", migrate_to="盒"))
+        self.assertNotIn("伞架", self.store.kind_vocab(self.pid))
+        self.assertIn("盒", self.store.kind_vocab(self.pid))
+        self.assertEqual(self._kinds()["塑料伞架"], "盒")
+        self.assertFalse(self.store.kind_vocab_remove(self.pid, "伞架"))
+
+    def test_remove_unused_directly(self):
         self.store.kind_vocab_add(self.pid, "伞架")
         self.assertTrue(self.store.kind_vocab_remove(self.pid, "伞架"))
         self.assertNotIn("伞架", self.store.kind_vocab(self.pid))
-        self.assertEqual(self._kinds()["塑料伞架"], "其他")
-        self.assertFalse(self.store.kind_vocab_remove(self.pid, "伞架"))
 
-    def test_other_cannot_be_removed_or_renamed(self):
+    def test_legacy_other_cleaned_and_cannot_be_removed_or_renamed(self):
+        # 模拟历史项目：词表残留「其他」，旧物料 kind=其他
+        self.store.kind_vocab(self.pid)
+        self.db.execute("INSERT OR IGNORE INTO project_kind_vocab(project_id, name) VALUES(?,?)",
+                        (self.pid, "其他"))
+        self.store.save_materials(self.pid, [("旧物料", "", {"kind": "其他"}),
+                                            ("纸箱", "", {"kind": "箱"})])
+        v = self.store.kind_vocab(self.pid)
+        self.assertNotIn("其他", v)
+        self.assertIn("箱", v)
+        self.assertEqual(self._kinds()["旧物料"], "")
+        self.assertEqual(self._kinds()["纸箱"], "箱")
         self.assertFalse(self.store.kind_vocab_remove(self.pid, "其他"))
         self.assertFalse(self.store.kind_vocab_rename(self.pid, "其他", "杂项"))
-        self.assertIn("其他", self.store.kind_vocab(self.pid))
+        self.assertNotIn("杂项", self.store.kind_vocab(self.pid))
 
     def test_rename_reassigns(self):
         self.store.save_materials(self.pid, [("白色泡沫", "", {"kind": "泡沫"})])
@@ -71,12 +95,14 @@ class TestKindVocab(unittest.TestCase):
         self.assertNotIn("泡沫", v)
         self.assertEqual(self._kinds()["白色泡沫"], "发泡材")
         self.assertFalse(self.store.kind_vocab_rename(self.pid, "泡沫", "再改"))
+        self.assertFalse(self.store.kind_vocab_rename(self.pid, "发泡材", "其他"))
 
     def test_merge_reassigns_and_adds_target(self):
         self.store.save_materials(self.pid, [
             ("塑料盒", "", {"kind": "盒"}), ("瓦楞纸箱", "", {"kind": "箱"}),
             ("方形纸包", "", {"kind": "包"})])
         self.assertTrue(self.store.kind_vocab_merge(self.pid, ["盒", "箱"], "容器"))
+        self.assertFalse(self.store.kind_vocab_merge(self.pid, ["包"], "其他"))
         v = self.store.kind_vocab(self.pid)
         self.assertIn("容器", v)
         self.assertNotIn("盒", v)
@@ -87,19 +113,18 @@ class TestKindVocab(unittest.TestCase):
         self.assertEqual(m["方形纸包"], "包")
         self.assertFalse(self.store.kind_vocab_merge(self.pid, [], "容器"))
 
-    def test_prune_keeps_used_and_other(self):
+    def test_prune_keeps_only_used_without_other(self):
         self.store.save_materials(self.pid, [("白色泡沫", "", {"kind": "泡沫"})])
         self.store.kind_vocab_add(self.pid, "伞架")
         gone = self.store.kind_vocab_prune(self.pid, {"泡沫"})
         self.assertNotIn("泡沫", gone)
         self.assertIn("伞架", gone)
-        self.assertEqual(set(gone), (set(ONTOLOGY_KIND_PRESETS) - {"泡沫", "其他"}) | {"伞架"})
-        self.assertEqual(set(self.store.kind_vocab(self.pid)), {"其他", "泡沫"})
+        self.assertEqual(set(gone), (set(ONTOLOGY_KIND_PRESETS) - {"泡沫"}) | {"伞架"})
+        self.assertEqual(self.store.kind_vocab(self.pid), ["泡沫"])
         self.assertEqual(self.store.kind_vocab_prune(self.pid, {"泡沫"}), [])
-
-    def test_prune_all_materials_only_keeps_other(self):
+        # 全部清理后不重新播种预设
         self.store.kind_vocab_prune(self.pid, set())
-        self.assertEqual(self.store.kind_vocab(self.pid), ["其他"])
+        self.assertEqual(self.store.kind_vocab(self.pid), [])
 
     def test_vocab_isolated_per_project(self):
         self.store.register("p2")

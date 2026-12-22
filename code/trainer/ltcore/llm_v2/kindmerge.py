@@ -1,0 +1,367 @@
+"""品类先行合并：第一轮找框结果（框 + 本质属性 + 裁剪图）按品类分桶后，
+在品类内按本质属性与图片（感知哈希）聚类成候选组，供大模型按组命名与合并。
+
+这里不做任何跨帧轨迹判断：输入只有每个框自身的属性与裁剪图。
+"""
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter, defaultdict
+
+from ..config import ONTOLOGY_FIELDS
+from ..llm import _hash_dist
+
+MAX_KIND_CANDIDATES = 12     # 单品类一次交给大模型的候选组上限（每组 1 张代表图）
+IMG_HASH_THR = 34            # 16x16 均值哈希汉明距离：同候选组图片相似阈值
+MAJOR_CLUSTER_RATIO = 0.08   # 属性组内达到该占比（且≥3个）才算一个独立视觉候选
+MAJOR_CLUSTER_MIN = 3
+
+_STRUCT_WORDS = ("胶带", "缠绕", "多股", "线束", "单根", "单条", "折叠", "揉皱", "褶皱",
+                 "孔", "提手", "盖", "标签", "字母", "二维码", "接头", "插头", "凹槽",
+                 "中空", "边框", "条纹", "弯曲", "束", "卷", "充气")
+_FUNC_GROUPS = (
+    ("包装防护", ("包装", "包裹", "保护", "缓冲", "填充", "防尘")),
+    ("支撑固定", ("固定", "支撑", "安装")),
+    ("连接传输", ("连接", "传输", "供电", "导电")),
+    ("显示", ("显示",)),
+    ("标识", ("标识", "标记")),
+    ("散热", ("散热", "导热")),
+    ("照明", ("照明", "发光")),
+    ("控制存储", ("控制", "存储", "处理")),
+    ("容纳分隔", ("承载", "分隔", "容纳")),
+    ("开合转动", ("转动", "开合", "铰接")),
+    ("锁紧", ("锁扣", "卡紧", "锁紧")),
+)
+_PUNCT_RE = re.compile(r"[，,。；;、\s（）()/]+")
+_FUNC_WORDS = tuple(dict.fromkeys(
+    [w for _n, ws in _FUNC_GROUPS for w in ws]
+    + ["包装", "包裹", "保护", "缓冲", "填充", "固定", "支撑", "连接", "传输",
+       "显示", "标识", "散热", "照明", "承载", "分隔", "转动", "锁扣", "控制", "存储"]))
+
+
+def _primary_shape(form):
+    f = str(form or "")
+    if any(w in f for w in ("团", "揉皱", "褶皱", "蓬松")):
+        return "crumple"
+    if any(w in f for w in ("长条", "圆柱", "柱状", "细长", "线状", "细条", "杆", "管", "条状")):
+        return "strip"
+    if any(w in f for w in ("扁平", "片状", "薄片", "板状", "平板", "薄板")):
+        return "flat"
+    if any(w in f for w in ("环", "圈")):
+        return "ring"
+    if any(w in f for w in ("弧形", "弯曲", "弯", "弧")):
+        return "curved"
+    if any(w in f for w in ("块", "方", "矩形", "长方", "盒状", "立方")):
+        return "block"
+    if "袋" in f:
+        return "bag"
+    return "unknown"
+
+
+def _material_cat(meta):
+    t = str((meta or {}).get("material", "") or "")
+    if any(w in t for w in ("玻璃", "液晶", "屏幕")):
+        return "玻璃"
+    if any(w in t for w in ("泡沫", "发泡", "海绵", "珍珠棉")):
+        return "泡沫"
+    if any(w in t for w in ("牛皮纸", "瓦楞纸", "纸板", "纸质", "包装纸", "纸张", "硬纸", "纸")):
+        return "纸"
+    if any(w in t for w in ("塑料", "橡胶", "硅胶", "亚克力", "树脂", "ABS", "PVC", "外皮")):
+        return "塑料"
+    if any(w in t for w in ("金属", "钢", "铝", "铁", "铜", "银灰", "合金")):
+        return "金属"
+    if any(w in t for w in ("布", "织物", "编织", "棉")):
+        return "布"
+    return "unknown"
+
+
+def _func_group(meta):
+    t = " ".join(str((meta or {}).get(k, "") or "")
+                 for k in ("function", "structure", "form"))
+    for name, words in _FUNC_GROUPS:
+        if any(w in t for w in words):
+            return name
+    return "unknown"
+
+
+def obs_features(obs):
+    """提取确定性属性特征（材质大类、形态大类、用途大类、结构/用途词集合、形态bigram）。"""
+    cached = obs.get("_feat")
+    if cached is not None:
+        return cached
+    m = obs.get("meta") or {}
+    form = str(m.get("form", "") or "")
+    text = _PUNCT_RE.sub("", form)
+    bigrams = {text[i:i + 2] for i in range(len(text) - 1)} if len(text) >= 2 else set()
+    st_text = str(m.get("structure", "") or "") + " " + form
+    feat = {
+        "mat": _material_cat(m),
+        "shape": _primary_shape(form),
+        "fg": _func_group(m),
+        "st": {w for w in _STRUCT_WORDS if w in st_text},
+        "fu": {w for w in _FUNC_WORDS if w in str(m.get("function", "") or "")},
+        "form_bigrams": bigrams,
+    }
+    obs["_feat"] = feat
+    return feat
+
+
+def _jac(a, b):
+    if not a and not b:
+        return 0.5
+    if not a or not b:
+        return 0.0
+    return len(a & b) / float(len(a | b))
+
+
+def attr_similarity(a, b):
+    """两个框的本质属性相似度（0~1）：材质/形态大类一致 + 结构/用途词 + 形态bigram。"""
+    fa, fb = obs_features(a), obs_features(b)
+    if fa["mat"] != "unknown" and fb["mat"] != "unknown" and fa["mat"] != fb["mat"]:
+        return 0.0
+    if fa["shape"] != "unknown" and fb["shape"] != "unknown" and fa["shape"] != fb["shape"]:
+        return 0.0
+    score = 0.0
+    weight = 0.0
+    if fa["mat"] != "unknown" or fb["mat"] != "unknown":
+        score += 0.25 * (fa["mat"] == fb["mat"])
+        weight += 0.25
+    if fa["shape"] != "unknown" or fb["shape"] != "unknown":
+        score += 0.25 * (fa["shape"] == fb["shape"])
+        weight += 0.25
+    score += 0.20 * _jac(fa["st"], fb["st"])
+    weight += 0.20
+    score += 0.20 * _jac(fa["fu"], fb["fu"])
+    weight += 0.20
+    score += 0.30 * _jac(fa["form_bigrams"], fb["form_bigrams"])
+    weight += 0.30
+    return score / weight if weight else 0.0
+
+
+def _hash_dist_safe(a, b):
+    if a is None or b is None:
+        return 999
+    try:
+        return int(_hash_dist(a, b))
+    except Exception:
+        return 999
+
+
+def _box_area(box):
+    try:
+        return max(1e-12, float(box[2]) * float(box[3]))
+    except Exception:
+        return 1e-12
+
+
+def _box_aspect(box):
+    try:
+        return max(1e-6, float(box[2]) / max(float(box[3]), 1e-6))
+    except Exception:
+        return 1.0
+
+
+def _rep_key(obs):
+    conf = 1 if str(obs.get("confidence") or "high").lower() == "high" else 0
+    return (conf, float(obs.get("sharp") or 0.0), _box_area(obs.get("box") or [0, 0, 1, 1]))
+
+
+def _choose_rep(members):
+    return max(members, key=_rep_key)
+
+
+def _median_aspect(members):
+    vals = sorted(_box_aspect(o.get("box") or [0, 0, 1, 1]) for o in members)
+    return vals[len(vals) // 2] if vals else 1.0
+
+
+def summarize_meta(members):
+    out = {}
+    for field in ONTOLOGY_FIELDS:
+        vals = Counter()
+        for o in members:
+            v = str(((o.get("meta") or {}).get(field, "")) or "").strip()
+            if v:
+                vals[v] += 1
+        out[field] = [v for v, _n in vals.most_common(3)]
+    return out
+
+
+def _make_candidate(members, sig):
+    members = sorted(members, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
+    rep = _choose_rep(members)
+    return {
+        "members": [o["id"] for o in members],
+        "rep": rep,
+        "sig": sig,
+        "count": len(members),
+        "hash": rep.get("hash"),
+        "meta_summary": summarize_meta(members),
+        "aspect": _median_aspect(members),
+    }
+
+
+def _image_clusters(group, thr=IMG_HASH_THR):
+    n = len(group)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    hashes = [o.get("hash") for o in group]
+    frames = [str(o.get("frame") or "") for o in group]
+    for i in range(n):
+        if hashes[i] is None:
+            continue
+        for j in range(i + 1, n):
+            if hashes[j] is None or frames[i] == frames[j]:
+                continue
+            if _hash_dist_safe(hashes[i], hashes[j]) <= thr:
+                union(i, j)
+    buckets = defaultdict(list)
+    for i, o in enumerate(group):
+        buckets[find(i)].append(o)
+    return sorted(buckets.values(), key=len, reverse=True)
+
+
+def build_candidates(obs_list, img_thr=IMG_HASH_THR):
+    """同品类内：先按本质属性大类分属性组，组内按图片哈希聚成候选组。
+
+    属性组内没有显著视觉分簇时整组作为一个候选；显著分簇（≥8% 且≥3个）各成候选，
+    零散小簇并入图片最相近的显著簇。返回候选列表（未做数量裁剪）。
+    """
+    obs_list = [o for o in (obs_list or []) if o.get("id") is not None]
+    sigs = defaultdict(list)
+    for o in obs_list:
+        f = obs_features(o)
+        sigs[(f["mat"], f["shape"], f["fg"])].append(o)
+    candidates = []
+    for sig, group in sigs.items():
+        clusters = _image_clusters(group, img_thr)
+        n = len(group)
+        threshold = max(MAJOR_CLUSTER_MIN, int(math.ceil(MAJOR_CLUSTER_RATIO * n)))
+        major = [c for c in clusters if len(c) >= threshold]
+        if not major:
+            candidates.append(_make_candidate(group, sig))
+            continue
+        # 小簇：每个观测并入图片最相近的显著簇
+        for c in clusters:
+            if len(c) >= threshold:
+                continue
+            for o in c:
+                best_i, best_d = 0, 999
+                for i, m in enumerate(major):
+                    for q in m:
+                        d = _hash_dist_safe(o.get("hash"), q.get("hash"))
+                        if d < best_d:
+                            best_d, best_i = d, i
+                major[best_i].append(o)
+        for m in major:
+            candidates.append(_make_candidate(m, sig))
+    candidates.sort(key=lambda c: (-c["count"], c["sig"]))
+    return candidates
+
+
+def _compat_score(a, b):
+    score = 0.0
+    for fa, fb in zip(a.get("sig") or (), b.get("sig") or ()):
+        if fa and fb and fa != "unknown" and fb != "unknown":
+            if fa != fb:
+                return -1000.0
+            score += 10.0
+    score -= _hash_dist_safe(a.get("hash"), b.get("hash")) / 10.0
+    return score
+
+
+def reduce_candidates(candidates, obs_by_id, max_n=MAX_KIND_CANDIDATES):
+    """候选组超过上限时，把最小的候选并入最兼容（属性不冲突且图片相近）的候选。"""
+    cands = list(candidates or [])
+    while len(cands) > max_n:
+        cands.sort(key=lambda c: (-c["count"], c["sig"]))
+        small = cands.pop()
+        best_i, best_score = 0, -1e18
+        for i, c in enumerate(cands):
+            sc = _compat_score(small, c)
+            if sc > best_score:
+                best_score, best_i = sc, i
+        target = cands[best_i]
+        members_ids = list(dict.fromkeys(list(target["members"]) + list(small["members"])))
+        members = [obs_by_id[i] for i in members_ids if i in obs_by_id]
+        merged = _make_candidate(members, target["sig"])
+        cands[best_i] = merged
+    return cands
+
+
+def candidate_line(idx, cand):
+    """候选组摘要行（供大模型分组命名提示词）。idx 从 1 开始。"""
+    bits = []
+    for field in ONTOLOGY_FIELDS:
+        vals = (cand.get("meta_summary") or {}).get(field) or []
+        if vals:
+            bits.append("%s=%s" % (field, "/".join(vals)))
+    extra = ""
+    asp = cand.get("aspect")
+    if asp and asp > 0:
+        extra = "；框长宽比≈%.2f" % asp
+    return "- 组%d：样本 %d 个；%s%s" % (idx, int(cand.get("count") or 0),
+                                         "；".join(bits) or "属性缺失", extra)
+
+
+def parse_kind_classes(obj, n_candidates):
+    """解析品类合并提示词返回：{"classes":[{name,desc,meta,groups,aliases}]}。"""
+    if isinstance(obj, dict):
+        raw = obj.get("classes")
+        if raw is None:
+            raw = obj.get("groups") or obj.get("results")
+    elif isinstance(obj, list):
+        raw = obj
+    else:
+        raw = None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for cl in raw:
+        if not isinstance(cl, dict):
+            continue
+        name = str(cl.get("name") or cl.get("class") or "").strip()
+        if not name:
+            continue
+        raw_groups = cl.get("groups")
+        if raw_groups is None:
+            raw_groups = cl.get("group_ids")
+        if raw_groups is None:
+            raw_groups = cl.get("candidates") or []
+        if isinstance(raw_groups, (int, float, str)):
+            raw_groups = [raw_groups]
+        gids = []
+        if isinstance(raw_groups, list):
+            for g in raw_groups:
+                try:
+                    gi = int(str(g).strip())
+                except Exception:
+                    continue
+                if 1 <= gi <= n_candidates and gi not in gids:
+                    gids.append(gi)
+        mt = cl.get("meta") if isinstance(cl.get("meta"), dict) else {}
+        aliases = []
+        for a in (cl.get("aliases") or []):
+            a = str(a or "").strip()
+            if a and a not in aliases:
+                aliases.append(a)
+        out.append({
+            "name": name,
+            "desc": str(cl.get("desc") or "").strip()[:500],
+            "meta": {k: str(mt.get(k, "") or "").strip()[:60] for k in ONTOLOGY_FIELDS},
+            "groups": gids,
+            "aliases": aliases,
+        })
+    return out

@@ -68,6 +68,10 @@ def _kind(prompt):
         return "detect"
     if prompt.startswith("图中红框"):
         return "miss"
+    if "物料品类判定员" in prompt:
+        return "repair"
+    if "候选实例组" in prompt:
+        return "kindmerge"
     if "待检查帧" in prompt and "参考中的同一个物体" in prompt:
         return "gap"
     if "候选类别名" in prompt:
@@ -326,302 +330,222 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         return [_make_image(self.root / "images" / "video" / sub / ("f%03d.png" % i),
                             seed=i, size=400) for i in range(n)]
 
-    def test_full_flow_two_objects_five_frames(self):
+    @staticmethod
+    def _groups_all(images):
+        return list(range(1, len(images) + 1))
+
+    def test_full_flow_kind_merge_five_frames(self):
         frames = self._make_seq(5)
-        n = len(frames)
-        detect_calls = []
-        kinds = []
+        calls = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
-            kinds.append(k)
+            calls.append(k)
             if k == "detect":
-                seed = _frame_seed(images[0])
-                detect_calls.append(seed)
-                objs = [{"box": _px(BOX_A), "confidence": "high",
-                         "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}},
-                        {"box": _px(BOX_B), "confidence": "high",
-                         "meta": {"kind": "盒", "material": "硬塑料"}}]
-                if seed % 2 == 1:
-                    objs.append({"box": _px(BOX_B), "confidence": "high"})
-                return {"objects": objs}
+                return {"objects": [
+                    {"box": _px(BOX_A), "confidence": "high",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}},
+                    {"box": _px(BOX_B), "confidence": "high",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "gap":
-                return {"present": False}
-            if k == "describe":
-                return {"usable": True, "name": "测试蓝盒", "desc": "蓝色盒子",
-                        "meta": {"kind": "盒子"}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": [{"name": "测试蓝盒", "definition": "蓝色测试盒",
-                                     "aliases": ["测试蓝盒"], "confusing": ""}]}
-            if k == "classify":
-                return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
-            raise AssertionError("未知 prompt：" + prompt[:60])
+            if k == "kindmerge":
+                return {"classes": [
+                    {"name": "测试蓝盒", "desc": "蓝色测试盒",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"},
+                     "groups": self._groups_all(images), "aliases": []}]}
+            raise AssertionError("意外 prompt：" + prompt[:60])
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        self.assertEqual(len(detect_calls), n)
-        self.assertEqual(sorted(detect_calls), list(range(n)))
-        self.assertEqual(res["stats"]["detect_calls"], n)
-        self.assertIn("测试蓝盒", res["names"])
-        self.assertEqual(len(res["tracks"]), 2)
+        self.assertEqual(calls.count("detect"), 5)
+        self.assertEqual(calls.count("kindmerge"), 1)
+        self.assertEqual(calls.count("repair"), 0)
+        self.assertEqual(res["stats"]["detect_calls"], 5)
+        self.assertEqual(res["names"], ["测试蓝盒"])
+        self.assertEqual(res["meta"]["测试蓝盒"]["kind"], "盒")
+        self.assertEqual(res["meta"]["测试蓝盒"]["material"], "硬塑料")
+        self.assertEqual(res["stats"]["unresolved"], 0)
         self.assertIn("hierarchy", res)
-        self.assertEqual(set(res["hierarchy"]["parent"]), set(res["names"]))
+        self.assertEqual(res["hierarchy"]["groups"].get("盒"), ["测试蓝盒"])
+        self.assertEqual(set(res["hierarchy"]["parent"]), {"测试蓝盒"})
         self.assertTrue(set(res["hierarchy"]["parent"].values())
                         <= set(llm_v2.ONTOLOGY_KIND_PRESETS))
-        # 找框初判属性：精看留空的字段用初判回填
-        self.assertEqual(res["meta"]["测试蓝盒"]["material"], "硬塑料")
-        self.assertEqual(res["meta"]["测试蓝盒"]["form"], "方形")
+        self.assertIn("测试蓝盒", res["refs"])
+        self.assertTrue((self.root / res["refs"]["测试蓝盒"]).exists())
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 10)
+        for boxes in res["frames"].values():
+            self.assertEqual(len(boxes), 2)
+            self.assertTrue(all(b[0] == "测试蓝盒" for b in boxes))
+        self.assertTrue(res["tracks"])
         for tr in res["tracks"]:
             self.assertEqual(tr["class"], "测试蓝盒")
-            self.assertEqual(len(tr["members"]), n)
-        self.assertEqual(len(res["frames"]), n)
-        for nm, boxes in res["frames"].items():
-            self.assertEqual(len(boxes), 2, nm)
-        self.assertEqual(kinds.count("gap"), 0)
-        self.assertEqual(kinds.count("classify"), 2)
-        self.assertEqual(kinds.count("describe"), 2)
-        self.assertEqual(kinds.count("lexicon"), 1)
+        self.assertTrue(any(v.get("crop") for tr in res["tracks"] for v in tr["views"]))
 
     def test_miss_pass_adds_non_overlapping_box(self):
         frames = self._make_seq(2, sub="vid_miss")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒"}}]}
             if k == "miss":
-                return {"objects": [{"box": _px(BOX_B), "confidence": "high"}]}
-            if k == "gap":
-                return {"present": False}
-            if k == "describe":
-                return {"usable": True, "name": "测试蓝盒", "desc": "", "meta": {}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": [{"name": "测试蓝盒", "definition": "",
-                                     "aliases": ["测试蓝盒"], "confusing": ""}]}
-            if k == "classify":
-                return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
+                return {"objects": [{"box": _px(BOX_B), "confidence": "high",
+                                     "meta": {"kind": "盒"}}]}
+            if k == "kindmerge":
+                return {"classes": [{"name": "测试蓝盒", "desc": "",
+                                     "meta": {"kind": "盒"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        for nm, boxes in res["frames"].items():
-            self.assertEqual(len(boxes), 2, nm)
+        for boxes in res["frames"].values():
+            self.assertEqual(len(boxes), 2)
 
-    def test_describe_single_view_rescue_when_combined_unusable(self):
-        frames = self._make_seq(3, sub="vid_rescue")
+    def test_kind_repair_fixes_other_kind_and_writes_label(self):
+        frames = self._make_seq(2, sub="vid_repair")
+        repair_calls = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "其他", "material": "塑料外皮",
+                                              "form": "细长条状"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "gap":
-                return {"present": False}
-            if k == "describe":
-                if len(images) > 1:
-                    return {"usable": False, "name": "", "desc": "", "meta": {}, "distinguish": ""}
-                return {"usable": True, "name": "测试蓝盒", "desc": "", "meta": {}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": [{"name": "测试蓝盒", "definition": "",
-                                     "aliases": ["测试蓝盒"], "confusing": ""}]}
-            if k == "classify":
-                return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
-            if k == "confirm":
-                return {"same_kind": True, "reason": ""}
+            if k == "repair":
+                repair_calls.append(len(images))
+                return {"kinds": ["线缆"]}
+            if k == "kindmerge":
+                return {"classes": [{"name": "测试线缆", "desc": "线缆",
+                                     "meta": {"kind": "线缆"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2,
+                              kinds=("线缆",))
+        self.assertTrue(repair_calls)
+        self.assertEqual(res["stats"]["repaired_kinds"], 2)  # 2 帧各 1 框
+        self.assertEqual(res["stats"]["repaired_failed"], 0)
+        self.assertEqual(res["names"], ["测试线缆"])
+        self.assertEqual(res["meta"]["测试线缆"]["kind"], "线缆")
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 2)
+        self.assertEqual(res["stats"]["unresolved"], 0)
+
+    def test_kind_repair_failure_goes_review_not_labeled(self):
+        frames = self._make_seq(1, sub="vid_badkind")
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "其他"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "repair":
+                return {"kinds": ["其他"]}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        self.assertEqual(len(res["tracks"]), 1)
-        tr = res["tracks"][0]
-        self.assertEqual(tr["class"], "测试蓝盒")
-        self.assertIn("多视图描述不一致，按单视图采纳", tr["review"])
-        # 切图存档前置到框框环节：视角直接引用检测裁剪 + 物料参考图
-        self.assertIn("测试蓝盒", res["refs"])
-        v0 = tr["views"][0]
-        self.assertTrue(v0.get("crop"))
-        self.assertTrue(v0["crop"].startswith("crops/d_"))
-        self.assertTrue((self.root / v0["crop"]).exists())
-        self.assertTrue((self.root / res["refs"]["测试蓝盒"]).exists())
+        self.assertEqual(res["stats"]["unresolved"], 1)
+        self.assertEqual(res["stats"]["repaired_failed"], 1)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
+        self.assertEqual(res["names"], [])
+        self.assertTrue(res["review"])
+        item = [r for r in res["review"] if r.get("kind") == "track"][0]
+        self.assertIn("品类无法判定（修复失败）", item["reasons"])
+        self.assertNotIn("其他", res["kinds"])
 
-    def test_visual_confirm_flags_mismatch_with_reference(self):
-        frames = self._make_seq(2, sub="vid_confirm")
+    def test_repair_new_kind_is_registered(self):
+        frames = self._make_seq(1, sub="vid_newkind")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": ""}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "gap":
-                return {"present": False}
-            if k == "describe":
-                return {"usable": True, "name": "测试蓝盒", "desc": "", "meta": {}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": [{"name": "测试蓝盒", "definition": "",
-                                     "aliases": ["测试蓝盒"], "confusing": ""}]}
-            if k == "classify":
-                return {"class": "测试蓝盒", "confidence": "low", "reason": ""}
-            if k == "confirm":
-                self.assertEqual(len(images), 2)
-                return {"same_kind": False, "reason": "本质不同"}
+            if k == "repair":
+                return {"kinds": ["遥控器"]}
+            if k == "kindmerge":
+                return {"classes": [{"name": "测试遥控器", "desc": "",
+                                     "meta": {"kind": "遥控器"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        tr = res["tracks"][0]
-        self.assertEqual(tr["class"], "测试蓝盒")
-        self.assertIn("视觉复核与参考图不符", tr["review"])
+        self.assertIn("遥控器", res["kinds_new"])
+        self.assertIn("遥控器", res["kinds"])
+        self.assertEqual(res["meta"]["测试遥控器"]["kind"], "遥控器")
+        self.assertEqual(res["hierarchy"]["groups"].get("遥控器"), ["测试遥控器"])
 
-    def _zoom_base_fake(self, classify_conf="low", lexicon=None):
-        lexicon = lexicon or [{"name": "测试蓝盒", "definition": "蓝色测试盒",
-                               "aliases": ["测试蓝盒"], "confusing": ""}]
+    def test_auto_add_false_uses_existing_names_only(self):
+        frames = self._make_seq(2, sub="vid_closed")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "gap":
-                return {"present": False}
-            if k == "describe":
-                return {"usable": True, "name": "测试蓝盒", "desc": "蓝色盒子",
-                        "meta": {}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": lexicon}
-            if k == "classify":
-                return {"class": "测试蓝盒", "confidence": classify_conf, "reason": ""}
-            if k == "confirm":
-                return {"same_kind": True, "reason": ""}
+            if k == "kindmerge":
+                self.assertIn("只允许使用以下已有类别", prompt)
+                return {"classes": [{"name": "乱造名", "desc": "",
+                                     "meta": {"kind": "盒"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
             raise AssertionError(k)
-        return fake
-
-    def test_zoom_refine_reads_label_into_desc(self):
-        frames = self._make_seq(2, sub="vid_zoom")
-        calls = []
-        def fake_focus(cfg, im, rect, **kw):
-            calls.append(kw)
-            return {"name": "测试蓝盒", "desc": "", "meta": {},
-                    "label": {"text": "S123"}, "zooms": 1}
-        with _patch_llm(self._zoom_base_fake()), \
-                mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
+        with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
-                              project_root=self.root, auto_add=True, workers=2)
-        tr = res["tracks"][0]
-        self.assertEqual(tr["class"], "测试蓝盒")
-        self.assertIn("zoom 读标：S123", tr["review"])
-        self.assertIn("标签：S123", res["desc"]["测试蓝盒"])
-        self.assertTrue(calls)
-        for kw in calls:
-            self.assertEqual(kw.get("max_zooms"), 2)
+                              project_root=self.root, auto_add=False, workers=2,
+                              existing_classes=["测试蓝盒"],
+                              existing_desc={"测试蓝盒": "已有定义"},
+                              existing_meta={"测试蓝盒": {"kind": "盒"}})
+        self.assertEqual(res["names"], ["测试蓝盒"])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 2)
+        self.assertTrue(all(b[0] == "测试蓝盒" for v in res["frames"].values() for b in v))
 
-    def test_zoom_refine_reclassifies_when_reads_agree(self):
-        frames = self._make_seq(2, sub="vid_zoom_cls")
-        lex = [{"name": "测试蓝盒", "definition": "", "aliases": ["测试蓝盒"], "confusing": ""},
-               {"name": "测试红盒", "definition": "", "aliases": ["测试红盒"], "confusing": ""}]
-        def fake_focus(cfg, im, rect, **kw):
-            return {"name": "测试红盒", "desc": "", "meta": {}, "label": {"text": ""}, "zooms": 0}
-        with _patch_llm(self._zoom_base_fake(lexicon=lex)), \
-                mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
-                              project_root=self.root, auto_add=True, workers=2)
-        tr = res["tracks"][0]
-        self.assertEqual(tr["class"], "测试红盒")
-        self.assertIn("zoom 精看改判", tr["review"])
-
-    def test_zoom_skips_high_confidence_tracks(self):
-        frames = self._make_seq(2, sub="vid_zoom_hi")
-        def boom(cfg, im, rect, **kw):
-            raise AssertionError("高置信轨迹不应启用 zoom 精看")
-        with _patch_llm(self._zoom_base_fake(classify_conf="high")), \
-                mock.patch.object(llm_v2._llm, "_focus_one", boom):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
-                              project_root=self.root, auto_add=True, workers=2)
-        self.assertEqual(res["tracks"][0]["class"], "测试蓝盒")
-
-    def test_zoom_label_conflict_stays_empty(self):
-        frames = self._make_seq(2, sub="vid_zoom_conf")
-        n = [0]
-        def fake_focus(cfg, im, rect, **kw):
-            n[0] += 1
-            return {"name": "测试蓝盒", "desc": "", "meta": {},
-                    "label": {"text": "A" if n[0] == 1 else "B"}, "zooms": 0}
-        with _patch_llm(self._zoom_base_fake()), \
-                mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
-                              project_root=self.root, auto_add=True, workers=2)
-        tr = res["tracks"][0]
-        self.assertFalse(any(r.startswith("zoom 读标") for r in tr["review"]))
-        self.assertNotIn("标签：", res["desc"]["测试蓝盒"])
-
-    def test_zoom_failure_reason_recorded(self):
-        frames = self._make_seq(2, sub="vid_zoom_fail")
-        def boom(cfg, im, rect, **kw):
-            raise RuntimeError("HTTP 400 data_inspection_failed")
-        with _patch_llm(self._zoom_base_fake()), \
-                mock.patch.object(llm_v2._llm, "_focus_one", boom):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
-                              project_root=self.root, auto_add=True, workers=2)
-        tr = res["tracks"][0]
-        self.assertTrue(any(r.startswith("zoom 精看失败：") for r in tr["review"]))
-
-    def test_gap_check_adds_gap_member_into_track(self):
-        frames = self._make_seq(4, sub="vid_gap")
-        gap_calls = []
+    def test_same_frame_same_kind_duplicates_deduped(self):
+        frames = self._make_seq(1, sub="vid_dup")
+        dup_box = [0.14, 0.12, 0.20, 0.20]  # 与 BOX_A 重叠但 IoU<0.85
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                seed = _frame_seed(images[0])
-                if seed in (0, 3):
-                    return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
-                return {"objects": []}
+                return {"objects": [
+                    {"box": _px(BOX_A), "confidence": "high", "meta": {"kind": "盒"}},
+                    {"box": _px(dup_box), "confidence": "low", "meta": {"kind": "盒"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "gap":
-                gap_calls.append(len(images))
-                return {"present": True, "box": [150, 150, 350, 350], "confidence": "high"}
-            if k == "describe":
-                return {"usable": True, "name": "测试蓝盒", "desc": "蓝色盒子", "meta": {}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": [{"name": "测试蓝盒", "definition": "蓝色测试盒",
-                                     "aliases": ["测试蓝盒"], "confusing": ""}]}
-            if k == "classify":
-                return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
-            raise AssertionError("未知 prompt：" + prompt[:60])
+            if k == "kindmerge":
+                return {"classes": [{"name": "测试蓝盒", "desc": "",
+                                     "meta": {"kind": "盒"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
+            raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        self.assertGreaterEqual(len(gap_calls), 1)
-        self.assertEqual(res["stats"]["gap_checks"], len(gap_calls))
-        self.assertEqual(res["stats"]["gap_filled"], len(gap_calls))
-        member_frames = [m["frame"] for tr in res["tracks"] for m in tr["members"]]
-        self.assertTrue(any(m.endswith("f001.png") for m in member_frames), member_frames)
-        self.assertTrue(any(m.endswith("f002.png") for m in member_frames), member_frames)
-        for tr in res["tracks"]:
-            fis = [m["frame"] for m in tr["members"]]
-            self.assertEqual(fis, sorted(fis))
+        self.assertEqual(res["stats"]["dropped_duplicate_boxes"], 1)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 1)
 
     def test_progress_done_never_exceeds_total(self):
-        import threading
-        import time
         frames = self._make_seq(4, sub="vid_prog")
         prog = {}
         snaps = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "gap":
-                return {"present": False}
-            if k == "describe":
-                return {"usable": True, "name": "盒", "desc": "", "meta": {}, "distinguish": ""}
-            if k == "lexicon":
-                return {"classes": [{"name": "盒", "definition": "", "aliases": ["盒"], "confusing": ""}]}
-            if k == "classify":
-                return {"class": "盒", "confidence": "high", "reason": ""}
+            if k == "kindmerge":
+                return {"classes": [{"name": "测试蓝盒", "desc": "",
+                                     "meta": {"kind": "盒"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
             raise AssertionError(k)
         def watcher():
+            import time
             for _ in range(200):
                 if prog:
                     snaps.append((prog.get("done", 0), prog.get("total", 1)))
@@ -629,6 +553,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                     break
                 time.sleep(0.002)
         with _patch_llm(fake):
+            import threading
             t = threading.Thread(target=watcher); t.start()
             annotate_v2({"model": "fake", "workers": 2}, frames,
                         project_root=self.root, auto_add=True, workers=2, progress=prog)
@@ -767,7 +692,11 @@ class TestDetectMeta(unittest.TestCase):
 
     def test_detect_prompt_includes_kinds_and_meta(self):
         p = llm_v2.build_detect_prompt(kinds=("盒", "其他"))
-        self.assertIn("盒、其他", p)
+        self.assertIn("：", p)
+        self.assertIn("盒", p)
+        self.assertNotIn("、其他", p)  # 其他不进词表
+        self.assertNotIn("其他", llm_v2.ONTOLOGY_KIND_PRESETS)
+        self.assertIn("绝不能留空", p)
         self.assertIn("meta", llm_v2.DETECT_PROMPT)
         self.assertIn("meta", llm_v2.DETECT_MISS_PROMPT)
 
@@ -803,29 +732,36 @@ class TestNormalizeKind(unittest.TestCase):
         self.assertEqual(llm_v2.normalize_kind("泡沫", "任意"), "泡沫")
 
     def test_name_suffix_beats_raw_substring(self):
-        self.assertEqual(llm_v2.normalize_kind("包装辅材", "白色泡沫衬垫"), "衬垫")
+        self.assertEqual(llm_v2.normalize_kind("日用品", "白色泡沫衬垫"), "衬垫")
 
     def test_compound_raw_falls_to_substring(self):
         self.assertEqual(llm_v2.normalize_kind("五金配件/家具组件", "塑料家具连接件"), "配件")
 
-    def test_missing_raw_uses_name_suffix(self):
-        self.assertEqual(llm_v2.normalize_kind("", "纸箱"), "箱")
+    def test_missing_or_invalid_raw_returns_empty(self):
+        self.assertEqual(llm_v2.normalize_kind("", "纸箱"), "")
+        self.assertEqual(llm_v2.normalize_kind("其他", "白色泡沫衬垫"), "")
+        self.assertEqual(llm_v2.normalize_kind("未知", "纸箱"), "")
+        self.assertEqual(llm_v2.normalize_kind("包装辅材", "纸箱"), "")  # 空泛兜底词无效
 
     def test_synonym_maps_to_preset(self):
         self.assertEqual(llm_v2.normalize_kind("零部件", "白色塑料铰链"), "合页")
 
-    def test_unmatched_goes_other(self):
-        self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架"), "其他")
+    def test_unmatched_returns_empty_not_other(self):
+        self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架"), "")
 
     def test_custom_vocab_exact_and_suffix(self):
-        kinds = ("伞架", "容器", "其他")
+        kinds = ("伞架", "容器")
         self.assertEqual(llm_v2.normalize_kind("伞架", "任意", kinds), "伞架")
         self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架", kinds), "伞架")
-        self.assertEqual(llm_v2.normalize_kind("泡沫", "白色泡沫", kinds), "其他")
+        # 预设词始终可用，且不产生「其他」
+        self.assertEqual(llm_v2.normalize_kind("泡沫", "白色泡沫", kinds), "泡沫")
 
-    def test_synonym_skipped_when_target_removed(self):
-        kinds = tuple(p for p in llm_v2.ONTOLOGY_KIND_PRESETS if p != "合页")
-        self.assertEqual(llm_v2.normalize_kind("零部件", "白色塑料铰链", kinds), "其他")
+    def test_new_kind_validation(self):
+        self.assertTrue(llm_v2.is_valid_new_kind("遥控器"))
+        self.assertFalse(llm_v2.is_valid_new_kind("其他"))
+        self.assertFalse(llm_v2.is_valid_new_kind("物料"))
+        self.assertFalse(llm_v2.is_valid_new_kind("黑色物品"))
+        self.assertFalse(llm_v2.is_valid_new_kind("很长的新品类词"))
 
 
 class TestBuildHierarchy(unittest.TestCase):
@@ -833,17 +769,21 @@ class TestBuildHierarchy(unittest.TestCase):
         h = llm_v2.build_hierarchy(
             ["牛皮纸包装包裹", "纸包包裹", "白色泡沫", "纸箱", "标签"],
             {"牛皮纸包装包裹": {"kind": "包"}, "纸包包裹": {"kind": "包"},
-             "白色泡沫": {"kind": "泡沫"}, "纸箱": {}, "标签": {"kind": "标签"}})
+             "白色泡沫": {"kind": "泡沫"}, "纸箱": {"kind": "箱"},
+             "标签": {"kind": "标签"}})
         self.assertEqual(h["groups"], {"包": ["牛皮纸包装包裹", "纸包包裹"],
                                        "泡沫": ["白色泡沫"], "箱": ["纸箱"],
                                        "标签": ["标签"]})
         self.assertEqual(h["ungrouped"], [])
         self.assertEqual(h["parent"]["纸箱"], "箱")
 
-    def test_unmatched_preset_goes_ungrouped(self):
-        h = llm_v2.build_hierarchy(["塑料伞架"], {"塑料伞架": {"kind": "日用品"}})
-        self.assertEqual(h["ungrouped"], ["塑料伞架"])
+    def test_unmatched_or_invalid_goes_ungrouped(self):
+        h = llm_v2.build_hierarchy(
+            ["塑料伞架", "旧物料"],
+            {"塑料伞架": {"kind": "日用品"}, "旧物料": {"kind": "其他"}})
+        self.assertEqual(h["ungrouped"], ["塑料伞架", "旧物料"])
         self.assertEqual(h["groups"], {})
+        self.assertEqual(h["parent"]["旧物料"], "")
 
     def test_empty_names_gives_empty_tree(self):
         h = llm_v2.build_hierarchy([], {})
@@ -851,7 +791,7 @@ class TestBuildHierarchy(unittest.TestCase):
 
     def test_custom_vocab_groups_new_kind(self):
         h = llm_v2.build_hierarchy(["塑料伞架"], {"塑料伞架": {"kind": "日用品"}},
-                                   kinds=("伞架", "其他"))
+                                   kinds=("伞架",))
         self.assertEqual(h["groups"], {"伞架": ["塑料伞架"]})
         self.assertEqual(h["ungrouped"], [])
 
@@ -918,8 +858,13 @@ class TestValidateOntology(unittest.TestCase):
     def test_custom_vocab_accepts_new_kind(self):
         issues = llm_v2.validate_ontology(
             ["塑料伞架"], {}, {"塑料伞架": {"kind": "伞架"}},
-            baseline=[], kinds=("伞架", "其他"))
+            baseline=[], kinds=("伞架",))
         self.assertEqual(issues, [])
+
+    def test_other_kind_is_flagged(self):
+        issues = llm_v2.validate_ontology(
+            ["新物料"], {}, {"新物料": {"kind": "其他"}}, baseline=[])
+        self.assertTrue(any("上位品类词" in i for i in issues[0]["issues"]))
 
     def test_label_carrier_must_name_by_content(self):
         issues = llm_v2.validate_ontology(
@@ -945,6 +890,7 @@ class TestPostprocessV2(unittest.TestCase):
         self.assertEqual(llm_v2.canonical_class_name("黑色塑料支架"), "塑料支架")
         self.assertEqual(llm_v2.canonical_class_name("带R标塑料支架"), "塑料支架")
         self.assertEqual(llm_v2.canonical_class_name("带二维码标签线缆"), "线缆")
+        self.assertEqual(llm_v2.canonical_class_name("二维码线缆"), "线缆")
         self.assertEqual(llm_v2.canonical_class_name("胶带捆扎长条纸包"), "长条纸包")
         self.assertTrue(llm_v2.is_compound_class_name("胶带封装箱内物品"))
         self.assertFalse(llm_v2.is_compound_class_name("长条纸包"))
@@ -1001,7 +947,9 @@ class TestPostprocessV2(unittest.TestCase):
             "desc": {"带U标识弧形支架": "", "带T标识弧形支架": "",
                      "黑色塑料支架": "深色塑料支架", "带R标塑料支架": "",
                      "胶带封装箱内物品": "箱内包含两种物品", "零框杂物": "无"},
-            "meta": {"黑色塑料支架": {"kind": "支架"}}, "aliases": {}, "dictionary": [], "refs": {},
+            "meta": {"黑色塑料支架": {"kind": "支架"}, "带U标识弧形支架": {"kind": "支架"},
+                     "带T标识弧形支架": {"kind": "支架"}},
+            "aliases": {}, "dictionary": [], "refs": {},
             "frames": {"f0.jpg": []},
             "tracks": [
                 {"track_id": 1, "class": "带U标识弧形支架", "views": [], "review": [],
@@ -1033,6 +981,64 @@ class TestPostprocessV2(unittest.TestCase):
         self.assertEqual(names, ["线缆"])
         self.assertEqual(aliases["黑色线缆"], "线缆")
         self.assertEqual(desc["线缆"], "黑色线缆描述")
+
+
+class TestKindMergeHelpers(unittest.TestCase):
+    def test_parse_repair_response_formats(self):
+        from ltcore.llm_v2 import pipeline as pl
+        self.assertEqual(pl._parse_repair_response({"kinds": ["包", "线缆"]}, 2),
+                         {0: "包", 1: "线缆"})
+        self.assertEqual(pl._parse_repair_response([{"index": 1, "kind": "包"}], 2),
+                         {0: "包"})
+        self.assertEqual(pl._parse_repair_response({"1": "包", "2": "线缆"}, 2),
+                         {0: "包", 1: "线缆"})
+        self.assertEqual(pl._parse_repair_response({"results": [{"kind": "支架"}]}, 1),
+                         {0: "支架"})
+        self.assertEqual(pl._parse_repair_response(None, 2), {})
+
+    def test_build_candidates_separates_shape_and_clusters_by_image(self):
+        from ltcore.llm_v2 import kindmerge
+        def h(seed):
+            arr = np.zeros(256, dtype=bool)
+            arr[seed:seed + 40] = True
+            return arr
+        base = {"confidence": "high", "sharp": 1.0, "meta": {
+            "kind": "包", "material": "牛皮纸", "form": "长条圆柱状",
+            "structure": "胶带封口", "function": "包裹保护"}}
+        obs = [
+            dict(base, id=1, frame="f0", box=[0, 0, .1, .4], hash=h(0)),
+            dict(base, id=2, frame="f1", box=[0, 0, .1, .4], hash=h(5)),
+            dict(base, id=3, frame="f0", box=[.5, 0, .3, .3], hash=h(100),
+                 meta={"kind": "包", "material": "牛皮纸", "form": "扁平矩形",
+                       "structure": "胶带封口", "function": "包裹保护"}),
+        ]
+        cands = kindmerge.build_candidates(obs)
+        self.assertEqual(len(cands), 2)
+        sizes = sorted(c["count"] for c in cands)
+        self.assertEqual(sizes, [1, 2])
+        # 超过上限时最小组并入兼容候选（同属性/相邻图片）
+        small = list(cands)
+        merged = kindmerge.reduce_candidates(small, {o["id"]: o for o in obs}, max_n=1)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["count"], 3)
+
+    def test_parse_kind_classes_and_prompt(self):
+        from ltcore.llm_v2 import kindmerge
+        classes = kindmerge.parse_kind_classes(
+            {"classes": [{"name": "长条纸包", "desc": "x", "groups": [1, "2", 9],
+                          "meta": {"kind": "包", "material": "牛皮纸"}, "aliases": ["纸包"]}]},
+            2)
+        self.assertEqual(len(classes), 1)
+        self.assertEqual(classes[0]["groups"], [1, 2])
+        self.assertEqual(classes[0]["aliases"], ["纸包"])
+        self.assertEqual(classes[0]["meta"]["material"], "牛皮纸")
+        self.assertEqual(kindmerge.parse_kind_classes(None, 2), [])
+        p = llm_v2.build_kind_merge_prompt("包", ["- 组1：样本 2 个；kind=包"])
+        self.assertIn("「包」", p)
+        self.assertIn("组1", p)
+        p2 = llm_v2.build_kind_merge_prompt("包", ["- 组1：样本 2 个"],
+                                            existing_names=["长条纸包"], auto_add=False)
+        self.assertIn("只允许使用以下已有类别", p2)
 
 
 if __name__ == "__main__":
