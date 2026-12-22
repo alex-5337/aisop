@@ -393,7 +393,8 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
     def new_track(t, det):
         nonlocal next_uid
         tr = {"uid": next_uid, "members": [{"fi": t, "box": list(det["box"]),
-                                             "confidence": det.get("confidence", "high")}],
+                                             "confidence": det.get("confidence", "high"),
+                                             "crop": det.get("crop")}],
               "last_t": t, "last_box": list(det["box"]), "vel": (0.0, 0.0),
               "links": []}
         next_uid += 1
@@ -433,7 +434,8 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
                 vx = (nc[0] - oc[0]) / dt; vy = (nc[1] - oc[1]) / dt
                 tr["vel"] = (0.5 * tr["vel"][0] + 0.5 * vx, 0.5 * tr["vel"][1] + 0.5 * vy)
             tr["members"].append({"fi": t, "box": list(det["box"]),
-                                  "confidence": det.get("confidence", "high")})
+                                  "confidence": det.get("confidence", "high"),
+                                  "crop": det.get("crop")})
             tr["last_t"] = t; tr["last_box"] = list(det["box"])
             matched_j.add(j)
         for j, det in enumerate(dets):
@@ -473,16 +475,31 @@ def _open_image(path, cache=None):
     return im
 
 
-def select_views(frames, tr, max_views=MAX_VIEWS, img_cache=None):
-    """挑 1~3 张最佳视角（清晰度 × 尺度；去近似重复）。返回 [{fi,box}]。"""
+def _member_crop(frames, m, img_cache=None, crop_root=None):
+    """取成员框裁剪：优先复用框框环节存档的裁剪图（crop_root 下 m["crop"]），
+    存档缺失时回退整帧现裁。返回 PIL 图或 None。"""
+    cp = m.get("crop")
+    if cp and crop_root is not None:
+        try:
+            fp = Path(crop_root) / cp
+            if fp.exists():
+                with Image.open(fp) as im:
+                    return im.convert("RGB")
+        except Exception:
+            pass
+    im = _open_image(frames[m["fi"]], img_cache)
+    if im is None:
+        return None
+    return _crop_rect(im, _padded_rect(m["box"], 0.05))
+
+
+def select_views(frames, tr, max_views=MAX_VIEWS, img_cache=None, crop_root=None):
+    """挑 1~3 张最佳视角（清晰度 × 尺度；去近似重复）。返回 [{fi,box,crop}]。"""
     cands = []
     for m in tr["members"]:
-        im = _open_image(frames[m["fi"]], img_cache)
-        if im is None:
-            continue
         try:
-            crop = _crop_rect(im, _padded_rect(m["box"], 0.05))
-            if crop.width < 8 or crop.height < 8:
+            crop = _member_crop(frames, m, img_cache, crop_root)
+            if crop is None or crop.width < 8 or crop.height < 8:
                 continue
             sharp = _crop_sharpness(crop)
             score = sharp * math.sqrt(min(crop.size))
@@ -499,19 +516,19 @@ def select_views(frames, tr, max_views=MAX_VIEWS, img_cache=None):
             continue
         if any(_hash_dist(h, ph) < 3 for ph in picked_hash):
             continue
-        picked.append({"fi": m["fi"], "box": list(m["box"])})
+        picked.append({"fi": m["fi"], "box": list(m["box"]), "crop": m.get("crop")})
         picked_hash.append(h)
     return picked
 
 
-def _view_images(frames, specs, img_cache=None):
+def _view_images(frames, specs, img_cache=None, crop_root=None):
     out = []
     for sp in specs:
-        im = _open_image(frames[sp["fi"]], img_cache)
-        if im is None:
-            continue
         try:
-            crop = _crop_rect(im, _padded_rect(sp["box"], 0.05)).copy()
+            crop = _member_crop(frames, sp, img_cache, crop_root)
+            if crop is None:
+                continue
+            crop = crop.copy()
             if min(crop.size) < 320:
                 s = min(4.0, 320.0 / max(1, min(crop.size)))
                 crop = crop.resize((max(1, int(round(crop.width * s))),
@@ -610,21 +627,22 @@ def _arb_view_sig(frames, va, vb):
     return h.hexdigest()[:24]
 
 
-def _vlm_arbitrate_one(cfg, va, vb, frames, img_cache=None):
+def _vlm_arbitrate_one(cfg, va, vb, frames, img_cache=None, crop_root=None):
     """单对仲裁：A/B 各 1 张最佳裁剪 → 结构化是否同一 + 置信度。"""
-    ims = _view_images(frames, va, img_cache) + _view_images(frames, vb, img_cache)
+    ims = (_view_images(frames, va, img_cache, crop_root)
+           + _view_images(frames, vb, img_cache, crop_root))
     if len(ims) < 2:
         return {"is_same": False, "confidence": 0.0, "reason": "没有可用视图"}
     obj = _ask_json(cfg, ARBITRATE_PROMPT, ims, temperature=VLM_TEMP)
     return _parse_arbitrate(obj)
 
 
-def _vlm_arbitrate_batch(cfg, batch, frames, img_cache=None):
+def _vlm_arbitrate_batch(cfg, batch, frames, img_cache=None, crop_root=None):
     """一批（≤VLM_BATCH 对）仲裁：每对 2 张图打包一次请求。结果数不符则抛错退回逐对。"""
     imgs = []
     for _i, _p, va, vb, _sig in batch:
-        ia = _view_images(frames, va, img_cache)
-        ib = _view_images(frames, vb, img_cache)
+        ia = _view_images(frames, va, img_cache, crop_root)
+        ib = _view_images(frames, vb, img_cache, crop_root)
         if not ia or not ib:
             raise ValueError("仲裁批量存在无视图候选")
         imgs += ia[:1] + ib[:1]
@@ -637,7 +655,8 @@ def _vlm_arbitrate_batch(cfg, batch, frames, img_cache=None):
 
 
 def _vlm_arbitrate_pairs(cfg, pairs, by_id, frames, img_cache=None, on_log=None,
-                         cancel=None, cache=None, pid=None, progress=None):
+                         cancel=None, cache=None, pid=None, progress=None,
+                         crop_root=None):
     """对中置信度候选对做批量仲裁；缓存复用、失败隔离、连续 3 次失败熔断。
 
     pairs: [{a,b,sim,...}]（a/b 为 track_id）。返回与 pairs 等长的结果列表。
@@ -647,7 +666,8 @@ def _vlm_arbitrate_pairs(cfg, pairs, by_id, frames, img_cache=None, on_log=None,
 
     def views_of(tid):
         if tid not in views_cache:
-            views_cache[tid] = select_views(frames, by_id[tid], max_views=1, img_cache=img_cache)
+            views_cache[tid] = select_views(frames, by_id[tid], max_views=1,
+                                            img_cache=img_cache, crop_root=crop_root)
         return views_cache[tid]
 
     pending = []
@@ -692,7 +712,7 @@ def _vlm_arbitrate_pairs(cfg, pairs, by_id, frames, img_cache=None, on_log=None,
         batch = pending[idx:idx + VLM_BATCH]
         idx += VLM_BATCH
         try:
-            batch_res = _vlm_arbitrate_batch(cfg, batch, frames, img_cache)
+            batch_res = _vlm_arbitrate_batch(cfg, batch, frames, img_cache, crop_root)
         except Exception as e:
             batch_res = None
             if on_log:
@@ -707,7 +727,7 @@ def _vlm_arbitrate_pairs(cfg, pairs, by_id, frames, img_cache=None, on_log=None,
                 if cancel is not None and cancel.is_set():
                     raise _Cancelled()
                 try:
-                    r = _vlm_arbitrate_one(cfg, va, vb, frames, img_cache)
+                    r = _vlm_arbitrate_one(cfg, va, vb, frames, img_cache, crop_root)
                     consecutive_failures = 0
                 except Exception as e:
                     r = {"is_same": False, "confidence": 0.0,
@@ -773,7 +793,8 @@ def _pair_candidates(tracks, has_reid=False):
 
 
 def route_and_merge_tracks(cfg, frames, tracks, on_log=None, cancel=None,
-                           cache=None, pid=None, progress=None, img_cache=None):
+                           cache=None, pid=None, progress=None, img_cache=None,
+                           crop_root=None):
     """模块3+4：ReID 粗筛分流 → 高相似自动合并 / 中相似批量仲裁 / 低相似保留。
 
     返回 (合并后轨迹列表, 自动合并次数, 分流日志, 仲裁日志, 待人工复核的对列表)。
@@ -895,7 +916,7 @@ def route_and_merge_tracks(cfg, frames, tracks, on_log=None, cancel=None,
     vlm_pairs = [p for p in pairs if p["route"] == "vlm"]
     if vlm_pairs:
         arb = _vlm_arbitrate_pairs(cfg, vlm_pairs, by_id, frames, img_cache, on_log,
-                                   cancel, cache, pid, progress=None)
+                                   cancel, cache, pid, progress=None, crop_root=crop_root)
         for p, r in zip(vlm_pairs, arb):
             if cancel is not None and cancel.is_set():
                 raise _Cancelled()
@@ -1261,6 +1282,31 @@ def propose_new_kinds(names, meta, kinds=None):
     return out
 
 
+def _save_frame_crops(frame_path, rel_name, dets, project_root, img_cache=None):
+    """框框环节切图存档：每个检测框即裁即存 crops/d_<rel指纹>_<序>.jpg，
+    相对路径写回 det["crop"]，供后续轨迹/描述/定类直接复用，避免反复开整帧重裁。
+    已存在的存档跳过（缓存复用/重跑幂等）；存档失败不阻断，下游回退现裁。"""
+    if not dets or project_root is None:
+        return
+    crop_dir = Path(project_root) / "crops"
+    crop_dir.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(str(rel_name).encode("utf-8")).hexdigest()[:10]
+    im = None
+    for i, d in enumerate(dets):
+        cp = crop_dir / ("d_%s_%d.jpg" % (key, i))
+        d["crop"] = "crops/" + cp.name
+        if cp.exists():
+            continue
+        try:
+            if im is None:
+                im = _open_image(frame_path, img_cache)
+            if im is None:
+                continue
+            _crop_rect(im, _padded_rect(d["box"], 0.05)).save(cp, quality=88)
+        except Exception:
+            continue
+
+
 def archive_manual_crops(project_root, img_path, entries):
     """手工补框保存时切图存档：crops/manual_<图名>_<序号>.jpg；该类缺参考图时补 material_refs。
 
@@ -1366,6 +1412,21 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             raise _Cancelled()
     detect_calls = len(pend)
 
+    # 切图存档前置到框框环节：检测框即裁即存，后续轨迹/描述/定类直接复用存档裁剪
+    crop_frames = [p for p in images if dets[p]] if project_root is not None else []
+    if crop_frames:
+        if progress is not None:
+            progress.update({"stage": "crop", "label": "切图存档", "done": 0,
+                             "total": len(crop_frames)})
+        if on_log:
+            on_log("切图存档：%d 帧检测框…" % len(crop_frames))
+
+        def _crop_job(p):
+            _save_frame_crops(p, rel[p], dets[p], project_root, img_cache)
+        _run_pool(crop_frames, _crop_job, w, cancel, progress, on_log, 10, "切图存档")
+        if cancel.is_set():
+            raise _Cancelled()
+
     # ---------------- 2) 几何短轨 + 全局 track_id ----------------
     if progress is not None:
         progress.update({"stage": "track", "label": "几何短轨", "done": 0,
@@ -1408,7 +1469,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             continue
         tks, merges, rlog, alog, rpairs = route_and_merge_tracks(
             cfg, seq, grp, on_log=on_log, cancel=cancel, cache=cache, pid=pid,
-            progress=progress, img_cache=img_cache)
+            progress=progress, img_cache=img_cache, crop_root=project_root)
         total_merges += merges
         routing_log.extend(rlog)
         arbitration_log.extend(alog)
@@ -1435,7 +1496,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         seen = {m["fi"] for m in tr["members"]}
         missing = [i for i in range(tr["start"] + 1, tr["end"]) if i not in seen]
         if missing:
-            views = _view_images(seq, select_views(seq, tr, img_cache=img_cache), img_cache)
+            views = _view_images(seq, select_views(seq, tr, img_cache=img_cache,
+                                                   crop_root=project_root),
+                                 img_cache, project_root)
             if views:
                 for fi in missing:
                     gap_jobs.append((tr, fi, views, seq))
@@ -1447,7 +1510,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                 continue
             if min(_median_area(a), _median_area(b)) / max(_median_area(a), _median_area(b)) < 0.2:
                 continue
-            seq_views = _view_images(seq, select_views(seq, a, img_cache=img_cache), img_cache)
+            seq_views = _view_images(seq, select_views(seq, a, img_cache=img_cache,
+                                                       crop_root=project_root),
+                                     img_cache, project_root)
             if not seq_views:
                 continue
             for fi in range(a["end"] + 1, b["start"]):
@@ -1502,12 +1567,16 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     if crop_dir is not None:
         crop_dir.mkdir(parents=True, exist_ok=True)
     for ti, tr in enumerate(all_tracks):
-        vs = select_views(tr["seq"], tr, img_cache=img_cache)
+        vs = select_views(tr["seq"], tr, img_cache=img_cache, crop_root=project_root)
         view_specs[ti] = vs
         tr["views"] = [{"frame": rel[tr["seq"][v["fi"]]], "box": v["box"]} for v in vs]
-        # 画框阶段即切图存档：后续描述/定类/复核/物料清单都以存图为依据
+        # 视角存档：优先引用框框环节已存的裁剪；缺口补查等无存档的框才现裁补存
         if crop_dir is not None:
             for k, v in enumerate(vs):
+                src = v.get("crop")
+                if src and (Path(project_root) / src).exists():
+                    tr["views"][k]["crop"] = src
+                    continue
                 try:
                     im = _open_image(tr["seq"][v["fi"]], img_cache)
                     if im is None:
@@ -1524,7 +1593,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                        + "、".join(kinds))
 
     def _desc_job(i):
-        ims = _view_images(all_tracks[i]["seq"], view_specs[i], img_cache)
+        ims = _view_images(all_tracks[i]["seq"], view_specs[i], img_cache, project_root)
         r = _describe_candidate(cfg, ims, describe_prompt)
         if r.get("usable", True) and r.get("name"):
             return r
@@ -1596,7 +1665,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         if i in unusable:
             return {"class": "", "confidence": "low", "reason": "描述判定为非标注目标"}
         tr = all_tracks[i]
-        ims = _view_images(tr["seq"], view_specs[i], img_cache)
+        ims = _view_images(tr["seq"], view_specs[i], img_cache, project_root)
         return _classify_track(cfg, ims, final_defs, name_set)
     cls_res = _run_pool(list(range(len(all_tracks))), _class_job, w, cancel,
                         progress, on_log, 10, "轨迹定类")
@@ -1674,7 +1743,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             cname = eff_class[i]
             with Image.open(Path(project_root) / refs[cname]) as src:
                 ref_im = src.convert("RGB")
-            ims = _view_images(tr["seq"], view_specs[i], img_cache)
+            ims = _view_images(tr["seq"], view_specs[i], img_cache, project_root)
             if not ims:
                 return {"same_kind": True, "reason": "无视图"}
             return _ask_json(cfg, CLASS_CONFIRM_PROMPT.replace("{name}", cname),

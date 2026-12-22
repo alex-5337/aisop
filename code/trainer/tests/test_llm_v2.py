@@ -343,7 +343,7 @@ class TestArbitrate(unittest.TestCase):
                   for i in range(4)]
         pairs, by_id = self._pairs(3)
         calls = []
-        def one(cfg, va, vb, fr, img_cache=None):
+        def one(cfg, va, vb, fr, img_cache=None, crop_root=None):
             calls.append(1)
             if len(calls) == 1:
                 raise RuntimeError("HTTP 400 data_inspection_failed")
@@ -690,10 +690,11 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         tr = res["tracks"][0]
         self.assertEqual(tr["class"], "测试蓝盒")
         self.assertIn("多视图描述不一致，按单视图采纳", tr["review"])
-        # 画框阶段切图存档 + 物料参考图
+        # 切图存档前置到框框环节：视角直接引用检测裁剪 + 物料参考图
         self.assertIn("测试蓝盒", res["refs"])
         v0 = tr["views"][0]
         self.assertTrue(v0.get("crop"))
+        self.assertTrue(v0["crop"].startswith("crops/d_"))
         self.assertTrue((self.root / v0["crop"]).exists())
         self.assertTrue((self.root / res["refs"]["测试蓝盒"]).exists())
 
@@ -999,6 +1000,32 @@ class TestArchiveManualCrops(unittest.TestCase):
 
     def test_no_project_root_is_noop(self):
         self.assertEqual(llm_v2.archive_manual_crops(None, self.img, [("甲", BOX_A)]), (0, 0))
+
+
+class TestDetectCrops(unittest.TestCase):
+    def test_save_idempotent_and_member_inherits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img = root / "m001.png"
+            Image.new("RGB", (400, 300), (200, 180, 160)).save(img)
+            dets = [{"box": [0.1, 0.1, 0.3, 0.3], "confidence": "high"}]
+            llm_v2._save_frame_crops(img, "m001.png", dets, root)
+            cp = dets[0]["crop"]
+            self.assertTrue(cp.startswith("crops/d_"))
+            self.assertTrue((root / cp).exists())
+            mtime = (root / cp).stat().st_mtime_ns
+            llm_v2._save_frame_crops(img, "m001.png", dets, root)
+            self.assertEqual((root / cp).stat().st_mtime_ns, mtime)
+            tks = llm_v2.build_geometry_tracklets([dets])
+            self.assertEqual(tks[0]["members"][0]["crop"], cp)
+
+    def test_no_project_root_skips_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "m001.png"
+            Image.new("RGB", (400, 300), (200, 180, 160)).save(img)
+            dets = [{"box": [0.1, 0.1, 0.3, 0.3], "confidence": "high"}]
+            llm_v2._save_frame_crops(img, "m001.png", dets, None)
+            self.assertIsNone(dets[0].get("crop"))
 
 
 class TestNormalizeKind(unittest.TestCase):
