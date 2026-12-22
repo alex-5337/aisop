@@ -1194,6 +1194,19 @@ class TestKindMergeHelpers(unittest.TestCase):
             {"name": "长条纸包", "meta": {"form": "长条圆柱状"}},
             {"name": "长圆纸包", "meta": {"form": "长条状"}},
         ], {}))
+        self.assertTrue(pl._class_essence_conflict([
+            {"name": "长条纸包", "box": [0, 0, .1, .4], "meta": {"form": "纸包"}},
+            {"name": "扁平纸包", "box": [0, 0, .25, .5], "meta": {"form": "纸包"}},
+        ], {}))
+        # 同属性同图片，但框长宽比差异明显（细长 vs 中等）也必须分候选
+        from ltcore.llm_v2 import kindmerge
+        h = np.ones(256, dtype=bool)
+        base = {"confidence": "high", "sharp": 1.0, "hash": h, "meta": {
+            "kind": "包", "material": "牛皮纸", "form": "长方形包裹",
+            "structure": "胶带封口", "function": "包装保护"}}
+        obs = [dict(base, id=1, frame="f0", box=[0, 0, .08, .4]),
+               dict(base, id=2, frame="f1", box=[0, 0, .25, .5])]
+        self.assertEqual(len(kindmerge.build_candidates(obs)), 2)
 
     def test_parse_mixed_groups_and_split(self):
         from ltcore.llm_v2 import kindmerge, pipeline as pl

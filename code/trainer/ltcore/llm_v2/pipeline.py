@@ -66,6 +66,9 @@ from .kindmerge import (
     _primary_shape,
     _func_group,
     _hash_dist_safe,
+    _box_aspect,
+    _aspect_bin_value,
+    _aspects_compatible,
 )
 
 SAME_FRAME_DUP_IOU = 0.45
@@ -523,13 +526,16 @@ def _class_summary(entry, obs_by_id):
 
 
 def _class_essence_conflict(entries, obs_by_id):
-    """归并前硬校验：来源类之间本质形态冲突（长条/扁平/团状/块状…或单根/多股）则禁止合并。"""
+    """归并前硬校验：来源类之间本质形态/长宽比/单根多股冲突则禁止合并。"""
     shapes = set()
+    aspect_bins = set()
     singles, bundles = 0, 0
     for e in entries:
         s = _class_summary(e, obs_by_id).get("shape") or "unknown"
         if s != "unknown":
             shapes.add(s)
+        if e.get("box"):
+            aspect_bins.add(_aspect_bin_value(_box_aspect(e["box"])))
         text = " ".join([
             str(e.get("name") or ""), str(e.get("desc") or ""),
             str((e.get("meta") or {}).get("form") or ""),
@@ -542,6 +548,8 @@ def _class_essence_conflict(entries, obs_by_id):
         if is_single and not is_bundle:
             singles += 1
     if len(shapes) >= 2:
+        return True
+    if len(aspect_bins) >= 2:
         return True
     if singles and bundles:
         return True
@@ -561,6 +569,9 @@ def _global_merge_groups(entries, obs_by_id):
             sj = sums[j]
             hd = _hash_dist_safe(si["hash"], sj["hash"])
             iv = _iou(si["box"], sj["box"])
+            if not _aspects_compatible(_box_aspect(si["box"]),
+                                       _box_aspect(sj["box"])):
+                continue
             shape_ok = (si["shape"] == "unknown" or sj["shape"] == "unknown"
                         or si["shape"] == sj["shape"])
             same_attr = (si["mat"] != "unknown" and si["mat"] == sj["mat"]

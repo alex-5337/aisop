@@ -17,6 +17,9 @@ IMG_HASH_THR = 34            # 16x16 均值哈希汉明距离：同候选组图�
 ABSORB_HASH_MAX = 48         # 小簇并入显著簇的最大图片距离；超过则单独成候选组，避免混入异类
 MAJOR_CLUSTER_RATIO = 0.08   # 属性组内达到该占比（且≥3个）才算一个独立视觉候选
 MAJOR_CLUSTER_MIN = 3
+ASPECT_NARROW_MAX = 0.34      # w/h < 0.34 视为细长（如长条纸包、支架）
+ASPECT_WIDE_MIN = 0.62        # w/h ≥ 0.62 视为扁宽（如扁平纸包、包装袋）
+ASPECT_MATCH_RATIO = 1.7      # 同候选/同类的框长宽比相差超过该倍数视为形态冲突
 
 _STRUCT_WORDS = ("胶带", "缠绕", "多股", "线束", "单根", "单条", "折叠", "揉皱", "褶皱",
                  "孔", "提手", "盖", "标签", "字母", "二维码", "接头", "插头", "凹槽",
@@ -163,6 +166,28 @@ def _box_aspect(box):
         return 1.0
 
 
+def _aspect_bin_value(asp):
+    try:
+        a = float(asp)
+    except Exception:
+        return "mid"
+    if a < ASPECT_NARROW_MAX:
+        return "narrow"
+    if a < ASPECT_WIDE_MIN:
+        return "mid"
+    return "wide"
+
+
+def _aspects_compatible(a, b, max_ratio=ASPECT_MATCH_RATIO):
+    try:
+        a, b = float(a), float(b)
+    except Exception:
+        return True
+    if a <= 0 or b <= 0:
+        return True
+    return max(a, b) / max(min(a, b), 1e-6) <= max_ratio
+
+
 def _rep_key(obs):
     conf = 1 if str(obs.get("confidence") or "high").lower() == "high" else 0
     return (conf, float(obs.get("sharp") or 0.0), _box_area(obs.get("box") or [0, 0, 1, 1]))
@@ -220,11 +245,14 @@ def _image_clusters(group, thr=IMG_HASH_THR):
 
     hashes = [o.get("hash") for o in group]
     frames = [str(o.get("frame") or "") for o in group]
+    aspects = [_box_aspect(o.get("box") or [0, 0, 1, 1]) for o in group]
     for i in range(n):
         if hashes[i] is None:
             continue
         for j in range(i + 1, n):
             if hashes[j] is None or frames[i] == frames[j]:
+                continue
+            if not _aspects_compatible(aspects[i], aspects[j]):
                 continue
             if _hash_dist_safe(hashes[i], hashes[j]) <= thr:
                 union(i, j)
@@ -244,7 +272,8 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
     sigs = defaultdict(list)
     for o in obs_list:
         f = obs_features(o)
-        sigs[(f["mat"], f["shape"], f["fg"])].append(o)
+        abin = _aspect_bin_value(_box_aspect(o.get("box") or [0, 0, 1, 1]))
+        sigs[(f["mat"], f["shape"], f["fg"], abin)].append(o)
     candidates = []
     for sig, group in sigs.items():
         clusters = _image_clusters(group, img_thr)
@@ -261,8 +290,11 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
                 continue
             for o in c:
                 best_i, best_d = 0, 999
+                oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
                 for i, m in enumerate(major):
                     for q in m:
+                        if not _aspects_compatible(oa, _box_aspect(q.get("box") or [0, 0, 1, 1])):
+                            continue
                         d = _hash_dist_safe(o.get("hash"), q.get("hash"))
                         if d < best_d:
                             best_d, best_i = d, i
@@ -279,6 +311,8 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
 
 
 def _compat_score(a, b):
+    if not _aspects_compatible(a.get("aspect") or 0, b.get("aspect") or 0):
+        return -1000.0
     score = 0.0
     for fa, fb in zip(a.get("sig") or (), b.get("sig") or ()):
         if fa and fb and fa != "unknown" and fb != "unknown":
@@ -318,7 +352,9 @@ def candidate_line(idx, cand):
     extra = ""
     asp = cand.get("aspect")
     if asp and asp > 0:
-        extra = "；框长宽比≈%.2f" % asp
+        hint = ("偏细长" if asp < ASPECT_NARROW_MAX
+                else "中等/扁宽" if asp < ASPECT_WIDE_MIN else "扁宽")
+        extra = "；框长宽比≈%.2f（%s）" % (asp, hint)
     return "- 组%d：样本 %d 个；%s%s" % (idx, int(cand.get("count") or 0),
                                          "；".join(bits) or "属性缺失", extra)
 
