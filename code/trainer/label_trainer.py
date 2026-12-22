@@ -20,7 +20,7 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 from types import SimpleNamespace
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 from ltcore.config import (CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT,
                            DEFAULT_KEYFRAME_THR, DEFAULT_LLM_BASE,
@@ -2139,6 +2139,7 @@ class App:
         self._refresh_icon_buttons()
         self._refresh_chips()
         self._redraw()
+        self._refresh_class_ref()  # 示意图轮播的圆角底与按钮图标按新主题重绘
         try:
             self.project_store.set_app_state("ui_theme", new)
         except Exception:
@@ -3350,16 +3351,184 @@ class App:
                     pass
         return self._even_sample(out, limit) if (limit and out) else out
 
-    def _fit_crop_photo(self, crop, box_w, box_h, bg=(24, 28, 34)):
-        """把示例裁剪等比缩放（小图可放大看清）后居中贴到固定深色底，返回 PhotoImage。"""
+    def _fit_crop_photo(self, crop, box_w, box_h, radius=None):
+        """把示例裁剪等比缩放（小图可放大看清）后居中放进圆角单元格，返回 PhotoImage：
+        圆角与细边按 2 倍超采样绘制（抗锯齿），角部与面板底色融合；只等比缩放不拉伸。"""
         box_w, box_h = max(8, int(box_w)), max(8, int(box_h))
+        rad = self._px(7) if radius is None else int(radius)
+        bg = ImageColor.getrgb(PANEL)
+        edge = ImageColor.getrgb(BORDER)
+        cell_bg = ImageColor.getrgb(DEEP)
         cw, ch = crop.size
         s = min(box_w / float(max(1, cw)), box_h / float(max(1, ch)))
-        nw, nh = max(1, int(round(cw * s))), max(1, int(round(ch * s)))
-        im = crop if (nw, nh) == (cw, ch) else crop.resize((nw, nh), Image.LANCZOS)
-        canvas = Image.new("RGB", (box_w, box_h), bg)
-        canvas.paste(im, ((box_w - nw) // 2, (box_h - nh) // 2))
-        return ImageTk.PhotoImage(canvas)
+        ss = 2
+        W, H = box_w * ss, box_h * ss
+        nw, nh = max(1, int(round(cw * s * ss))), max(1, int(round(ch * s * ss)))
+        im = crop.resize((nw, nh), Image.LANCZOS)
+        cell = Image.new("RGBA", (W, H), cell_bg + (255,))
+        cell.paste(im, ((W - nw) // 2, (H - nh) // 2))
+        mask = Image.new("L", (W, H), 0)
+        R = max(0, min(rad * ss, W // 2, H // 2))
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, W - 1, H - 1], radius=R, fill=255)
+        out = Image.new("RGBA", (W, H), bg + (0,))
+        out.paste(cell, (0, 0), mask)
+        bw = ss * 2
+        ImageDraw.Draw(out).rounded_rectangle(
+            [bw // 2, bw // 2, W - 1 - bw // 2, H - 1 - bw // 2],
+            radius=R, outline=edge + (255,), width=bw)
+        flat = Image.new("RGB", (W, H), bg)
+        flat.paste(out, (0, 0), out)
+        return ImageTk.PhotoImage(flat.resize((box_w, box_h), Image.LANCZOS))
+
+    def _ref_arrow_photo(self, side, hover, size):
+        """圆形翻页按钮图标（PIL 超采样抗锯齿；按主题/尺寸缓存）。"""
+        key = (side, bool(hover), int(size), _CURRENT_THEME)
+        cache = getattr(self, "_ref_arrow_cache", None)
+        if cache is None:
+            cache = self._ref_arrow_cache = {}
+        ph = cache.get(key)
+        if ph is not None:
+            return ph
+        pal = THEMES.get(_CURRENT_THEME, THEME_DARK)
+        fill = ImageColor.getrgb(pal["BTN_ACTIVE_BG"] if hover else pal["FIELD"])
+        ring = ImageColor.getrgb(pal["GREEN"] if hover else pal["BORDER"])
+        fg = ImageColor.getrgb(pal["TEXT"])
+        size = max(8, int(size))
+        S = size * 4
+        im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        ring_w = max(2, int(round(S * 0.055)))
+        d.ellipse([ring_w // 2, ring_w // 2, S - 1 - ring_w // 2, S - 1 - ring_w // 2],
+                  fill=fill + (255,), outline=ring + (255,), width=ring_w)
+        cx, cy = S / 2.0, S / 2.0
+        hw, hh = S * 0.085, S * 0.16
+        lw = max(2, int(round(S * 0.075)))
+        if side == "left":
+            pts = [(cx + hw, cy - hh), (cx - hw, cy), (cx + hw, cy + hh)]
+        else:
+            pts = [(cx - hw, cy - hh), (cx + hw, cy), (cx - hw, cy + hh)]
+        d.line(pts, fill=fg + (255,), width=lw, joint="curve")
+        r = lw / 2.0
+        for p in (pts[0], pts[-1]):
+            d.ellipse((p[0] - r, p[1] - r, p[0] + r, p[1] + r), fill=fg + (255,))
+        im = im.resize((size, size), Image.LANCZOS)
+        bg = ImageColor.getrgb(PANEL)
+        flat = Image.new("RGB", (size, size), bg)
+        flat.paste(im, (0, 0), im)
+        ph = ImageTk.PhotoImage(flat)
+        cache[key] = ph
+        return ph
+
+    def _build_ref_carousel(self, parent, samples, cw, ch, on_open=None,
+                            anchor="w", tip=None, autoplay=True):
+        """圆角单元格 + 圆形翻页按钮 + 居中计数的示意图轮播（Canvas 绘制）。
+        返回控制字典 {canvas, state, show, step, cancel, samples}；首张加载失败返回 None。"""
+        px = self._px
+        n = len(samples)
+        has_nav = n > 1
+        ctrl_h = px(30) if has_nav else 0
+        cv = tk.Canvas(parent, width=cw, height=ch + ctrl_h, bg=PANEL,
+                       highlightthickness=0, bd=0)
+        cv.pack(anchor=anchor)
+        state = {"i": 0, "job": None, "photo": None}
+
+        def load(k):
+            try:
+                crop = self._sample_crop(samples[k])
+                if crop is None:
+                    return None
+                return self._fit_crop_photo(crop, cw, ch)
+            except Exception:
+                return None
+
+        first = None
+        for k in range(n):
+            first = load(k)
+            if first is not None:
+                state["i"] = k
+                break
+        if first is None:
+            return None
+        state["photo"] = first
+        img_item = cv.create_image(0, 0, anchor="nw", image=first, tags=("img",))
+        if on_open is not None:
+            cv.configure(cursor="hand2")
+            cv.tag_bind("img", "<Button-1>", lambda e: on_open(samples[state["i"]]))
+
+        def show(k):
+            k %= n
+            photo = load(k)
+            if photo is None:
+                return
+            state["i"] = k
+            state["photo"] = photo
+            try:
+                if not cv.winfo_exists():
+                    return
+                cv.itemconfigure(img_item, image=photo)
+                if has_nav:
+                    cv.itemconfigure("cnt", text=f"{k + 1} / {n}")
+            except tk.TclError:
+                pass
+
+        def step(d):
+            if n > 1:
+                show(state["i"] + d)
+
+        if has_nav:
+            cy = ch + px(15)
+            asz = px(22)
+            cv.create_text(cw // 2, cy, text=f"{state['i'] + 1} / {n}",
+                           fill=DIM, font=FONT_B, tags=("cnt",))
+
+            def arrow(side, x, delta):
+                tag = "ar_" + side
+                item = cv.create_image(x, cy, image=self._ref_arrow_photo(side, False, asz),
+                                       tags=(tag,))
+
+                def hover(on, _e=None, it=item, s=side):
+                    try:
+                        cv.itemconfigure(it, image=self._ref_arrow_photo(s, on, asz))
+                        if on_open is None:
+                            cv.configure(cursor="hand2" if on else "")
+                    except tk.TclError:
+                        pass
+
+                cv.tag_bind(tag, "<Enter>", lambda e, _h=hover: _h(True))
+                cv.tag_bind(tag, "<Leave>", lambda e, _h=hover: _h(False))
+                cv.tag_bind(tag, "<Button-1>", lambda e, dd=delta: step(dd))
+
+            arrow("left", px(11) + asz // 2, -1)
+            arrow("right", cw - px(11) - asz // 2, 1)
+
+        def cancel():
+            job = state.get("job")
+            state["job"] = None
+            if job is not None:
+                try:
+                    cv.after_cancel(job)
+                except Exception:
+                    pass
+
+        def tick():
+            state["job"] = None
+            try:
+                if not cv.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            show(state["i"] + 1)
+            try:
+                state["job"] = cv.after(REF_CYCLE_MS, tick)
+            except tk.TclError:
+                state["job"] = None
+
+        if has_nav and autoplay:
+            state["job"] = cv.after(REF_CYCLE_MS, tick)
+        if tip:
+            self._attach_tip(cv, tip)
+        return {"canvas": cv, "state": state, "show": show, "step": step,
+                "cancel": cancel, "samples": samples}
 
     def _sample_crop(self, sample):
         """取示例裁剪图（懒加载：标注兜底样本首次显示时才从原图裁，结果缓存回样本字典）。"""
@@ -3399,71 +3568,9 @@ class App:
         self.log(f"已跳到示例原图：{self._img_display_name(self.images[idx])}")
 
     def _cancel_ref_job(self):
-        job = getattr(self, "_ref_job", None)
-        box = getattr(self, "class_ref_box", None)
-        self._ref_job = None
-        if job is not None and box is not None:
-            try:
-                box.after_cancel(job)
-            except Exception:
-                pass
-
-    def _ref_open_current(self, _e=None):
-        """点击面板示例图：按当前轮播下标跳到对应原图并选中框。"""
-        samples = getattr(self, "_ref_samples", [])
-        if samples:
-            self._goto_sample(samples[getattr(self, "_ref_index", 0) % len(samples)])
-
-    def _ref_show(self):
-        """按当前轮播下标刷新面板示例图与计数（按需渲染 PhotoImage）。"""
-        samples = getattr(self, "_ref_samples", [])
-        lab = getattr(self, "_ref_img_label", None)
-        if not samples or lab is None:
-            return
-        try:
-            if not lab.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        self._ref_index = self._ref_index % len(samples)
-        cw, ch = getattr(self, "_ref_cell", (self._px(132), self._px(104)))
-        try:
-            crop = self._sample_crop(samples[self._ref_index])
-            if crop is None:
-                return
-            self._ref_photo = self._fit_crop_photo(crop, cw, ch)
-            lab.configure(image=self._ref_photo)
-        except Exception:
-            return
-        idx_lab = getattr(self, "_ref_idx_label", None)
-        if idx_lab is not None:
-            try:
-                idx_lab.configure(text=f"{self._ref_index + 1}/{len(samples)}")
-            except tk.TclError:
-                pass
-
-    def _ref_step(self, delta):
-        samples = getattr(self, "_ref_samples", [])
-        if len(samples) < 2:
-            return
-        self._ref_index = (getattr(self, "_ref_index", 0) + delta) % len(samples)
-        self._ref_show()
-
-    def _ref_tick(self):
-        """轮播定时器：自动切下一张并续约。"""
-        self._ref_job = None
-        samples = getattr(self, "_ref_samples", [])
-        if len(samples) < 2:
-            return
-        self._ref_step(1)
-        box = getattr(self, "class_ref_box", None)
-        if box is None:
-            return
-        try:
-            if box.winfo_exists():
-                self._ref_job = box.after(REF_CYCLE_MS, self._ref_tick)
-        except tk.TclError:
-            self._ref_job = None
+        ctl = getattr(self, "_ref_ctl", None)
+        if ctl is not None:
+            ctl["cancel"]()
 
     def _refresh_class_ref(self):
         box = getattr(self, "class_ref_box", None)
@@ -3474,72 +3581,38 @@ class App:
         idx = sel[0] if sel else self.sel_class
         name = self.classes[idx] if 0 <= idx < len(self.classes) else None
         samples = self._material_samples(name) if name else []
-        sig = (name, len(samples), id(self.ai_manifest))
+        sig = (name, len(samples), id(self.ai_manifest), _CURRENT_THEME)
         if getattr(self, "_ref_sig", None) == sig and getattr(self, "_ref_built", False):
             return  # 同一物料示例未变：保留轮播当前位置，不重绘不重置
         self._cancel_ref_job()
+        self._ref_ctl = None
         for w in box.winfo_children():
             w.destroy()
         self._ref_sig = sig
         self._ref_built = True
         self._ref_samples = samples
-        self._ref_index = 0
-        self._ref_photo = None
-        self._ref_img_label = None
-        self._ref_idx_label = None
         if name is None:
             tk.Label(box, text="选中物料查看示例图", bg=PANEL, fg=DIM,
                      font=FONT_S, anchor="w").pack(fill="x")
             return
-        title = f"示意图 · {name}"
-        tk.Label(box, text=title, bg=PANEL, fg=DIM, font=FONT_S, anchor="w",
-                 justify="left", wraplength=px(140)).pack(fill="x")
+        trow = tk.Frame(box, bg=PANEL)
+        trow.pack(fill="x", pady=(0, px(3)))
+        tk.Frame(trow, bg=GREEN, width=px(3), height=px(12)).pack(side="left", padx=(0, px(5)))
+        tk.Label(trow, text="示意图", bg=PANEL, fg=TEXT, font=FONT_B).pack(side="left")
+        tk.Label(trow, text=" · " + name, bg=PANEL, fg=DIM, font=FONT_S).pack(side="left")
         if not samples:
             tk.Label(box, text="暂无示例图（该物料还没有标注框）", bg=PANEL, fg=DIM,
-                     font=FONT_S, anchor="w").pack(fill="x")
+                     font=FONT_S, anchor="w").pack(fill="x", pady=(px(2), 0))
             return
-        body = tk.Frame(box, bg=PANEL)
-        body.pack(fill="x", pady=(px(2), 0))
-        cw, ch = px(132), px(104)
-        self._ref_cell = (cw, ch)
-        first_crop, first_idx = None, 0
-        for k, smp in enumerate(samples):
-            try:
-                c = self._sample_crop(smp)
-            except Exception:
-                c = None
-            if c is not None:
-                first_crop, first_idx = c, k
-                break
-        if first_crop is None:
+        ctl = self._build_ref_carousel(
+            box, samples, px(132), px(104), on_open=self._goto_sample, anchor="w",
+            tip="示例图轮播（从原图按标注框裁出，等比不拉伸）；点击图片跳到该原图并选中此框")
+        if ctl is None:
             tk.Label(box, text="示例图加载失败", bg=PANEL, fg=DIM,
                      font=FONT_S, anchor="w").pack(fill="x")
             self._ref_samples = []
             return
-        self._ref_index = first_idx
-        self._ref_photo = self._fit_crop_photo(first_crop, cw, ch)
-        lab = tk.Label(body, image=self._ref_photo, bg=DEEP, bd=0, highlightthickness=1,
-                       highlightbackground=BORDER, cursor="hand2")
-        lab.pack(anchor="w")
-        self._ref_img_label = lab
-        lab.bind("<Button-1>", self._ref_open_current)
-        self._attach_tip(
-            lab, "示例图轮播（从原图按标注框裁出，等比缩放不放形）；点击跳到该原图并选中此框")
-        if len(samples) > 1:
-            ctl = tk.Frame(body, bg=PANEL)
-            ctl.pack(fill="x", pady=(px(3), 0))
-            prev = tk.Label(ctl, text="◀", bg=FIELD, fg=TEXT, font=FONT_S,
-                            padx=px(8), pady=px(2), cursor="hand2")
-            prev.pack(side="left")
-            prev.bind("<Button-1>", lambda e: self._ref_step(-1))
-            self._ref_idx_label = tk.Label(ctl, text=f"{first_idx + 1}/{len(samples)}",
-                                           bg=PANEL, fg=DIM, font=FONT_S, padx=px(8))
-            self._ref_idx_label.pack(side="left")
-            nxt = tk.Label(ctl, text="▶", bg=FIELD, fg=TEXT, font=FONT_S,
-                           padx=px(8), pady=px(2), cursor="hand2")
-            nxt.pack(side="left")
-            nxt.bind("<Button-1>", lambda e: self._ref_step(1))
-            self._ref_job = box.after(REF_CYCLE_MS, self._ref_tick)
+        self._ref_ctl = ctl
 
     def _refresh_verify_bar(self):
         self.model_btn.configure(state="normal")
@@ -6899,90 +6972,20 @@ class App:
         if samples:
             top_row = tk.Frame(win, bg=PANEL)
             top_row.pack(fill="x", padx=px(16), pady=(px(12), 0))
-            tk.Label(top_row, text=f"示意图（轮播，从原图按标注框裁出，等比缩放；共 {len(samples)} 张）",
-                     bg=PANEL, fg=DIM, font=FONT_S).pack(anchor="w")
-            pic_row = tk.Frame(top_row, bg=PANEL)
-            pic_row.pack(fill="x", pady=(px(4), 0))
-            cw, ch = px(220), px(150)
-            self._mat_props_photos = []
-            state = {"i": 0}
-            idx_lab = None
-            first_crop = None
-            first_i = 0
-            for k, smp in enumerate(samples):
-                try:
-                    c = self._sample_crop(smp)
-                except Exception:
-                    c = None
-                if c is not None:
-                    first_crop, first_i = c, k
-                    break
-            if first_crop is not None:
-                state["i"] = first_i
-                try:
-                    ph0 = self._fit_crop_photo(first_crop, cw, ch)
-                except Exception:
-                    ph0 = None
-                if ph0 is not None:
-                    self._mat_props_photos.append(ph0)
-                    img_lab = tk.Label(pic_row, image=ph0, bg=DEEP, bd=0,
-                                       highlightthickness=1, highlightbackground=BORDER)
-                    img_lab.pack(side="left")
-
-                    def show(i):
-                        n = len(samples)
-                        state["i"] = i % n
-                        try:
-                            crop = self._sample_crop(samples[state["i"]])
-                            if crop is None:
-                                return
-                            photo = self._fit_crop_photo(crop, cw, ch)
-                        except Exception:
-                            return
-                        self._mat_props_photos = [photo]
-                        try:
-                            if not img_lab.winfo_exists():
-                                return
-                            img_lab.configure(image=photo)
-                            if idx_lab is not None:
-                                idx_lab.configure(text=f"{state['i'] + 1}/{n}")
-                        except tk.TclError:
-                            pass
-
-                    def step(d):
-                        show(state["i"] + d)
-
-                    def tick():
-                        try:
-                            if not win.winfo_exists():
-                                return
-                        except tk.TclError:
-                            return
-                        step(1)
-                        try:
-                            win.after(REF_CYCLE_MS, tick)
-                        except tk.TclError:
-                            pass
-
-                    ctl = tk.Frame(top_row, bg=PANEL)
-                    ctl.pack(fill="x", pady=(px(4), 0))
-                    if len(samples) > 1:
-                        prev = tk.Label(ctl, text="◀", bg=FIELD, fg=TEXT, font=FONT_S,
-                                        padx=px(8), pady=px(2), cursor="hand2")
-                        prev.pack(side="left")
-                        prev.bind("<Button-1>", lambda e: step(-1))
-                        idx_lab = tk.Label(ctl, text=f"{first_i + 1}/{len(samples)}",
-                                           bg=PANEL, fg=DIM, font=FONT_S, padx=px(8))
-                        idx_lab.pack(side="left")
-                        nxt = tk.Label(ctl, text="▶", bg=FIELD, fg=TEXT, font=FONT_S,
-                                       padx=px(8), pady=px(2), cursor="hand2")
-                        nxt.pack(side="left")
-                        nxt.bind("<Button-1>", lambda e: step(1))
-                        win.after(REF_CYCLE_MS, tick)
-                    else:
-                        idx_lab = tk.Label(ctl, text=f"{first_i + 1}/{len(samples)}",
-                                           bg=PANEL, fg=DIM, font=FONT_S)
-                        idx_lab.pack(side="left")
+            hrow = tk.Frame(top_row, bg=PANEL)
+            hrow.pack(fill="x")
+            tk.Frame(hrow, bg=GREEN, width=px(3), height=px(14)).pack(
+                side="left", padx=(0, px(6)))
+            tk.Label(hrow, text="示意图", bg=PANEL, fg=TEXT, font=FONT_B).pack(side="left")
+            tk.Label(hrow, text=f" · {name}（{len(samples)} 张）", bg=PANEL, fg=DIM,
+                     font=FONT_S).pack(side="left")
+            tk.Label(hrow, text="轮播 · 原图按标注框裁出，等比不拉伸", bg=PANEL, fg=MUTED,
+                     font=FONT_S).pack(side="right")
+            holder = tk.Frame(top_row, bg=PANEL)
+            holder.pack(fill="x", pady=(px(6), 0))
+            self._mat_props_ctl = self._build_ref_carousel(
+                holder, samples, px(240), px(160), on_open=None, anchor="center",
+                tip="示意图轮播（从原图按标注框裁出，等比不拉伸）；可点左右箭头翻看或自动轮播")
         body = tk.Frame(win, bg=PANEL)
         body.pack(fill="both", expand=True, padx=px(16), pady=px(14))
         body.columnconfigure(1, weight=1)
