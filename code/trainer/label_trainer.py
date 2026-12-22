@@ -32,7 +32,8 @@ from ltcore.db import Database, LlmConfigStore, ProjectStore
 from ltcore.keyframes import select_keyframes_for_project, split_images_by_source
 from ltcore.llm import (_crop_rect, _padded_rect, annotate_batch, build_manifest,
                         detect_boxes, llm_chat, manifest_frame_boxes, prompt_signature)
-from ltcore.llm_v2 import annotate_v2, archive_manual_crops, pipeline_signature_v2
+from ltcore.llm_v2 import (annotate_v2, archive_manual_crops, build_hierarchy,
+                           pipeline_signature_v2)
 from ltcore.media import (MATERIAL_TEMPLATE_NAME, ONTOLOGY_COLUMNS,
                           copy_photos_with_policy,
                           img_display_name, label_path, probe_video, read_classes,
@@ -2599,7 +2600,7 @@ class App:
         self.cls_count_label.pack(side="left")
         row = tk.Frame(mat, bg=PANEL)
         row.pack(fill="x", padx=px(12), pady=(px(6), 0))
-        for c in range(6):
+        for c in range(7):
             row.columnconfigure(c, weight=1, uniform="maticon")
         self._icon_btn(row, "✎", self.edit_class_properties,
                        "编辑物料属性（名称/说明/品类/材质/形态/结构/用途），也可双击物料"
@@ -2619,6 +2620,9 @@ class App:
         self._icon_btn(row, "↑", self.export_material_template,
                        "导出物料清单模板（含本体元数据）"
                        ).grid(row=0, column=5, sticky="ew", padx=(px(2), 0))
+        self._icon_btn(row, "≣", self._show_hierarchy_win,
+                       "is-a 层级视图（物料 → 品类 → 类），双击叶子定位到列表"
+                       ).grid(row=0, column=6, sticky="ew", padx=(px(2), 0))
         lf2 = tk.Frame(mat, bg=PANEL)
         lf2.pack(fill="both", expand=True, padx=px(12), pady=(px(6), px(2)))
         self.class_ref_label = tk.Label(mat, bg=FIELD, fg=DIM, font=FONT_S, anchor="w",
@@ -5070,6 +5074,47 @@ class App:
         win.bind("<Escape>", lambda e: win.destroy())
         win.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>"))
         win.focus_set()
+
+    def _show_hierarchy_win(self):
+        """is-a 层级视图：物料 → kind（上位品类词） → 类；只读，双击叶子定位到列表。"""
+        h = build_hierarchy(self.classes, self.material_metas)
+        win = tk.Toplevel(self.root)
+        win.title("物料 is-a 层级")
+        win.configure(bg=PANEL)
+        win.geometry(f"{px(520)}x{px(560)}")
+        st = ttk.Style(win)
+        st.configure("Hier.Treeview", background=FIELD, foreground=TEXT,
+                     fieldbackground=FIELD, font=FONT_S, rowheight=px(22))
+        st.map("Hier.Treeview", background=[("selected", GREEN_DIM)],
+               foreground=[("selected", GREEN)])
+        tree = ttk.Treeview(win, style="Hier.Treeview", show="tree", selectmode="browse")
+        sb = ttk.Scrollbar(win, orient="vertical", command=tree.yview,
+                           style="Slim.Vertical.TScrollbar")
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True, padx=px(8), pady=px(8))
+        root = tree.insert("", "end", text="物料", open=True)
+
+        def add_group(label, names):
+            gid = tree.insert(root, "end", text=f"{label}（{len(names)}）", open=True)
+            for n in names:
+                idx = self.classes.index(n)
+                tag = f"hier{idx}"
+                tree.tag_configure(tag, foreground=class_color(idx))
+                tree.insert(gid, "end", text=n, tags=(tag,))
+
+        for k in sorted(h["groups"]):
+            add_group(k, h["groups"][k])
+        if h["ungrouped"]:
+            add_group("未分组（缺 kind 或未上位抽象）", h["ungrouped"])
+
+        def dbl(_e):
+            txt = tree.item(tree.focus(), "text")
+            if txt in self.classes:
+                self.sel_class = self.classes.index(txt)
+                self._refresh_classes()
+        tree.bind("<Double-Button-1>", dbl)
+        win.bind("<Escape>", lambda e: win.destroy())
 
     def _refresh_counts(self):
         self.counts = [0] * len(self.classes)

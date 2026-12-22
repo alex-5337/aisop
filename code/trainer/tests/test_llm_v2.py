@@ -615,6 +615,8 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["stats"]["detect_calls"], n)
         self.assertIn("测试蓝盒", res["names"])
         self.assertEqual(len(res["tracks"]), 2)
+        self.assertIn("hierarchy", res)
+        self.assertEqual(set(res["hierarchy"]["parent"]), set(res["names"]))
         for tr in res["tracks"]:
             self.assertEqual(tr["class"], "测试蓝盒")
             self.assertEqual(len(tr["members"]), n)
@@ -997,6 +999,23 @@ class TestArchiveManualCrops(unittest.TestCase):
         self.assertEqual(llm_v2.archive_manual_crops(None, self.img, [("甲", BOX_A)]), (0, 0))
 
 
+class TestBuildHierarchy(unittest.TestCase):
+    def test_groups_by_kind_and_ungrouped(self):
+        h = llm_v2.build_hierarchy(
+            ["牛皮纸包装包裹", "纸包包裹", "白色泡沫", "纸箱", "标签"],
+            {"牛皮纸包装包裹": {"kind": "包"}, "纸包包裹": {"kind": "包"},
+             "白色泡沫": {"kind": "泡沫"}, "纸箱": {}, "标签": {"kind": "标签"}})
+        self.assertEqual(h["groups"], {"包": ["牛皮纸包装包裹", "纸包包裹"],
+                                       "泡沫": ["白色泡沫"]})
+        self.assertEqual(h["ungrouped"], ["纸箱", "标签"])
+        self.assertEqual(h["parent"]["牛皮纸包装包裹"], "包")
+        self.assertEqual(h["parent"]["纸箱"], "")
+
+    def test_empty_names_gives_empty_tree(self):
+        h = llm_v2.build_hierarchy([], {})
+        self.assertEqual(h, {"parent": {}, "groups": {}, "ungrouped": []})
+
+
 class TestValidateOntology(unittest.TestCase):
     def test_flags_accidental_color_length_and_empty_meta(self):
         issues = llm_v2.validate_ontology(
@@ -1015,6 +1034,16 @@ class TestValidateOntology(unittest.TestCase):
     def test_baseline_classes_skipped(self):
         self.assertEqual(llm_v2.validate_ontology(["白色泡沫衬垫"], {}, {},
                                                   baseline=["白色泡沫衬垫"]), [])
+
+    def test_kind_missing_or_not_abstract_flagged(self):
+        issues = llm_v2.validate_ontology(
+            ["新类甲", "新类乙", "新类丙"], {},
+            {"新类乙": {"kind": "新类乙"}, "新类丙": {"kind": "包装辅材/建材"}},
+            baseline=[])
+        by = {d["name"]: d["issues"] for d in issues}
+        self.assertTrue(any("上位品类词" in i for i in by["新类甲"]))
+        self.assertTrue(any("上位抽象" in i for i in by["新类乙"]))
+        self.assertTrue(any("上位通用词" in i for i in by["新类丙"]))
 
     def test_label_carrier_must_name_by_content(self):
         issues = llm_v2.validate_ontology(

@@ -1183,9 +1183,34 @@ def validate_ontology(names, desc, meta, baseline=()):
                 issues.append("标签类未按承载内容命名")
         if not any(str(mt.get(k, "") or "").strip() for k in ONTOLOGY_FIELDS):
             issues.append("本质属性五元组全空")
+        k = str(mt.get("kind", "") or "").strip()
+        if not k:
+            issues.append("缺上位品类词(kind)，未入层级")
+        elif k == n:
+            issues.append("kind 与类名相同，未上位抽象")
+        elif len(k) > 4 or "/" in k:
+            issues.append("kind 非2~4字上位通用词")
         if issues:
             out.append({"name": n, "issues": issues})
     return out
+
+
+def build_hierarchy(names, meta):
+    """is-a 层级：物料 → kind（上位品类词） → 类。确定性构建，零额外 LLM 成本。
+
+    返回 {"parent": {类: kind}, "groups": {kind: [类…]}, "ungrouped": [类…]}；
+    kind 缺失或与类名相同（未上位抽象）进 ungrouped，validate_ontology 会同时记复核。
+    """
+    parent, groups, ungrouped = {}, {}, []
+    for n in names:
+        k = str((meta.get(n) or {}).get("kind", "") or "").strip()
+        if not k or k == n:
+            parent[n] = ""
+            ungrouped.append(n)
+            continue
+        parent[n] = k
+        groups.setdefault(k, []).append(n)
+    return {"parent": parent, "groups": groups, "ungrouped": ungrouped}
 
 
 def archive_manual_crops(project_root, img_path, entries):
@@ -1234,7 +1259,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     if not images:
         return {"names": list(existing_classes or []), "desc": {}, "meta": {}, "aliases": {},
                 "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [],
-                "stats": {}, "feedback": {}, "keyframes": []}
+                "stats": {}, "feedback": {}, "keyframes": [],
+                "hierarchy": build_hierarchy(existing_classes or [], existing_meta or {})}
     if progress is not None:
         progress.clear()
         progress.update({"stage": "detect", "label": "找框", "done": 0, "total": len(images)})
@@ -1774,7 +1800,8 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     return {"names": class_names, "desc": desc_out, "meta": meta_out,
             "aliases": alias_map, "dictionary": final_defs, "refs": refs,
             "frames": frames, "tracks": tracks_out, "review": review, "stats": stats,
-            "feedback": feedback, "v2": True, "keyframes": []}
+            "feedback": feedback, "v2": True, "keyframes": [],
+            "hierarchy": build_hierarchy(class_names, meta_out)}
 
 
 class _Cancelled(Exception):
