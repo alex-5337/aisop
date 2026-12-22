@@ -587,8 +587,10 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "detect":
                 seed = _frame_seed(images[0])
                 detect_calls.append(seed)
-                objs = [{"box": _px(BOX_A), "confidence": "high"},
-                        {"box": _px(BOX_B), "confidence": "high"}]
+                objs = [{"box": _px(BOX_A), "confidence": "high",
+                         "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}},
+                        {"box": _px(BOX_B), "confidence": "high",
+                         "meta": {"kind": "盒", "material": "硬塑料"}}]
                 if seed % 2 == 1:
                     objs.append({"box": _px(BOX_B), "confidence": "high"})
                 return {"objects": objs}
@@ -619,6 +621,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(set(res["hierarchy"]["parent"]), set(res["names"]))
         self.assertTrue(set(res["hierarchy"]["parent"].values())
                         <= set(llm_v2.ONTOLOGY_KIND_PRESETS))
+        # 找框初判属性：精看留空的字段用初判回填
+        self.assertEqual(res["meta"]["测试蓝盒"]["material"], "硬塑料")
+        self.assertEqual(res["meta"]["测试蓝盒"]["form"], "方形")
         for tr in res["tracks"]:
             self.assertEqual(tr["class"], "测试蓝盒")
             self.assertEqual(len(tr["members"]), n)
@@ -1000,6 +1005,41 @@ class TestArchiveManualCrops(unittest.TestCase):
 
     def test_no_project_root_is_noop(self):
         self.assertEqual(llm_v2.archive_manual_crops(None, self.img, [("甲", BOX_A)]), (0, 0))
+
+
+class TestDetectMeta(unittest.TestCase):
+    def test_parse_meta_and_truncate(self):
+        obj = {"objects": [{"box": [100, 100, 300, 300], "confidence": "high",
+                            "meta": {"kind": "盒", "material": "x" * 60, "form": ""}}]}
+        out = _parse_detections(obj, 1000, 1000)
+        self.assertEqual(out[0]["meta"]["kind"], "盒")
+        self.assertEqual(len(out[0]["meta"]["material"]), 40)
+        self.assertNotIn("form", out[0]["meta"])
+
+    def test_parse_missing_or_bad_meta(self):
+        out = _parse_detections(
+            {"objects": [{"box": [100, 100, 300, 300], "meta": "bad"}]}, 1000, 1000)
+        self.assertEqual(out[0]["meta"], {})
+
+    def test_tracklet_inherits_meta(self):
+        dets = [{"box": list(BOX_A), "confidence": "high", "meta": {"kind": "盒"}}]
+        tks = llm_v2.build_geometry_tracklets([dets, dets])
+        self.assertEqual(tks[0]["members"][0]["meta"], {"kind": "盒"})
+        self.assertEqual(tks[0]["members"][1]["meta"], {"kind": "盒"})
+
+    def test_initial_meta_picks_largest_area(self):
+        tr = {"members": [
+            {"box": [0, 0, 0.1, 0.1], "meta": {"kind": "小"}},
+            {"box": [0, 0, 0.5, 0.5], "meta": {"kind": "大"}},
+            {"box": [0, 0, 0.9, 0.9], "meta": {}}]}
+        self.assertEqual(llm_v2._track_initial_meta(tr), {"kind": "大"})
+        self.assertEqual(llm_v2._track_initial_meta({"members": []}), {})
+
+    def test_detect_prompt_includes_kinds_and_meta(self):
+        p = llm_v2.build_detect_prompt(kinds=("盒", "其他"))
+        self.assertIn("盒、其他", p)
+        self.assertIn("meta", llm_v2.DETECT_PROMPT)
+        self.assertIn("meta", llm_v2.DETECT_MISS_PROMPT)
 
 
 class TestDetectCrops(unittest.TestCase):

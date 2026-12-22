@@ -1,6 +1,6 @@
 """大模型标注流程 v2（智能抽帧 + ReID 粗筛 + 大模型仲裁 方案）。
 
-主线：全帧只读一次找框（无类别）→ 相邻帧几何短轨 → ReID 外观指纹粗筛 + 置信度分流
+主线：全帧只读一次找框 + 本质属性初判 + 切图存档（无类别名）→ 相邻帧几何短轨 → ReID 外观指纹粗筛 + 置信度分流
 （高相似自动合并 / 中相似送大模型仲裁 / 低相似保留）→ 大模型批量仲裁 → 缺口定向补查
 → 全项目词典 → 逐轨迹闭集定类 → 人工抽检（只处理冲突/低置信）→ 数据回流权重。
 
@@ -46,7 +46,8 @@ MAX_GAP_CHECKS = 200  # 缺口补查预算上限：超出只查前这些帧，�
 FEEDBACK_WEIGHTS = {"human": 1.0, "vlm": 0.7, "auto": 0.3}
 
 DETECT_PROMPT = (
-    "你是目标检测标注员。请找出图中所有可独立计数的标注目标（物料/实体物品），只输出检测框，不要命名或分类。\n"
+    "你是目标检测标注员。请找出图中所有可独立计数的标注目标（物料/实体物品），"
+    "输出检测框和本质属性初判，不要命名。\n"
     "什么算目标：独立存在的实体物品，例如包装物、零部件、工具、电子设备、线缆、日用品等。\n"
     "什么不算：人体和身体部位、衣物鞋帽等穿戴物、桌面/地面/墙面/门窗等固定结构、家具和场景设施、灯光、阴影、反光、残影。\n"
     "要求：\n"
@@ -59,16 +60,25 @@ DETECT_PROMPT = (
     "即使颜色与背景相近、被产品部分压住，也要框出可见部分。"
     "与箱体一体成型的隔板/隔层/内衬属于箱体结构，不单独成框。\n"
     "6. box 用 0~1000 的归一化整数坐标 [x1,y1,x2,y2]（左上到右下）。\n"
-    "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\"}]}；"
+    "7. 每个目标同时初判本体本质属性 meta（跨照片稳定的固有属性，各≤20字，看不清留空不猜）：\n"
+    "   kind 品类（上位品类词）、material 材质（种类+质感）、form 形态（几何+比例+厚薄+轮廓）、"
+    "structure 结构（部件/开合/连接/封装；标签类写承载内容）、function 用途（作用+对象）。\n"
+    "   颜色/绝对大小/方位/姿态/数量/遮挡/光照等偶然属性不得写入 meta。\n"
+    "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\","
+    "\"meta\":{\"kind\":\"\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"}}]}；"
     "没有目标输出 {\"objects\":[]}。confidence 只表示你对“这是一个独立物体”的把握。"
 )
 
 
-def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None):
-    """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）。"""
+def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None):
+    """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）
+    与本项目品类词表（供 meta.kind 初判选词）。"""
+    base = DETECT_PROMPT
+    if kinds:
+        base += "\nmeta.kind 品类词优先从本项目词表选：" + "、".join(kinds) + "。"
     names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
     if not names:
-        return DETECT_PROMPT
+        return base
     desc = existing_desc or {}
     lines = []
     for n in names:
@@ -76,11 +86,11 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
         lines.append("- " + n + ("：" + d if d else ""))
     listing = "\n".join(lines)
     if auto_add:
-        return (DETECT_PROMPT
+        return (base
                 + "\n补充：本项目已有标注类别及其定义如下（只用于帮助判断目标范围，本步不要输出类别名）：\n"
                 + listing
                 + "\n画面中若存在清单之外、但确属独立实体物料的物体，也照常框出。")
-    return (DETECT_PROMPT
+    return (base
             + "\n补充：本项目要标注的目标类别只有以下类别及其定义（仅用于判断目标范围，"
               "本步不要输出类别名）：\n" + listing
             + "\n只框属于以上类别的独立物体；不属于以上类别的（人员衣物、家具、场景设施等）不要框。")
@@ -93,7 +103,10 @@ DETECT_MISS_PROMPT = (
     "不算：人体/衣物、家具、桌面/地面/墙面等固定结构、灯光/阴影/反光、与箱体一体成型的隔板/隔层。\n"
     "只输出漏掉的目标，每个独立目标一个框，框紧贴可见轮廓；并排/堆叠的多个物体分别成框；已框过的不要重复输出。\n"
     "box 用 0~1000 归一化整数坐标 [x1,y1,x2,y2]（相对原图）。\n"
-    "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\"}]}；"
+    "每个目标同时初判本质属性 meta（kind/material/form/structure/function，各≤20字，看不清留空，"
+    "不写颜色/大小/方位等偶然属性），不要命名。\n"
+    "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\","
+    "\"meta\":{\"kind\":\"\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"}}]}；"
     "没有遗漏输出 {\"objects\":[]}。"
 )
 
@@ -257,7 +270,7 @@ def _norm_xywh_from_xyxy(vals, im_w=None, im_h=None):
 
 
 def _parse_detections(obj, im_w, im_h):
-    """解析找框响应为 [{box:[x,y,w,h], confidence:high|low}]。"""
+    """解析找框响应为 [{box:[x,y,w,h], confidence:high|low, meta:{本质属性}}]。"""
     if isinstance(obj, dict):
         items = obj.get("objects") or obj.get("detections") or obj.get("boxes") or []
     elif isinstance(obj, list):
@@ -277,7 +290,10 @@ def _parse_detections(obj, im_w, im_h):
         conf = str(it.get("confidence") or "high").strip().lower()
         if conf not in ("high", "low"):
             conf = "high" if conf in ("medium", "mid", "normal") else "low"
-        out.append({"box": box, "confidence": conf})
+        mt = it.get("meta") if isinstance(it.get("meta"), dict) else {}
+        meta = {k: str(mt.get(k, "") or "").strip()[:40] for k in ONTOLOGY_FIELDS}
+        out.append({"box": box, "confidence": conf,
+                    "meta": {k: v for k, v in meta.items() if v}})
     # 只清理同一次输出内部几乎完全重叠的重复框（不跨两次读取做并集）。
     keep = []
     for d in out:
@@ -394,7 +410,8 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
         nonlocal next_uid
         tr = {"uid": next_uid, "members": [{"fi": t, "box": list(det["box"]),
                                              "confidence": det.get("confidence", "high"),
-                                             "crop": det.get("crop")}],
+                                             "crop": det.get("crop"),
+                                             "meta": dict(det.get("meta") or {})}],
               "last_t": t, "last_box": list(det["box"]), "vel": (0.0, 0.0),
               "links": []}
         next_uid += 1
@@ -435,7 +452,8 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
                 tr["vel"] = (0.5 * tr["vel"][0] + 0.5 * vx, 0.5 * tr["vel"][1] + 0.5 * vy)
             tr["members"].append({"fi": t, "box": list(det["box"]),
                                   "confidence": det.get("confidence", "high"),
-                                  "crop": det.get("crop")})
+                                  "crop": det.get("crop"),
+                                  "meta": dict(det.get("meta") or {})})
             tr["last_t"] = t; tr["last_box"] = list(det["box"])
             matched_j.add(j)
         for j, det in enumerate(dets):
@@ -450,6 +468,19 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
 def _median_area(tr):
     a = sorted(_bbox_area(m["box"]) for m in tr["members"])
     return a[len(a) // 2] if a else 1e-12
+
+
+def _track_initial_meta(tr):
+    """轨迹的找框初判属性：取框面积最大（细节最可见）且带属性的成员 meta。确定性。"""
+    best, best_area = {}, -1.0
+    for m in tr["members"]:
+        mt = m.get("meta") or {}
+        if not mt:
+            continue
+        a = _bbox_area(m["box"])
+        if a > best_area:
+            best, best_area = mt, a
+    return dict(best)
 
 
 # ---------- 图像缓存（避免同一帧反复开图裁剪） ----------
@@ -1366,7 +1397,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     cancel = cancel or _NeverCancel()
     seqs = _group_sequences(images, project_root)
     rel = {p: _safe_rel(display_name, p) for p in images}
-    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc)
+    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kinds)
     img_cache = {}
 
     # ---------------- 1) 全帧找框（每帧只调用一次） ----------------
@@ -1593,16 +1624,31 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                        + "、".join(kinds))
 
     def _desc_job(i):
-        ims = _view_images(all_tracks[i]["seq"], view_specs[i], img_cache, project_root)
-        r = _describe_candidate(cfg, ims, describe_prompt)
+        tr = all_tracks[i]
+        init = _track_initial_meta(tr)
+        prompt = describe_prompt
+        if init:
+            prompt += ("\n找框阶段初判属性（仅供参考，以本次精看为准，可修正）："
+                       + "；".join("%s：%s" % (k, v) for k, v in init.items()))
+
+        def _fill(r):
+            # 精看留空的属性用找框初判回填（精看优先，初判补缺）
+            if init and r.get("usable", True) and r.get("name"):
+                for k in ONTOLOGY_FIELDS:
+                    if not r["meta"].get(k) and init.get(k):
+                        r["meta"][k] = init[k]
+            return r
+
+        ims = _view_images(tr["seq"], view_specs[i], img_cache, project_root)
+        r = _fill(_describe_candidate(cfg, ims, prompt))
         if r.get("usable", True) and r.get("name"):
             return r
         # 多视图合判可能被个别坏视图拖成非目标：逐视图兜底，任一视图认定即采纳。
         for im in ims:
-            r1 = _describe_candidate(cfg, [im], describe_prompt)
+            r1 = _describe_candidate(cfg, [im], prompt)
             if r1.get("usable", True) and r1.get("name"):
                 r1["rescued"] = True
-                return r1
+                return _fill(r1)
         return r
     desc_res = _run_pool(list(range(len(all_tracks))), _desc_job, w, cancel,
                          progress, on_log, 10, "候选描述")
