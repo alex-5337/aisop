@@ -234,6 +234,11 @@ class DatasetMixin:
         self._load_manifest()
         self._refresh_counts()
         self._refresh_list()
+        if self.project_root is not None and self.classes:
+            try:
+                self._prune_unused_kinds()
+            except Exception:
+                pass
         self._refresh_classes()
         if self.project_root is not None:
             self.project_store.set_app_state("last_project", Path(self.project_root).name)
