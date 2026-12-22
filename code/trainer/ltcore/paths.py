@@ -4,6 +4,10 @@ import shutil
 import uuid
 from pathlib import Path
 
+# 训练器根目录与模型目录（子包内代码不再用 __file__ 反推层级）
+TRAINER_ROOT = Path(__file__).resolve().parent.parent
+MODELS_DIR = TRAINER_ROOT / "models"
+
 
 def find_runtime_root(here):
     """向上查找含 common/ 的运行根目录；独立部署时返回 None。"""

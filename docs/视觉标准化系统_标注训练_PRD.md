@@ -186,9 +186,9 @@
         入口/兼容门面 label_trainer.py（导出 App/main 及兼容符号）
         │ 调用
 核心层  ltcore
-        ├─ 采集与选帧  media.py（抽帧/探测/复制） + keyframes.py（变化驱动选帧）
-        ├─ 盘点与标注  llm.py（盘点/闭集批量标注/NMS）
-        ├─ 项目持久化  projects.py（项目服务/关键帧缓存/手动覆盖/标注版本） + db.py（SQLite v14）
+        ├─ 采集与选帧  media/（扫描/标签/导入/视频抽帧/物料清单）+ keyframes.py（变化驱动选帧）
+        ├─ 盘点与标注  llm/（调用/解析/定位/跟踪/归并/清单）+ llm_v2/（提示词/几何/图像/词典 + 核心流程）
+        ├─ 项目持久化  projects/（生命周期/物料/关键帧/版本/同步 Mixin）+ db/（连接迁移/LLM 配置/仓储 Mixin，SQLite v23）
         └─ 基础设施    config.py / paths.py / security.py（DPAPI）
    │ 读写
 外部    磁盘(图片·标签) / LLM 接口 / SQLite(trainer.db) / 识别端(common/models)

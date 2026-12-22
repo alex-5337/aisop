@@ -1,0 +1,83 @@
+"""media 子包（原 media.py 拆分；对外保持 ltcore.media 全部导入名）。"""
+
+from .scanner import (
+    PROJECT_SUBDIRS,
+    scan_project_images,
+    scan_flat_images,
+    img_display_name,
+    label_path,
+    root_of,
+)
+from .labels import (
+    labeled,
+    label_text,
+    read_label_file,
+    migrate_legacy_label_text,
+    write_label_file,
+    read_classes,
+    write_classes,
+    write_data_yaml,
+    write_portable_data_yaml,
+    rewrite_data_yaml_path,
+)
+from .importer import (
+    ImportResult,
+    copy_photos_with_policy,
+)
+from .video import (
+    win_short_path,
+    probe_video,
+    smart_extract_frames,
+    video_frames_dir,
+)
+from .materials import (
+    MATERIAL_HEADERS,
+    MATERIAL_TEMPLATE_NAME,
+    ONTOLOGY_COLUMNS,
+    _ONTOLOGY_HEADER_LABELS,
+    _clean_material,
+    _match_ontology_field,
+    _is_desc_header,
+    _dedupe_material_entries,
+    _read_sheet_rows,
+    read_material_entries,
+    read_material_list,
+    write_material_template,
+)
+
+__all__ = [
+    "PROJECT_SUBDIRS",
+    "scan_project_images",
+    "scan_flat_images",
+    "img_display_name",
+    "label_path",
+    "root_of",
+    "labeled",
+    "label_text",
+    "read_label_file",
+    "migrate_legacy_label_text",
+    "write_label_file",
+    "read_classes",
+    "write_classes",
+    "write_data_yaml",
+    "write_portable_data_yaml",
+    "rewrite_data_yaml_path",
+    "ImportResult",
+    "copy_photos_with_policy",
+    "win_short_path",
+    "probe_video",
+    "smart_extract_frames",
+    "video_frames_dir",
+    "MATERIAL_HEADERS",
+    "MATERIAL_TEMPLATE_NAME",
+    "ONTOLOGY_COLUMNS",
+    "_ONTOLOGY_HEADER_LABELS",
+    "_clean_material",
+    "_match_ontology_field",
+    "_is_desc_header",
+    "_dedupe_material_entries",
+    "_read_sheet_rows",
+    "read_material_entries",
+    "read_material_list",
+    "write_material_template",
+]

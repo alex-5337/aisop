@@ -1,0 +1,119 @@
+"""大模型接口配置仓储（单行表，API Key 以 DPAPI 加密存储）。"""
+
+import json
+
+from ..config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_LLM_BASE, DEFAULT_LLM_MODEL, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
+from ..security import decrypt_secret, encrypt_secret
+
+class LlmConfigStore:
+    """大模型接口配置（单行表）：API Key 以 DPAPI 加密存储。"""
+
+    def __init__(self, db):
+        self.db = db
+
+    def load(self):
+        row = self.db.query_one(
+            "SELECT base_url, model, api_key_enc, prompt, inventory_prompt, consolidate_prompt, "
+            "locate_prompt, workers, keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg "
+            "FROM llm_config WHERE id=1")
+        if row is None:
+            cfg = {"base_url": DEFAULT_LLM_BASE, "model": DEFAULT_LLM_MODEL,
+                   "api_key": "", "prompt": DEFAULT_AI_PROMPT,
+                   "inventory_prompt": INVENTORY_PROMPT,
+                   "consolidate_prompt": CONSOLIDATE_PROMPT,
+                   "locate_prompt": LOCATE_PROMPT, "workers": DEFAULT_WORKERS,
+                   "keyframe_thr": DEFAULT_KEYFRAME_THR, "auto_add": True,
+                   "manifest_cap": UNLIMITED, "anchor_sec": 0.25,
+                   "track_cfg": dict(TRACK_TUNING_DEFAULTS)}
+            self._insert(cfg["base_url"], cfg["model"], "", cfg["prompt"],
+                         cfg["inventory_prompt"], cfg["consolidate_prompt"],
+                         cfg["workers"], cfg["keyframe_thr"], 1, UNLIMITED, 0.25,
+                         locate_prompt=LOCATE_PROMPT, track_cfg=cfg["track_cfg"])
+            return cfg
+        try:
+            anchor_sec = float(row["anchor_sec"] if row["anchor_sec"] is not None else 0.25)
+        except Exception:
+            anchor_sec = 0.25
+        if not (0.05 <= anchor_sec <= 10.0):
+            anchor_sec = 0.25
+        return {
+            "base_url": row["base_url"] or DEFAULT_LLM_BASE,
+            "model": row["model"] or DEFAULT_LLM_MODEL,
+            "api_key": decrypt_secret(row["api_key_enc"] or ""),
+            "prompt": (row["prompt"] or "").strip() or DEFAULT_AI_PROMPT,
+            "inventory_prompt": (row["inventory_prompt"] or "").strip() or INVENTORY_PROMPT,
+            "consolidate_prompt": (row["consolidate_prompt"] or "").strip() or CONSOLIDATE_PROMPT,
+            "locate_prompt": (row["locate_prompt"] or "").strip() or LOCATE_PROMPT,
+            "workers": int(row["workers"] or DEFAULT_WORKERS),
+            "keyframe_thr": float(row["keyframe_thr"]
+                                  if row["keyframe_thr"] is not None else DEFAULT_KEYFRAME_THR),
+            "auto_add": bool(row["auto_add"] if row["auto_add"] is not None else 1),
+            "manifest_cap": UNLIMITED if row["manifest_cap"] == UNLIMITED else int(row["manifest_cap"]),
+            "anchor_sec": anchor_sec,
+            "track_cfg": normalize_track_cfg(row["track_cfg"]),
+        }
+
+    def _insert(self, base_url, model, enc, prompt, inventory_prompt, consolidate_prompt,
+                workers, thr, auto_add, cap, anchor_sec=0.25, locate_prompt="", track_cfg=None):
+        cap_text = UNLIMITED if cap == UNLIMITED else str(max(1, int(cap)))
+        locate_prompt = (locate_prompt or "").strip() or LOCATE_PROMPT
+        track_json = json.dumps(normalize_track_cfg(track_cfg), ensure_ascii=False)
+        with self.db.transaction() as c:
+            c.execute(
+                "INSERT INTO llm_config(id, base_url, model, api_key_enc, prompt, "
+                "inventory_prompt, consolidate_prompt, locate_prompt, workers, "
+                "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg) "
+                "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url, "
+                "model=excluded.model, api_key_enc=excluded.api_key_enc, "
+                "prompt=excluded.prompt, inventory_prompt=excluded.inventory_prompt, "
+                "consolidate_prompt=excluded.consolidate_prompt, locate_prompt=excluded.locate_prompt, "
+                "workers=excluded.workers, keyframe_thr=excluded.keyframe_thr, "
+                "auto_add=excluded.auto_add, manifest_cap=excluded.manifest_cap, "
+                "anchor_sec=excluded.anchor_sec, track_cfg=excluded.track_cfg",
+                (base_url.strip().rstrip("/"), model.strip(), enc, prompt, inventory_prompt,
+                 consolidate_prompt, locate_prompt, workers, thr, 1 if auto_add else 0,
+                 cap_text, float(anchor_sec), track_json))
+
+    def save(self, base_url, model, api_key, prompt, workers, keyframe_thr, auto_add, manifest_cap,
+             inventory_prompt=None, consolidate_prompt=None, anchor_sec=0.25,
+             locate_prompt=None, track_cfg=None):
+        """全字段必传，无哨兵值；manifest_cap 取 UNLIMITED 或正整数。
+        盘点/归并/找框提示词留空时回落为内置预制提示词。anchor_sec 为 AI 锚点帧间隔（秒，默认 0.25）。
+        track_cfg 为跨帧串轨迹/本地跟踪/归并等高级参数（缺省用内置默认值）。"""
+        prompt = (prompt or "").strip() or DEFAULT_AI_PROMPT
+        inventory_prompt = (inventory_prompt or "").strip() or INVENTORY_PROMPT
+        consolidate_prompt = (consolidate_prompt or "").strip() or CONSOLIDATE_PROMPT
+        locate_prompt = (locate_prompt or "").strip() or LOCATE_PROMPT
+        workers = max(1, min(MAX_WORKERS, int(workers)))
+        keyframe_thr = max(0.0, min(0.9, float(keyframe_thr)))
+        try:
+            anchor_sec = float(anchor_sec)
+        except Exception:
+            anchor_sec = 0.25
+        anchor_sec = max(0.05, min(10.0, anchor_sec))
+        if manifest_cap != UNLIMITED:
+            manifest_cap = max(1, int(manifest_cap))
+        if track_cfg is None:
+            # 主设置窗口保存接口/提示词时未传高级参数 → 保留数据库里已有的值，不重置为默认
+            try:
+                track_cfg = self.load().get("track_cfg")
+            except Exception:
+                track_cfg = None
+        self._insert(base_url, model, encrypt_secret(api_key), prompt, inventory_prompt,
+                     consolidate_prompt, workers, keyframe_thr, bool(auto_add), manifest_cap,
+                     anchor_sec, locate_prompt, track_cfg)
+
+    def set_auto_add(self, enabled):
+        """「自动新增物料」开关（勾选=抽帧盘点识别新物料；不勾选=按现有物料清单标注）。"""
+        self.load()  # 确保配置行存在
+        self.db.execute("UPDATE llm_config SET auto_add=? WHERE id=1",
+                        (1 if enabled else 0,))
+
+    def set_track_cfg(self, track_cfg):
+        """只更新高级参数（跨帧/跟踪/归并阈值），不影响接口、提示词等其它配置；返回规范化后的值。"""
+        self.load()  # 确保配置行存在
+        data = normalize_track_cfg(track_cfg)
+        self.db.execute("UPDATE llm_config SET track_cfg=? WHERE id=1",
+                        (json.dumps(data, ensure_ascii=False),))
+        return data
