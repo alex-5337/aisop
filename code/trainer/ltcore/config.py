@@ -71,6 +71,7 @@ def normalize_track_cfg(raw):
 ONTOLOGY_FIELDS = ("kind", "material", "form", "structure", "function")
 # 预设品类词表（is-a 层级父节点闭集）：多种类词在前供子串归一优先匹配；"其他" 为兜底桶
 ONTOLOGY_KIND_PRESETS = ("泡沫", "护角", "衬垫", "标签", "线缆", "支架", "配件", "设备", "工具",
+                         "合页", "卡扣", "密封条", "凳", "环", "座",
                          "盒", "箱", "袋", "包", "板", "片", "杆", "管", "其他")
 ONTOLOGY_GUIDE = (
     "物料元数据按本体论定义，分本质属性与偶然属性：\n"

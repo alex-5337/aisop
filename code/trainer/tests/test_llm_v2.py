@@ -1015,7 +1015,7 @@ class TestNormalizeKind(unittest.TestCase):
         self.assertEqual(llm_v2.normalize_kind("", "纸箱"), "箱")
 
     def test_unmatched_goes_other(self):
-        self.assertEqual(llm_v2.normalize_kind("家具用品", "塑料踏凳"), "其他")
+        self.assertEqual(llm_v2.normalize_kind("日用品", "塑料伞架"), "其他")
 
 
 class TestBuildHierarchy(unittest.TestCase):
@@ -1031,8 +1031,8 @@ class TestBuildHierarchy(unittest.TestCase):
         self.assertEqual(h["parent"]["纸箱"], "箱")
 
     def test_unmatched_preset_goes_ungrouped(self):
-        h = llm_v2.build_hierarchy(["塑料踏凳"], {"塑料踏凳": {"kind": "家具用品"}})
-        self.assertEqual(h["ungrouped"], ["塑料踏凳"])
+        h = llm_v2.build_hierarchy(["塑料伞架"], {"塑料伞架": {"kind": "日用品"}})
+        self.assertEqual(h["ungrouped"], ["塑料伞架"])
         self.assertEqual(h["groups"], {})
 
     def test_empty_names_gives_empty_tree(self):
