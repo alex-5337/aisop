@@ -154,3 +154,32 @@ def archive_manual_crops(project_root, img_path, entries):
             except Exception:
                 continue
     return n_crop, n_ref
+
+
+def _prep_llm_crop(im):
+    crop = im.copy()
+    if min(crop.size) < 320:
+        s = min(4.0, 320.0 / max(1, min(crop.size)))
+        crop = crop.resize((max(1, int(round(crop.width * s))),
+                            max(1, int(round(crop.height * s)))), Image.LANCZOS)
+    return crop
+
+
+def _obs_crop_im(obs, img_cache=None, project_root=None):
+    cp = obs.get("crop")
+    if cp and project_root is not None:
+        try:
+            im = _open_image(Path(project_root) / str(cp), img_cache)
+            if im is not None:
+                return im
+        except Exception:
+            pass
+    fp = obs.get("frame_path")
+    if fp is not None:
+        im = _open_image(fp, img_cache)
+        if im is not None:
+            try:
+                return _crop_rect(im, _padded_rect(obs["box"], 0.05))
+            except Exception:
+                return None
+    return None

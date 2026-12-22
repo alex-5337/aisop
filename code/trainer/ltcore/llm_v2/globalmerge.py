@@ -1,0 +1,390 @@
+"""跨品类归并：同名/近名合并、全局重复分组、强重复类归并与归并结果落地。"""
+from __future__ import annotations
+
+from collections import defaultdict
+
+from ..config import ONTOLOGY_FIELDS, is_invalid_kind, is_valid_new_kind
+from ..llm import _iou
+from .dictionary import _definition_of, normalize_kind
+from .kindmerge import (
+    parse_kind_classes,
+    summarize_meta,
+    _material_cat,
+    _primary_shape,
+    _func_group,
+    _hash_dist_safe,
+    _box_aspect,
+    _aspect_bin_value,
+    _aspects_compatible,
+)
+from ._shared import (
+    _append_unique,
+    _entry_samples,
+    _match_class_name,
+    _median_box,
+    _rep_obs_of,
+)
+
+GLOBAL_IMG_DIST = 45
+GLOBAL_BOX_IOU = 0.35
+MAX_GLOBAL_MERGE_GROUP = 12
+
+
+def _merge_entries(target, other):
+    if len(other.get("name", "")) < len(target.get("name", "")):
+        old_target_name = target["name"]
+        target["name"] = other["name"]
+        other["name"] = old_target_name
+    old_name = other.get("name")
+    if old_name and old_name != target["name"]:
+        if old_name not in target.setdefault("aliases", []):
+            target["aliases"].append(old_name)
+    for a in other.get("aliases") or []:
+        if a and a not in target["aliases"]:
+            target["aliases"].append(a)
+    t_members = list(target.get("members") or [])
+    o_members = list(other.get("members") or [])
+    if len(o_members) > len(t_members):
+        target["meta"] = dict(other.get("meta") or target.get("meta") or {})
+        target["bucket_kind"] = other.get("bucket_kind") or target.get("bucket_kind")
+        if other.get("desc") and len(other["desc"]) > len(target.get("desc", "")):
+            target["desc"] = other["desc"]
+    else:
+        for k, v in (other.get("meta") or {}).items():
+            if v and not (target.get("meta") or {}).get(k):
+                target.setdefault("meta", {})[k] = v
+        if not target.get("desc") and other.get("desc"):
+            target["desc"] = other["desc"]
+    target["members"] = sorted(set(t_members) | set(o_members))
+    target["cand_members"] = list(target.get("cand_members") or []) + list(
+        other.get("cand_members") or [])
+    target["fallback"] = bool(target.get("fallback")) and bool(other.get("fallback"))
+
+
+def _absorb_entry(target, other):
+    """把 other 并入 target，保留 target 的规范名与主要元数据。"""
+    old_name = str(other.get("name") or "").strip()
+    if old_name and old_name != target.get("name"):
+        if old_name not in target.setdefault("aliases", []):
+            target["aliases"].append(old_name)
+    for a in other.get("aliases") or []:
+        if a and a not in target["aliases"]:
+            target["aliases"].append(a)
+    for k, v in (other.get("meta") or {}).items():
+        if v and not (target.get("meta") or {}).get(k):
+            target.setdefault("meta", {})[k] = v
+    if not target.get("desc") and other.get("desc"):
+        target["desc"] = other["desc"]
+    target["members"] = sorted(set(target.get("members") or [])
+                               | set(other.get("members") or []))
+    target["cand_members"] = list(target.get("cand_members") or []) + list(
+        other.get("cand_members") or [])
+    target["fallback"] = bool(target.get("fallback")) and bool(other.get("fallback"))
+    return target
+
+
+def _merge_strong_duplicate_entries(entries, obs_by_id, on_log=None):
+    """高置信强重复类归并：同材质、长宽比兼容、中位框重合且样例图片高度相似。"""
+    out = list(entries or [])
+    changed = True
+    while changed:
+        changed = False
+        n = len(out)
+        for i in range(n):
+            if changed:
+                break
+            for j in range(i + 1, n):
+                a, b = out[i], out[j]
+                sa = _class_summary(a, obs_by_id)
+                sb = _class_summary(b, obs_by_id)
+                if (sa["mat"] != "unknown" and sb["mat"] != "unknown"
+                        and sa["mat"] != sb["mat"]):
+                    continue
+                if not _aspects_compatible(_box_aspect(sa["box"]),
+                                           _box_aspect(sb["box"])):
+                    continue
+                if _iou(sa["box"], sb["box"]) < 0.45:
+                    continue
+                ha = [o.get("hash") for o in _entry_samples(a, obs_by_id, 3)
+                      if o.get("hash") is not None]
+                hb = [o.get("hash") for o in _entry_samples(b, obs_by_id, 3)
+                      if o.get("hash") is not None]
+                if not ha or not hb:
+                    continue
+                if min(_hash_dist_safe(x, y) for x in ha for y in hb) > 40:
+                    continue
+                if len(a.get("members") or []) >= len(b.get("members") or []):
+                    ti, oi = i, j
+                else:
+                    ti, oi = j, i
+                target, other = out[ti], out[oi]
+                keep_name = target.get("name")
+                _absorb_entry(target, other)
+                if on_log:
+                    on_log("强重复类归并：「%s」+「%s」→「%s」"
+                           % (keep_name, other.get("name"), target.get("name")))
+                # 必须移除被吸收的一方，不能误删合并后的 target（target 可能排在后面）
+                out.pop(oi)
+                changed = True
+                break
+    return out
+
+
+def _class_summary(entry, obs_by_id):
+    members = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
+    rep = _rep_obs_of(entry, obs_by_id)
+    meta = entry.get("meta") or {}
+    return {
+        "hash": rep.get("hash") if rep else None,
+        "box": _median_box([o.get("box") for o in members]),
+        "mat": _material_cat(meta),
+        "shape": _primary_shape(meta.get("form", "")),
+        "fg": _func_group(meta),
+    }
+
+
+def _class_essence_conflict(entries, obs_by_id):
+    """归并前硬校验：来源类之间本质形态/长宽比/单根多股冲突则禁止合并。"""
+    shapes = set()
+    aspect_bins = set()
+    singles, bundles = 0, 0
+    for e in entries:
+        cs = _class_summary(e, obs_by_id)
+        s = cs.get("shape") or "unknown"
+        if s != "unknown":
+            shapes.add(s)
+        box = cs.get("box") if cs else None
+        if not (box and any(float(v) > 0 for v in box[2:4])):
+            box = e.get("box")
+        if box and any(float(v) > 0 for v in box[2:4]):
+            aspect_bins.add(_aspect_bin_value(_box_aspect(box)))
+        text = " ".join([
+            str(e.get("name") or ""), str(e.get("desc") or ""),
+            str((e.get("meta") or {}).get("form") or ""),
+            str((e.get("meta") or {}).get("structure") or ""),
+        ])
+        is_bundle = any(w in text for w in ("多股", "线束", "线缆束", "成束", "缠绕成束", "盘绕"))
+        is_single = any(w in text for w in ("单根", "单条", "单线", "单芯"))
+        if is_bundle and not is_single:
+            bundles += 1
+        if is_single and not is_bundle:
+            singles += 1
+    if len(shapes) >= 2:
+        return True
+    if len(aspect_bins) >= 2:
+        return True
+    if singles and bundles:
+        return True
+    return False
+
+
+def _global_merge_groups(entries, obs_by_id):
+    """找可能重复的类：图片相近 / 中位框重叠 / 同材质且同用途；按边分数联通且限制单组上限。"""
+    n = len(entries)
+    if n < 2:
+        return []
+    sums = [_class_summary(e, obs_by_id) for e in entries]
+    edges = []
+    for i in range(n):
+        si = sums[i]
+        for j in range(i + 1, n):
+            sj = sums[j]
+            hd = _hash_dist_safe(si["hash"], sj["hash"])
+            iv = _iou(si["box"], sj["box"])
+            if not _aspects_compatible(_box_aspect(si["box"]),
+                                       _box_aspect(sj["box"])):
+                continue
+            shape_ok = (si["shape"] == "unknown" or sj["shape"] == "unknown"
+                        or si["shape"] == sj["shape"])
+            same_attr = (si["mat"] != "unknown" and si["mat"] == sj["mat"]
+                         and si["fg"] != "unknown" and si["fg"] == sj["fg"]
+                         and shape_ok)
+            if hd <= GLOBAL_IMG_DIST or iv >= GLOBAL_BOX_IOU or same_attr:
+                score = 0.0
+                if hd <= GLOBAL_IMG_DIST:
+                    score += float(GLOBAL_IMG_DIST - hd)
+                if iv >= GLOBAL_BOX_IOU:
+                    score += iv * 30.0
+                if same_attr:
+                    score += 12.0
+                edges.append((score, i, j))
+    edges.sort(key=lambda x: -x[0])
+    parent = list(range(n))
+    size = [1] * n
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _score, i, j in edges:
+        ri, rj = find(i), find(j)
+        if ri == rj:
+            continue
+        if size[ri] + size[rj] > MAX_GLOBAL_MERGE_GROUP:
+            continue
+        parent[rj] = ri
+        size[ri] += size[rj]
+    groups = defaultdict(list)
+    for i in range(n):
+        groups[find(i)].append(i)
+    return sorted([sorted(g) for g in groups.values() if len(g) > 1],
+                  key=lambda g: g[0])
+
+
+def _class_prompt_line(idx, entry, obs_by_id):
+    members = [obs_by_id[i] for i in (entry.get("members") or []) if i in obs_by_id]
+    frames_n = len({o.get("frame") for o in members})
+    m = entry.get("meta") or {}
+    bits = ["kind=%s" % (m.get("kind") or entry.get("bucket_kind") or "")]
+    for field in ("material", "form", "structure", "function"):
+        v = str(m.get(field, "") or "").strip()
+        if v:
+            bits.append("%s=%s" % (field, v))
+    aliases = "/".join(entry.get("aliases") or [])
+    return "- 类%d：name=%s；%s；样本=%d；帧数=%d；别名=%s" % (
+        idx, entry.get("name", ""), "；".join(bits), len(members), frames_n, aliases)
+
+
+def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
+                        kinds_new, on_log=None):
+    if not groups:
+        return merged
+    idx_group = {}
+    for gi, g in enumerate(groups):
+        for idx in g:
+            idx_group[idx] = gi
+    handled = set()
+    out = []
+    for idx, ent in enumerate(merged):
+        gi = idx_group.get(idx)
+        if gi is None:
+            out.append(ent)
+            continue
+        if gi in handled:
+            continue
+        handled.add(gi)
+        group = groups[gi]
+        r = group_results.get(gi)
+        if isinstance(r, Exception):
+            if on_log:
+                on_log("跨品类归并调用失败，保留原类别：%s" % str(r)[:120])
+            for j in group:
+                out.append(merged[j])
+            continue
+        parsed = parse_kind_classes(r, len(group))
+        if not parsed:
+            for j in group:
+                out.append(merged[j])
+            continue
+        assigned = {}
+        new_specs = []
+        for cl in parsed:
+            srcs = []
+            for gid in cl.get("groups") or []:
+                si = int(gid) - 1
+                if 0 <= si < len(group) and si not in assigned:
+                    assigned[si] = True
+                    srcs.append(si)
+            if srcs:
+                new_specs.append((cl, srcs))
+        new_entries = []
+        for cl, srcs in new_specs:
+            src_entries = [merged[group[si]] for si in srcs]
+            if len(src_entries) > 1:
+                # 不整组连坐否决：按本质形态/长宽比/单根多股把来源类分成兼容子组，
+                # 最大兼容子组按模型结果合并，冲突子组保留原类别（后续可再由强重复归并）
+                compat_groups = []
+                for se in src_entries:
+                    placed = False
+                    for cg in compat_groups:
+                        if not any(_class_essence_conflict([x, se], obs_by_id) for x in cg):
+                            cg.append(se)
+                            placed = True
+                            break
+                    if not placed:
+                        compat_groups.append([se])
+                if len(compat_groups) > 1:
+                    compat_groups.sort(
+                        key=lambda cg: sum(len(x.get("members") or []) for x in cg),
+                        reverse=True)
+                    main_group = compat_groups[0]
+                    restored = [se for cg in compat_groups[1:] for se in cg]
+                    if on_log:
+                        on_log("跨品类归并部分否决（本质形态/结构冲突）：合并 %s；保留独立 %s"
+                               % ("、".join(str(e.get("name") or "") for e in main_group),
+                                  "、".join(str(e.get("name") or "") for e in restored)))
+                    for se in restored:
+                        new_entries.append(se)
+                    src_entries = main_group
+            src_sorted = sorted(src_entries,
+                                key=lambda e: len(e.get("members") or []), reverse=True)
+            primary = src_sorted[0]
+            pmeta = primary.get("meta") or {}
+            default_kind = str(primary.get("bucket_kind") or pmeta.get("kind") or "").strip()
+            cl_meta = cl.get("meta") or {}
+            raw_kind = str(cl_meta.get("kind") or "").strip()
+            k = normalize_kind(raw_kind, cl.get("name") or "", kind_list)
+            if not k and is_valid_new_kind(raw_kind):
+                k = raw_kind
+                if k not in kind_list:
+                    kind_list.append(k)
+                if kinds_new is not None and k not in kinds_new:
+                    kinds_new.append(k)
+            if not k:
+                k = normalize_kind(default_kind, primary.get("name", ""), kind_list)
+            if not k or is_invalid_kind(k):
+                k = default_kind
+            name = _match_class_name(cl.get("name"), k, True, [])
+            if not name:
+                name = primary.get("name") or ""
+            meta = {kk: str(cl_meta.get(kk, "") or "").strip() for kk in ONTOLOGY_FIELDS}
+            meta["kind"] = k
+            for se in src_sorted:
+                sm = se.get("meta") or {}
+                for kk in ONTOLOGY_FIELDS:
+                    if kk != "kind" and not meta.get(kk) and sm.get(kk):
+                        meta[kk] = str(sm.get(kk))
+            members = sorted(set(i for se in src_entries for i in (se.get("members") or [])))
+            member_objs = [obs_by_id[i] for i in members if i in obs_by_id]
+            if member_objs:
+                agg = summarize_meta(member_objs)
+                for field in ("material", "form", "structure", "function"):
+                    if not meta.get(field):
+                        vals = agg.get(field) or []
+                        if vals:
+                            meta[field] = vals[0][:40]
+            desc = str(cl.get("desc") or "").strip()
+            if not desc:
+                desc = max((str(se.get("desc") or "") for se in src_entries),
+                           key=len, default="")
+            if not desc:
+                desc = _definition_of("", meta)
+            aliases = []
+            for se in src_entries:
+                if se.get("name") and se["name"] != name:
+                    _append_unique(aliases, [se["name"]])
+                _append_unique(aliases, se.get("aliases") or [])
+            _append_unique(aliases, cl.get("aliases") or [])
+            cand_members = []
+            for se in src_entries:
+                cand_members.extend(list(se.get("cand_members") or []))
+            same = next((e for e in new_entries if e["name"] == name), None)
+            if same:
+                same["members"] = sorted(set(same["members"]) | set(members))
+                same["cand_members"].extend(cand_members)
+                _append_unique(same["aliases"], aliases)
+                continue
+            new_entries.append({
+                "name": name, "desc": desc[:500], "meta": meta, "aliases": aliases,
+                "members": members, "cand_members": cand_members, "cand_idxs": set(),
+                "fallback": False, "bucket_kind": k,
+            })
+        for si in range(len(group)):
+            if si not in assigned:
+                new_entries.append(merged[group[si]])
+        if not new_entries:
+            new_entries = [merged[j] for j in group]
+        out.extend(new_entries)
+    return out

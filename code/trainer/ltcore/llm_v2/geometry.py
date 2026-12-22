@@ -285,3 +285,23 @@ def _run_pool(jobs, fn, w, cancel, progress=None, on_log=None, log_every=10, lab
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
     return out
+
+
+def _area(box):
+    try:
+        return max(1e-12, float(box[2]) * float(box[3]))
+    except Exception:
+        return 1e-12
+
+
+def _contain(a, b):
+    """交集 / 较小框面积。"""
+    ax, ay, aw, ah = [float(v) for v in a[:4]]
+    bx, by, bw, bh = [float(v) for v in b[:4]]
+    ix1, iy1 = max(ax, bx), max(ay, by)
+    ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    smaller = min(aw * ah, bw * bh)
+    return inter / smaller if smaller > 0 else 0.0
