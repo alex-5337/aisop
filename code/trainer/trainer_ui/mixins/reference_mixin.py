@@ -6,6 +6,7 @@
 import json
 import os
 import tkinter as tk
+from tkinter import messagebox
 from PIL import Image, ImageColor, ImageDraw, ImageTk
 from ltcore.llm import _crop_rect, _padded_rect
 from ltcore.paths import safe_dir_name
@@ -133,6 +134,21 @@ class ReferenceMixin:
                 except Exception:
                     pass
         return self._even_sample(out, limit) if (limit and out) else out
+
+    def _all_class_box_samples(self, name):
+        """某物料当前全部标注框（按标注文件逐框收集，同一帧可有多个框）。"""
+        if name not in getattr(self, "classes", []):
+            return []
+        ci = self.classes.index(name)
+        out = []
+        for i, p in enumerate(self.images):
+            for b in self._label_boxes(p):
+                if int(b[0]) != ci:
+                    continue
+                out.append({"img": i,
+                            "box": [int(b[0])] + [float(x) for x in b[1:5]],
+                            "crop": None})
+        return out
 
     def _fit_crop_photo(self, crop, box_w, box_h, radius=None):
         """把示例裁剪等比缩放（小图可放大看清）后居中放进圆角单元格，返回 PhotoImage：
@@ -514,8 +530,153 @@ class ReferenceMixin:
             tk.Label(box, text="示例图加载失败", bg=theme.PANEL, fg=theme.DIM,
                      font=FONT_S, anchor="w").pack(fill="x")
             self._ref_samples = []
-            return
-        self._ref_ctl = ctl
+        else:
+            self._ref_ctl = ctl
+        ci2 = self.classes.index(name) if name in self.classes else -1
+        total_boxes = (int(self.counts[ci2])
+                       if 0 <= ci2 < len(getattr(self, "counts", [])) else len(samples))
+        brow = tk.Frame(box, bg=theme.PANEL)
+        brow.pack(fill="x", pady=(px(2), 0))
+        all_btn = self._btn(brow, "查看全部标注框（%d）" % total_boxes,
+                            lambda n=name: self.open_all_class_boxes(n),
+                            style="Small.TButton")
+        all_btn.pack(side="left")
+        self._attach_tip(
+            all_btn,
+            "示意图是代表视角（%d 张）；点击查看该物料全部 %d 个标注框，"
+            "可点缩略图跳到原图并选中框" % (len(samples), total_boxes))
+
+    def open_all_class_boxes(self, name=None):
+        """查看某物料全部标注框（分页缩略图，点击跳转原图并选中对应框）。"""
+        px = self._px
+        if name is None:
+            sel = self._tree_sel_indices()
+            idx = sel[0] if sel else getattr(self, "sel_class", -1)
+            name = self.classes[idx] if 0 <= idx < len(self.classes) else None
+        if not name or name not in getattr(self, "classes", []):
+            messagebox.showinfo("全部标注框", "请先选中一个物料。", parent=self.root)
+            return None
+        old = getattr(self, "_all_boxes_win", None)
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except Exception:
+                pass
+        samples = self._all_class_box_samples(name)
+        if not samples:
+            messagebox.showinfo("全部标注框", "「%s」暂无标注框。" % name, parent=self.root)
+            return None
+
+        PAGE_SIZE, COLS = 16, 4
+        total = len(samples)
+        pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        win = tk.Toplevel(self.root)
+        self._all_boxes_win = win
+        win.title("全部标注框 · " + name)
+        win.configure(bg=theme.PANEL)
+        win.transient(self.root)
+        win.resizable(False, False)
+
+        head = tk.Frame(win, bg=theme.PANEL)
+        head.pack(fill="x", padx=px(16), pady=(px(12), px(6)))
+        tk.Frame(head, bg=theme.GREEN, width=px(3), height=px(18)).pack(
+            side="left", padx=(0, px(8)))
+        tk.Label(head, text="全部标注框 · " + name, bg=theme.PANEL, fg=theme.TEXT,
+                 font=FONT_B).pack(side="left")
+        tk.Label(head, text=" 共 %d 个框（按标注文件统计）" % total, bg=theme.PANEL,
+                 fg=theme.DIM, font=FONT_S).pack(side="left")
+
+        grid = tk.Frame(win, bg=theme.PANEL)
+        grid.pack(fill="both", expand=True, padx=px(16), pady=(0, px(4)))
+        for c in range(COLS):
+            grid.columnconfigure(c, weight=1, uniform="allbox")
+
+        foot = tk.Frame(win, bg=theme.PANEL)
+        foot.pack(fill="x", padx=px(16), pady=(px(4), px(12)))
+        page_lbl = tk.Label(foot, text="", bg=theme.PANEL, fg=theme.DIM, font=FONT_S)
+        page_lbl.pack(side="left")
+        state = {"page": 0, "photos": []}
+
+        def jump(sample):
+            try:
+                self._goto_sample(sample)
+            finally:
+                try:
+                    if win.winfo_exists():
+                        win.destroy()
+                except Exception:
+                    pass
+
+        def render():
+            for w in grid.winfo_children():
+                w.destroy()
+            state["photos"] = []
+            start = state["page"] * PAGE_SIZE
+            chunk = samples[start:start + PAGE_SIZE]
+            cw, ch = px(150), px(102)
+            for j, s in enumerate(chunk):
+                r, c = divmod(j, COLS)
+                cell = tk.Frame(grid, bg=theme.PANEL)
+                cell.grid(row=r, column=c, padx=px(4), pady=px(4), sticky="n")
+                photo = None
+                try:
+                    crop = self._sample_crop(s)
+                    if crop is not None:
+                        photo = self._fit_crop_photo(crop, cw, ch)
+                except Exception:
+                    photo = None
+                if photo is not None:
+                    state["photos"].append(photo)
+                k = start + j + 1
+                try:
+                    fn = os.path.basename(self._img_display_name(self.images[s["img"]]))
+                except Exception:
+                    fn = "#%s" % s.get("img")
+                cap = "#%d  %s" % (k, fn)
+                if photo is not None:
+                    btn = tk.Button(
+                        cell, image=photo, text=cap, compound="top",
+                        bg=theme.PANEL, fg=theme.TEXT, activebackground=theme.DEEP,
+                        activeforeground=theme.TEXT, bd=0, highlightthickness=0,
+                        cursor="hand2", font=FONT_S,
+                        command=lambda sm=s: jump(sm))
+                else:
+                    btn = tk.Button(
+                        cell, text=cap + "\n(裁剪失败)", bg=theme.PANEL, fg=theme.DIM,
+                        activebackground=theme.DEEP, bd=0, highlightthickness=0,
+                        cursor="hand2", font=FONT_S,
+                        command=lambda sm=s: jump(sm))
+                btn.pack()
+            page_lbl.configure(
+                text="第 %d / %d 页 · 共 %d 个标注框" % (state["page"] + 1, pages, total))
+            prev_btn.configure(state=("disabled" if state["page"] <= 0 else "normal"))
+            next_btn.configure(state=("disabled" if state["page"] >= pages - 1 else "normal"))
+
+        def go(delta):
+            p = max(0, min(pages - 1, state["page"] + delta))
+            if p == state["page"]:
+                return
+            state["page"] = p
+            render()
+
+        next_btn = self._btn(foot, "下一页", lambda: go(1), style="Small.TButton")
+        next_btn.pack(side="right")
+        prev_btn = self._btn(foot, "上一页", lambda: go(-1), style="Small.TButton")
+        prev_btn.pack(side="right", padx=(0, px(6)))
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.bind("<Left>", lambda e: go(-1))
+        win.bind("<Right>", lambda e: go(1))
+        render()
+        win.update_idletasks()
+        rows = min(4, max(1, (min(total, PAGE_SIZE) + COLS - 1) // COLS))
+        w = px(700)
+        h = px(100 + rows * 138)
+        x = max(0, self.root.winfo_rootx() + (self.root.winfo_width() - w) // 2)
+        y = max(0, self.root.winfo_rooty() + (self.root.winfo_height() - h) // 2)
+        win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+        win.focus_set()
+        return win
 
     def _refresh_verify_bar(self):
         self.model_btn.configure(state="normal")

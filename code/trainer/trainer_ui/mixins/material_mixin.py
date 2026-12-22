@@ -581,9 +581,15 @@ class MaterialMixin:
             tk.Frame(hrow, bg=theme.GREEN, width=px(3), height=px(14)).pack(
                 side="left", padx=(0, px(6)))
             tk.Label(hrow, text="示意图", bg=theme.PANEL, fg=theme.TEXT, font=FONT_B).pack(side="left")
-            tk.Label(hrow, text=f" · {name}（{len(items)} 张）", bg=theme.PANEL, fg=theme.DIM,
-                     font=FONT_S).pack(side="left")
-            tk.Label(hrow, text="轮播 · 原图按标注框裁出，等比不拉伸 · 右上角 × 移除",
+            ci = self.classes.index(name) if name in getattr(self, "classes", []) else -1
+            total_boxes = (int(self.counts[ci])
+                           if 0 <= ci < len(getattr(self, "counts", [])) else len(items))
+            tk.Label(hrow, text=f" · {name}（代表 {len(items)} 张 / 标注 {total_boxes} 框）",
+                     bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
+            self._btn(hrow, "查看全部标注框",
+                      lambda n=name: self.open_all_class_boxes(n),
+                      style="Small.TButton").pack(side="right", padx=(0, px(8)))
+            tk.Label(hrow, text="等比不拉伸 · 右上角 × 移除",
                      bg=theme.PANEL, fg=theme.MUTED, font=FONT_S).pack(side="right")
             holder = tk.Frame(top_row, bg=theme.PANEL)
             holder.pack(fill="x", pady=(px(6), 0))
