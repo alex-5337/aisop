@@ -1,8 +1,9 @@
-"""大模型标注流程 v2（智能抽帧 + ReID 粗筛 + 大模型仲裁 方案）。
+"""大模型标注流程 v2（找框即写属性+切图 · 词典闭集定类 方案）。
 
-主线：全帧只读一次找框 + 本质属性初判 + 切图存档（无类别名）→ 相邻帧几何短轨 → ReID 外观指纹粗筛 + 置信度分流
-（高相似自动合并 / 中相似送大模型仲裁 / 低相似保留）→ 大模型批量仲裁 → 缺口定向补查
-→ 全项目词典 → 逐轨迹闭集定类 → 人工抽检（只处理冲突/低置信）→ 数据回流权重。
+主线：全帧只读一次找框 + 本质属性初判 + 切图存档（无类别名）→ 相邻帧几何短轨
+→ 缺口定向补查 → 最佳视角+候选描述 → 全项目词典 → 逐轨迹闭集定类
+→ 人工抽检（只处理低置信/未定类/本体校验）。同类一致性由词典归并与闭集定类保证，
+不做 ReID/大模型仲裁身份合并。
 
 本模块不依赖 Tk，也不直接写数据库；由 label_trainer.py 的批量入口调用并负责落库。
 """
@@ -12,7 +13,6 @@ import hashlib
 import math
 import shutil
 import time
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -29,21 +29,12 @@ from .llm import (_ahash, _crop_rect, _crop_sharpness, _hash_dist, _iou,
 
 V2_SYSTEM = "你是严谨的视觉标注引擎，只输出合法 JSON，不要解释或 Markdown。"
 
-# 相邻帧几何续接允许跨过的最大空帧数（短缺口）。更长缺口由“置信度分流 + 仲裁”处理。
+# 相邻帧几何续接允许跨过的最大空帧数（短缺口）。更长缺口由缺口定向补查处理。
 GEOM_GAP_FRAMES = 2
 MAX_VIEWS = 3
 
-# ---- 置信度分流 / 仲裁参数（方案关键参数速查表） ----
-HIGH_CONF = 0.85      # ReID 余弦相似度 ≥ 此值：高置信，自动合并
-LOW_CONF = 0.60       # ReID 余弦相似度 < 此值：低置信，不合并（几何强相容才送人工）
-VLM_CONF = 0.80       # 大模型仲裁 confidence ≥ 此值且判同一：自动通过
-VLM_BATCH = 4         # 大模型每批处理的对数
-VLM_TEMP = 0.1        # 仲裁低温度，保证输出稳定
-MAX_ARB_PAIRS = 120   # 单序列仲裁预算上限：超出只仲裁相似度最高的这些对，其余按独立轨迹处理
 ZOOM_MAX_ROUNDS = 2   # zoom 精看每视图自主放大轮数上限（仅低置信/兜底轨迹启用，控制成本）
 MAX_GAP_CHECKS = 200  # 缺口补查预算上限：超出只查前这些帧，避免碎片轨迹触发大量串行补查
-# 数据回流质量权重（人工最可信，大模型次之，ReID 自动量大但权重低）
-FEEDBACK_WEIGHTS = {"human": 1.0, "vlm": 0.7, "auto": 0.3}
 
 DETECT_PROMPT = (
     "你是目标检测标注员。请找出图中所有可独立计数的标注目标（物料/实体物品），"
@@ -167,25 +158,6 @@ CLASS_CONFIRM_PROMPT = (
     "请判断是否同一种物料：按本质属性（品类/材质/形态/结构/用途）匹配，"
     "允许颜色/大小/姿态/遮挡等个体差异；本质属性明确不同则不同类。\n"
     "只输出 JSON：{\"same_kind\":true|false,\"reason\":\"...\"}"
-)
-
-# 大模型仲裁（模块4）：单对，结构化属性 + 是否同一 + 数值置信度
-ARBITRATE_PROMPT = (
-    "你是物料重识别专家。第 1 张图是轨迹 A 的最佳裁剪，第 2 张图是轨迹 B 的裁剪，来自同一序列。"
-    "请判断这两组是否同一件物理物体。\n"
-    "只依据个体身份的稳定特征（部件、结构、标签/文字、纹路、磨损、封装方式）；"
-    "同一种类或外形相似不等于同一件物体。无法确认时 is_same 填 false 并给低 confidence。\n"
-    "只输出 JSON：{\"is_same\":true|false,\"confidence\":0.0~1.0,\"reason\":\"判断理由\"}"
-)
-
-# 大模型仲裁批量（每批 VLM_BATCH 对，每对 2 张：第 1 张 A、第 2 张 B）
-ARBITRATE_BATCH_PROMPT = (
-    "你是物料重识别专家。下面按顺序给出 {n} 对物料裁剪图（每对 2 张：第 1 张是轨迹 A，第 2 张是轨迹 B），"
-    "均来自同一序列。请逐对判断是否同一件物理物体。\n"
-    "只依据个体身份的稳定特征（部件、结构、标签/文字、纹路、磨损、封装方式）；"
-    "同一种类或外形相似不等于同一件物体。无法确认时 is_same 填 false 并给低 confidence。\n"
-    "只输出 JSON：{{\"results\":[{{\"pair\":1,\"is_same\":true|false,\"confidence\":0.0~1.0,"
-    "\"reason\":\"判断理由\"}}]}}，results 长度必须等于 {n}，pair 从 1 开始按输入顺序。"
 )
 
 GAP_CHECK_PROMPT = (
@@ -401,7 +373,7 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
 
     frame_dets: list[list[{box,confidence}]] 按序列帧序。
     返回 track 列表，每条 {uid,members:[{fi,box,confidence}],start,end...}。
-    匹配不看类名。几何歧义（最佳与次佳接近）不做匹配，留给后面的置信度分流/仲裁。
+    匹配不看类名。几何歧义（最佳与次佳接近）不做匹配，各自成轨，同类一致性交给词典。
     """
     tracks = []
     next_uid = 0
@@ -431,7 +403,7 @@ def build_geometry_tracklets(frame_dets, geom_gap=GEOM_GAP_FRAMES):
                 if s is not None:
                     scores[ii][j] = s
         pairs = _hungarian_pairs(scores)
-        # 几何歧义：该轨迹有另一个分数接近的候选框 → 此次不配，交给分流/仲裁
+        # 几何歧义：该轨迹有另一个分数接近的候选框 → 此次不配，各自成轨
         ambig = set()
         for ii, j in pairs:
             row = scores[ii]
@@ -568,443 +540,6 @@ def _view_images(frames, specs, img_cache=None, crop_root=None):
         except Exception:
             continue
     return out
-
-
-# ---------- 模块2：ReID 外观指纹 ----------
-
-def _compute_track_embeddings(frames, tracks, img_cache=None, on_log=None):
-    """给每条短轨算外观指纹（成员框 YouTu ReID 768 维向量的均值，单位化）。
-
-    模型不可用返回 False（调用方退回几何/仲裁路径）；可用则把向量挂到 tr["emb"]。
-    按帧分组开图，每帧只开一次。
-    """
-    sess = _llm._reid_session()
-    if sess is None:
-        if on_log:
-            on_log("ReID 外观模型不可用，置信度分流退回几何 + 大模型仲裁路径")
-        return False
-    if on_log:
-        on_log("ReID 外观指纹：计算 %d 个框、%d 条轨迹…" % (
-            sum(len(tr["members"]) for tr in tracks), len(tracks)))
-    by_frame = defaultdict(list)
-    for tr in tracks:
-        for m in tr["members"]:
-            by_frame[m["fi"]].append((tr, m))
-    vecs = {tr["track_id"]: [] for tr in tracks}
-    t0 = time.time()
-    n = 0
-    for fi, items in by_frame.items():
-        im = _open_image(frames[fi], img_cache)
-        if im is None:
-            continue
-        for tr, m in items:
-            try:
-                v = _llm._reid_embed(im, m["box"], sess)
-                vecs[tr["track_id"]].append(v)
-                n += 1
-            except Exception:
-                continue
-    for tr in tracks:
-        vs = vecs.get(tr["track_id"]) or []
-        if vs:
-            e = np.mean(vs, axis=0)
-            tr["emb"] = e / (float(np.linalg.norm(e)) + 1e-9)
-    if on_log:
-        on_log("ReID 外观指纹：%d 个框，%d 条轨迹，用时 %.1fs（%s）"
-               % (n, len(tracks), time.time() - t0, _llm._REID_BACKEND))
-    return True
-
-
-def _cosine(a, b):
-    return float(np.dot(a, b))
-
-
-def has_reid_any(tracks):
-    return any("emb" in tr for tr in tracks)
-
-
-# ---------- 模块3：置信度分流 + 模块4：大模型仲裁 ----------
-
-def _parse_arbitrate(r):
-    """规整仲裁结果为 {is_same, confidence(0~1), reason}。"""
-    if not isinstance(r, dict):
-        return {"is_same": False, "confidence": 0.0, "reason": ""}
-    same = bool(r.get("is_same"))
-    c = r.get("confidence")
-    if isinstance(c, str):
-        c = {"high": 0.9, "medium": 0.6, "mid": 0.6, "normal": 0.6,
-             "low": 0.3, "uncertain": 0.2}.get(c.strip().lower(), 0.0)
-    try:
-        c = float(c)
-    except Exception:
-        c = 0.0
-    c = max(0.0, min(1.0, c))
-    return {"is_same": same, "confidence": c, "reason": str(r.get("reason") or "")[:200]}
-
-
-def _arb_view_sig(frames, va, vb):
-    """仲裁缓存键：参考视图的文件特征 + 框 + 提示词指纹。"""
-    h = hashlib.sha1()
-    h.update(ARBITRATE_PROMPT.encode("utf-8"))
-    for sp in list(va) + list(vb):
-        try:
-            p = Path(frames[sp["fi"]])
-            st = p.stat()
-            h.update(("%s|%d|%d|%s;" % (str(p), st.st_size, st.st_mtime_ns,
-                                          ",".join("%.5f" % float(v) for v in sp["box"])))
-                     .encode("utf-8"))
-        except Exception:
-            return None
-    return h.hexdigest()[:24]
-
-
-def _vlm_arbitrate_one(cfg, va, vb, frames, img_cache=None, crop_root=None):
-    """单对仲裁：A/B 各 1 张最佳裁剪 → 结构化是否同一 + 置信度。"""
-    ims = (_view_images(frames, va, img_cache, crop_root)
-           + _view_images(frames, vb, img_cache, crop_root))
-    if len(ims) < 2:
-        return {"is_same": False, "confidence": 0.0, "reason": "没有可用视图"}
-    obj = _ask_json(cfg, ARBITRATE_PROMPT, ims, temperature=VLM_TEMP)
-    return _parse_arbitrate(obj)
-
-
-def _vlm_arbitrate_batch(cfg, batch, frames, img_cache=None, crop_root=None):
-    """一批（≤VLM_BATCH 对）仲裁：每对 2 张图打包一次请求。结果数不符则抛错退回逐对。"""
-    imgs = []
-    for _i, _p, va, vb, _sig in batch:
-        ia = _view_images(frames, va, img_cache, crop_root)
-        ib = _view_images(frames, vb, img_cache, crop_root)
-        if not ia or not ib:
-            raise ValueError("仲裁批量存在无视图候选")
-        imgs += ia[:1] + ib[:1]
-    prompt = ARBITRATE_BATCH_PROMPT.format(n=len(batch))
-    obj = _ask_json(cfg, prompt, imgs, temperature=VLM_TEMP)
-    results = obj.get("results") if isinstance(obj, dict) else None
-    if not isinstance(results, list) or len(results) != len(batch):
-        raise ValueError("仲裁批量结果数量不符（期望 %d）" % len(batch))
-    return [_parse_arbitrate(r) for r in results]
-
-
-def _vlm_arbitrate_pairs(cfg, pairs, by_id, frames, img_cache=None, on_log=None,
-                         cancel=None, cache=None, pid=None, progress=None,
-                         crop_root=None):
-    """对中置信度候选对做批量仲裁；缓存复用、失败隔离、连续 3 次失败熔断。
-
-    pairs: [{a,b,sim,...}]（a/b 为 track_id）。返回与 pairs 等长的结果列表。
-    """
-    results = [None] * len(pairs)
-    views_cache = {}
-
-    def views_of(tid):
-        if tid not in views_cache:
-            views_cache[tid] = select_views(frames, by_id[tid], max_views=1,
-                                            img_cache=img_cache, crop_root=crop_root)
-        return views_cache[tid]
-
-    pending = []
-    for i, p in enumerate(pairs):
-        if cancel is not None and cancel.is_set():
-            raise _Cancelled()
-        va, vb = views_of(p["a"]), views_of(p["b"])
-        if not va or not vb:
-            results[i] = {"is_same": False, "confidence": 0.0, "reason": "没有可用视图"}
-            continue
-        sig = _arb_view_sig(frames, va, vb)
-        hit = None
-        if cache is not None and pid and sig:
-            try:
-                h = cache.inv_cache_get(pid, "v2arb:" + sig, "arb-v1")
-                if h is not None and isinstance(h[2], dict) and isinstance(h[2].get("result"), dict):
-                    hit = h[2]["result"]
-            except Exception:
-                hit = None
-        if hit is not None:
-            results[i] = _parse_arbitrate(hit)
-        else:
-            pending.append((i, p, va, vb, sig))
-
-    def _store(i, sig, r):
-        results[i] = r
-        if cache is not None and pid and sig and "error" not in r:
-            try:
-                cache.inv_cache_put(pid, "v2arb:" + sig, "arb-v1", [], {}, {"result": r})
-            except Exception:
-                pass
-
-    consecutive_failures = 0
-    idx = 0
-    resolved = len(pairs) - len(pending)
-    if on_log:
-        on_log("大模型仲裁：%d 对（复用缓存 %d / 待仲裁 %d，每批 %d 对）…" % (
-            len(pairs), resolved, len(pending), VLM_BATCH))
-    while idx < len(pending):
-        if cancel is not None and cancel.is_set():
-            raise _Cancelled()
-        batch = pending[idx:idx + VLM_BATCH]
-        idx += VLM_BATCH
-        try:
-            batch_res = _vlm_arbitrate_batch(cfg, batch, frames, img_cache, crop_root)
-        except Exception as e:
-            batch_res = None
-            if on_log:
-                on_log("仲裁批量请求失败，退回逐对：%s" % str(e)[:200])
-        if batch_res is not None:
-            consecutive_failures = 0
-            for (i, p, va, vb, sig), r in zip(batch, batch_res):
-                _store(i, sig, r)
-                resolved += 1
-        else:
-            for i, p, va, vb, sig in batch:
-                if cancel is not None and cancel.is_set():
-                    raise _Cancelled()
-                try:
-                    r = _vlm_arbitrate_one(cfg, va, vb, frames, img_cache, crop_root)
-                    consecutive_failures = 0
-                except Exception as e:
-                    r = {"is_same": False, "confidence": 0.0,
-                         "reason": "仲裁请求失败", "error": str(e)[:160]}
-                    consecutive_failures += 1
-                    if on_log:
-                        on_log("仲裁失败，跳过该候选：%s" % str(e)[:200])
-                    if consecutive_failures >= 3:
-                        raise RuntimeError(
-                            "连续 3 次轨迹仲裁失败，已停止本轮（进度已保存，可再次点击批量标注继续）："
-                            + str(e)[:200]) from e
-                _store(i, sig, r)
-                resolved += 1
-        if progress is not None:
-            progress["done"] = resolved
-            progress["detail"] = "仲裁已决 %d/%d 对" % (resolved, len(pairs))
-        if on_log:
-            on_log("仲裁进度：%d/%d 对已决（每批 %d 对）" % (resolved, len(pairs), VLM_BATCH))
-    return results
-
-
-def _pair_candidates(tracks, has_reid=False):
-    """每条轨迹只取最相似的一个相容匹配（文档模块3：max_sim_idx），避免全对组合爆炸。
-
-    相容 = 时间不重叠 + 面积相近。返回去重后的最佳匹配对 [{a,b,area,gap,nd,sim}]。
-    全对相似度仍 O(N²) 计算（点积很便宜），但每条轨迹只保留一个最佳匹配，候选数 ≤ 轨迹数。
-    """
-    areas = {t["track_id"]: _median_area(t) for t in tracks}
-    pair_info = {}
-    for i, a in enumerate(tracks):
-        aid = a["track_id"]; aa = areas[aid]
-        for b in tracks[i + 1:]:
-            bid = b["track_id"]; bb = areas[bid]
-            if not (b["start"] > a["end"] or a["start"] > b["end"]):
-                continue
-            area = min(aa, bb) / max(aa, bb)
-            if area < 0.2:
-                continue
-            x, y = (a, b) if a["start"] <= b["start"] else (b, a)
-            sim = None
-            if has_reid and "emb" in x and "emb" in y:
-                sim = _cosine(x["emb"], y["emb"])
-            gap = y["start"] - x["end"]
-            xc = _bbox_center(x["members"][-1]["box"])
-            yc = _bbox_center(y["members"][0]["box"])
-            nd = math.hypot(xc[0] - yc[0], xc[1] - yc[1]) / max(math.sqrt(max(aa, bb)), 1e-6)
-            pair_info[(x["track_id"], y["track_id"])] = {
-                "a": x["track_id"], "b": y["track_id"], "area": area,
-                "gap": gap, "nd": nd, "sim": sim}
-    # 每条轨迹保留得分最高的一个匹配（ReID 相似度优先；无 ReID 用几何相容度排序）
-    best_score, chosen = {}, {}
-    for key, p in pair_info.items():
-        score = p["sim"] if p["sim"] is not None else (p["area"] * 0.5 + max(0.0, 1.0 - p["nd"]) * 0.5)
-        for tid in key:
-            if tid not in best_score or score > best_score[tid]:
-                best_score[tid] = score; chosen[tid] = key
-    seen, out = set(), []
-    for tid, key in chosen.items():
-        if key in seen:
-            continue
-        seen.add(key); out.append(pair_info[key])
-    return out
-
-
-def route_and_merge_tracks(cfg, frames, tracks, on_log=None, cancel=None,
-                           cache=None, pid=None, progress=None, img_cache=None,
-                           crop_root=None):
-    """模块3+4：ReID 粗筛分流 → 高相似自动合并 / 中相似批量仲裁 / 低相似保留。
-
-    返回 (合并后轨迹列表, 自动合并次数, 分流日志, 仲裁日志, 待人工复核的对列表)。
-    用 union-find 一次性处理候选对（按相似度优先），避免每合并一次全量重扫。
-    """
-    tracks = list(tracks)
-    if len(tracks) < 2:
-        return tracks, 0, [], [], []
-    by_id = {tr["track_id"]: tr for tr in tracks}
-    has_reid = _compute_track_embeddings(frames, tracks, img_cache, on_log)
-
-    cands = _pair_candidates(tracks, has_reid)
-    pairs = []
-    for c in cands:
-        sim = c.get("sim")
-        if sim is None:
-            c["route"] = "vlm"          # 无 ReID：几何相容候选直接送仲裁（精度优先）
-        elif sim >= HIGH_CONF:
-            c["route"] = "auto"
-        elif sim > LOW_CONF:
-            c["route"] = "vlm"
-        else:
-            # 低相似：外观明显不同。仅当几何强相容（外观与位置矛盾）才值得人工看一眼
-            c["route"] = "human" if (c["area"] >= 0.5 and c["nd"] <= 0.6) else "separate"
-        pairs.append(c)
-
-    # 仲裁预算上限：候选过多时只仲裁相似度最高的 MAX_ARB_PAIRS 对，其余按独立轨迹处理，
-    # 避免碎片化短轨触发成百上千次大模型调用把任务拖死。
-    vlm_pairs_all = [p for p in pairs if p["route"] == "vlm"]
-    if len(vlm_pairs_all) > MAX_ARB_PAIRS:
-        keep = set(id(p) for p in sorted(
-            vlm_pairs_all, key=lambda x: -(x["sim"] if x["sim"] is not None else 0.0))[:MAX_ARB_PAIRS])
-        for p in vlm_pairs_all:
-            if id(p) not in keep:
-                p["route"] = "separate"
-        if on_log:
-            on_log("仲裁候选 %d 对超预算，仅仲裁相似度最高的 %d 对，其余按独立轨迹处理"
-                   % (len(vlm_pairs_all), MAX_ARB_PAIRS))
-    if on_log:
-        on_log("置信度分流：候选 %d 对（自动 %d / 仲裁 %d / 人工 %d / 保留 %d）" % (
-            len(pairs),
-            sum(1 for p in pairs if p["route"] == "auto"),
-            sum(1 for p in pairs if p["route"] == "vlm"),
-            sum(1 for p in pairs if p["route"] == "human"),
-            sum(1 for p in pairs if p["route"] == "separate")))
-
-    if progress is not None:
-        progress.update({"total": max(1, len(pairs)), "done": 0,
-                         "detail": "候选 %d 对（自动 %d / 仲裁 %d / 人工 %d）" % (
-                             len(pairs),
-                             sum(1 for p in pairs if p["route"] == "auto"),
-                             sum(1 for p in pairs if p["route"] == "vlm"),
-                             sum(1 for p in pairs if p["route"] == "human"))})
-
-    parent = {tid: tid for tid in by_id}
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def spans_overlap(t1, t2):
-        return not (t2["start"] > t1["end"] or t1["start"] > t2["end"])
-
-    def do_merge(a_id, b_id, evidence, route):
-        ra, rb = find(a_id), find(b_id)
-        if ra == rb:
-            return False
-        ta, tb = by_id[ra], by_id[rb]
-        if spans_overlap(ta, tb):
-            return False
-        gap = tb["start"] - ta["end"]
-        # 把 rb 并入 ra（保持 ra 的 track_id）
-        ta["members"] = sorted(ta["members"] + tb["members"], key=lambda m: m["fi"])
-        ta["start"] = ta["members"][0]["fi"]
-        ta["end"] = ta["members"][-1]["fi"]
-        ta["last_t"] = ta["members"][-1]["fi"]
-        ta["last_box"] = list(ta["members"][-1]["box"])
-        if len(ta["members"]) >= 2:
-            m1, m2 = ta["members"][-2], ta["members"][-1]
-            ddt = m2["fi"] - m1["fi"]
-            if ddt > 0:
-                c1, c2 = _bbox_center(m1["box"]), _bbox_center(m2["box"])
-                ta["vel"] = ((c2[0] - c1[0]) / ddt, (c2[1] - c1[1]) / ddt)
-        if "emb" in ta and "emb" in tb:
-            e = ta["emb"] * 0.7 + tb["emb"] * 0.3
-            ta["emb"] = e / (float(np.linalg.norm(e)) + 1e-9)
-        ta.setdefault("links", []).append(
-            {"to": tb["track_id"], "gap": gap, "evidence": evidence, "route": route})
-        parent[rb] = ra
-        return True
-
-    routing_log = []
-    arbitration_log = []
-    review_pairs = []
-    merges = 0
-    done = 0
-
-    def _tick():
-        nonlocal done
-        done += 1
-        if progress is not None:
-            progress["done"] = done
-
-    # 1) 高置信自动合并（按相似度降序）
-    auto_pairs = sorted([p for p in pairs if p["route"] == "auto"],
-                        key=lambda x: -(x["sim"] or 0.0))
-    for p in auto_pairs:
-        if cancel is not None and cancel.is_set():
-            raise _Cancelled()
-        ok = do_merge(p["a"], p["b"], "ReID 自动合并 sim=%.3f" % (p["sim"] or 0.0), "auto")
-        merges += 1 if ok else 0
-        routing_log.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
-                            "route": "auto", "merged": ok})
-        _tick()
-
-    # 2) 中置信批量仲裁
-    vlm_pairs = [p for p in pairs if p["route"] == "vlm"]
-    if vlm_pairs:
-        arb = _vlm_arbitrate_pairs(cfg, vlm_pairs, by_id, frames, img_cache, on_log,
-                                   cancel, cache, pid, progress=None, crop_root=crop_root)
-        for p, r in zip(vlm_pairs, arb):
-            if cancel is not None and cancel.is_set():
-                raise _Cancelled()
-            sim = p["sim"]
-            vlm_same = bool(r.get("is_same"))
-            conf = float(r.get("confidence") or 0.0)
-            # ReID  firm 倾向：sim>LOW_CONF 视为倾向同一（中置信区都属此）；
-            # 与 VLM 结论相反即冲突，交人工。无 ReID（sim=None）不构成冲突。
-            reid_lean_same = (sim is not None and sim > LOW_CONF)
-            conflict = (sim is not None) and (reid_lean_same != vlm_same)
-            merged = False
-            if vlm_same and conf >= VLM_CONF and not conflict:
-                merged = do_merge(p["a"], p["b"],
-                                  "仲裁同一 conf=%.2f" % conf, "vlm_auto")
-                merges += 1 if merged else 0
-            arbitration_log.append({"a": p["a"], "b": p["b"], "sim": sim,
-                                    "is_same": vlm_same, "confidence": conf,
-                                    "conflict": conflict, "merged": merged,
-                                    "reason": r.get("reason", "")})
-            routing_log.append({"a": p["a"], "b": p["b"], "sim": sim,
-                                "route": "vlm", "merged": merged})
-            if not merged:
-                kind = "conflict" if conflict else "low_conf"
-                review_pairs.append({
-                    "a": p["a"], "b": p["b"], "sim": sim, "route": "vlm",
-                    "kind": kind, "vlm_is_same": vlm_same, "vlm_confidence": conf,
-                    "vlm_reason": r.get("reason", ""), "conflict": conflict})
-                reason = ("ReID 与大模型结论冲突" if conflict else "大模型仲裁不确定")
-                for tid in (p["a"], p["b"]):
-                    by_id[tid].setdefault("review", []).append(reason)
-            _tick()
-
-    # 3) 低置信 / 保留
-    for p in pairs:
-        if p["route"] == "human":
-            review_pairs.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
-                                 "route": "human", "kind": "low_sim",
-                                 "vlm_is_same": None, "vlm_confidence": None,
-                                 "vlm_reason": "", "conflict": False})
-            for tid in (p["a"], p["b"]):
-                by_id[tid].setdefault("review", []).append("低相似度待人工")
-            routing_log.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
-                                "route": "human", "merged": False})
-            _tick()
-        elif p["route"] == "separate":
-            routing_log.append({"a": p["a"], "b": p["b"], "sim": p["sim"],
-                                "route": "separate", "merged": False})
-            _tick()
-
-    out = [by_id[tid] for tid in parent if find(tid) == tid]
-    out.sort(key=lambda t: (t["start"], t["end"]))
-    if on_log:
-        na = sum(1 for r in routing_log if r["route"] == "auto" and r["merged"])
-        nv = sum(1 for r in routing_log if r["route"] == "vlm" and r["merged"])
-        on_log("置信度分流：候选 %d 对 → 自动合并 %d / 仲裁通过 %d / 待人工 %d"
-               % (len(pairs), na, nv, len(review_pairs)))
-    return out, merges, routing_log, arbitration_log, review_pairs
 
 
 # ---------- 缺口定向补查 ----------
@@ -1378,7 +913,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     """执行大模型标注流程 v2，返回 manifest（含 tracks / dictionary / review / feedback）。
 
     对所有传入 images 做“每帧一次找框”；调用方决定最终写哪些帧。
-    cache 是 ProjectStore（用 inv_cache_* 做找框/仲裁缓存），可为 None。
+    cache 是 ProjectStore（用 inv_cache_* 做找框缓存），可为 None。
     kinds 为本项目品类词表（默认预设）；词表未覆盖的类自动提案新词并收录（有 cache/pid 时落库）。
     """
     kinds = list(kinds) if kinds else list(ONTOLOGY_KIND_PRESETS)
@@ -1386,7 +921,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     if not images:
         return {"names": list(existing_classes or []), "desc": {}, "meta": {}, "aliases": {},
                 "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [],
-                "stats": {}, "feedback": {}, "keyframes": [],
+                "stats": {}, "keyframes": [],
                 "kinds": kinds, "kinds_new": [],
                 "hierarchy": build_hierarchy(existing_classes or [], existing_meta or {}, kinds)}
     if progress is not None:
@@ -1463,11 +998,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         progress.update({"stage": "track", "label": "几何短轨", "done": 0,
                          "total": max(1, len(seqs))})
     all_tracks = []
-    total_initial_tracklets = 0
     for si, seq in enumerate(seqs):
         fds = [dets[p] for p in seq]
         tks = build_geometry_tracklets(fds)
-        total_initial_tracklets += len(tks)
         for tr in tks:
             tr["seq"] = seq
         all_tracks.extend(tks)
@@ -1483,37 +1016,9 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     if cancel.is_set():
         raise _Cancelled()
 
-    # ---------------- 3) ReID 粗筛 + 置信度分流 + 大模型仲裁 ----------------
-    if progress is not None:
-        progress.update({"stage": "route", "label": "置信度分流", "done": 0, "total": 1})
-    total_merges = 0
-    routing_log = []
-    arbitration_log = []
-    review_pairs = []
-    seq_groups = {}
-    for tr in all_tracks:
-        seq_groups.setdefault(id(tr["seq"]), []).append(tr)
-    merged_tracks = []
-    for seq in seqs:
-        grp = seq_groups.get(id(seq), [])
-        if not grp:
-            continue
-        tks, merges, rlog, alog, rpairs = route_and_merge_tracks(
-            cfg, seq, grp, on_log=on_log, cancel=cancel, cache=cache, pid=pid,
-            progress=progress, img_cache=img_cache, crop_root=project_root)
-        total_merges += merges
-        routing_log.extend(rlog)
-        arbitration_log.extend(alog)
-        review_pairs.extend(rpairs)
-        merged_tracks.extend(tks)
-    all_tracks = merged_tracks
-    # 合并后重排 track_id（保持稳定输出顺序）
-    all_tracks.sort(key=lambda t: (id(t["seq"]), t["start"], t["end"]))
-    for ti, tr in enumerate(all_tracks):
-        tr["track_id"] = ti + 1
+    # 短轨即轨迹：同物异名/跨片段 identity 交给词典归并 + 闭集定类保证，不做 ReID/仲裁合并
     if on_log:
-        on_log("轨迹：短轨 %d 条 → 分流合并后 %d 条（合并 %d 次）"
-               % (total_initial_tracklets, len(all_tracks), total_merges))
+        on_log("轨迹：%d 条短轨（同类一致性由词典与闭集定类保证）" % len(all_tracks))
     if cancel.is_set():
         raise _Cancelled()
 
@@ -1912,25 +1417,10 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     for oi in onto_issues:
         review.append({"track_id": None, "kind": "ontology", "name": oi["name"],
                        "reasons": oi["issues"], "views": []})
-    # 冲突/低置信对 → 复核条目（带双方裁剪与结论，供人工抽检界面并排展示）
-    id_to_track = {tr["track_id"]: tr for tr in all_tracks}
-    for rp in review_pairs:
-        ta, tb = id_to_track.get(rp["a"]), id_to_track.get(rp["b"])
-        if ta is None or tb is None:
-            continue  # 已被自动合并的对不再复核
-        review.append({
-            "track_id": rp["a"], "kind": "pair", "pair_kind": rp["kind"],
-            "reasons": [("ReID 与大模型结论冲突" if rp["conflict"] else
-                         "大模型仲裁不确定" if rp["kind"] == "low_conf" else "低相似度待人工")],
-            "views": ta.get("views", []),
-            "pair": {"other_track_id": rp["b"], "other_views": tb.get("views", []),
-                     "reid_sim": rp["sim"], "reid_route": rp["route"],
-                     "vlm_is_same": rp["vlm_is_same"], "vlm_confidence": rp["vlm_confidence"],
-                     "vlm_reason": rp["vlm_reason"], "conflict": rp["conflict"]}})
     if on_log:
         on_log("轨迹定类完成：%d 条轨迹，待复核 %d 条" % (len(all_tracks), len(review)))
 
-    # ---------------- 8) 收尾输出 + 数据回流 ----------------
+    # ---------------- 8) 收尾输出 ----------------
     frames = {rel[p]: [] for p in images}
     for tr in all_tracks:
         cls = tr.get("class")
@@ -1957,31 +1447,18 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             "views": tr.get("views", []), "review": tr.get("review", []),
             "links": tr.get("links", []),
         })
-    n_auto = sum(1 for r in routing_log if r["route"] == "auto" and r["merged"])
-    n_vlm = sum(1 for r in routing_log if r["route"] == "vlm" and r["merged"])
-    n_human = len(review_pairs)
-    feedback = {
-        "weights": dict(FEEDBACK_WEIGHTS),
-        "counts": {"auto_merges": n_auto, "vlm_approved": n_vlm,
-                   "human_review": n_human,
-                   "separate": sum(1 for r in routing_log if r["route"] == "separate")},
-        "routing": routing_log,
-        "arbitration": arbitration_log,
-    }
     stats = {"frames": len(images), "detect_calls": detect_calls,
-             "tracklets_initial": total_initial_tracklets, "tracks": len(all_tracks),
-             "merges": total_merges, "auto_merges": n_auto, "vlm_approved": n_vlm,
+             "tracks": len(all_tracks),
              "gap_checks": gap_checks, "gap_filled": gap_filled,
              "classes": len(class_names), "unresolved": unresolved, "review": len(review),
-             "dropped_unusable": len(unusable), "failed_frames": len(failed_frames),
-             "reid_available": bool(has_reid_any(all_tracks))}
+             "dropped_unusable": len(unusable), "failed_frames": len(failed_frames)}
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": len(all_tracks),
                          "total": max(1, len(all_tracks))})
     return {"names": class_names, "desc": desc_out, "meta": meta_out,
             "aliases": alias_map, "dictionary": final_defs, "refs": refs,
             "frames": frames, "tracks": tracks_out, "review": review, "stats": stats,
-            "feedback": feedback, "v2": True, "keyframes": [],
+            "v2": True, "keyframes": [],
             "kinds": kinds, "kinds_new": new_kinds,
             "hierarchy": build_hierarchy(class_names, meta_out, kinds)}
 
@@ -1996,10 +1473,7 @@ class _NeverCancel:
 
 
 def pipeline_signature_v2(cfg=None):
-    """v2 提示词/流程指纹（用于识别旧状态）。含分流/仲裁阈值，调参即失效旧状态。"""
+    """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
-                      ARBITRATE_PROMPT, ARBITRATE_BATCH_PROMPT, GAP_CHECK_PROMPT,
-                      "HIGH=%g;LOW=%g;VLM=%g;BATCH=%d;TEMP=%g"
-                      % (HIGH_CONF, LOW_CONF, VLM_CONF, VLM_BATCH, VLM_TEMP),
-                      str((cfg or {}).get("model", ""))])
+                      GAP_CHECK_PROMPT, str((cfg or {}).get("model", ""))])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]

@@ -2813,7 +2813,7 @@ class App:
         self.ai_manifest_label = tk.Label(row, text="基准: 未建立", bg=PANEL, fg=DIM,
                                           font=FONT_S, anchor="w")
         self.ai_manifest_label.pack(side="left", fill="x", expand=True)
-        # 人工抽检入口（模块5）：只处理 ReID 与大模型冲突 / 低置信 / 未定类样本
+        # 人工抽检入口：只处理低置信 / 未定类 / 本体校验 / 找框失败样本
         self.ai_review_btn = self._btn(row, "待复核 0", self.open_ai_review,
                                        style="Small.TButton")
         self.ai_review_btn.pack(side="right", padx=(px(6), 0))
@@ -4679,7 +4679,7 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _ai_batch_click_v2(self):
-        """批量未标注 · 新流程（单次全帧找框 → 短轨/漏读重认 → 词典 → 逐轨迹定类）。"""
+        """批量未标注 · 新流程（单次全帧找框+属性初判+切图 → 短轨 → 词典 → 逐轨迹定类）。"""
         auto_add = bool(self.ai_auto_add_var.get())
         if not auto_add and not self.classes:
             messagebox.showwarning(
@@ -4810,9 +4810,9 @@ class App:
         self._refresh_status()
         st = res.get("stats") or {}
         self.log("新流程完成：写入 %d 张未标注图片（找框 %s 帧，轨迹 %s 条，"
-                 "漏读重认合并 %s 次，缺口补回 %s 框，词典 %s 类，待复核 %s 条）" % (
+                 "缺口补回 %s 框，词典 %s 类，待复核 %s 条）" % (
                      n_written, st.get("detect_calls", "-"), st.get("tracks", "-"),
-                     st.get("merges", 0), st.get("gap_filled", 0),
+                     st.get("gap_filled", 0),
                      st.get("classes", len(new_names)), st.get("review", 0)))
         for r in (res.get("review") or [])[:10]:
             reasons = "、".join(str(x) for x in (r.get("reasons") or []))
@@ -4822,7 +4822,7 @@ class App:
             self.load_image(self.cur)
         return n_written
 
-    # ---- 人工抽检（模块5）：只处理 ReID 与大模型冲突 / 低置信 / 未定类样本 ----
+    # ---- 人工抽检：只处理低置信 / 未定类 / 本体校验 / 找框失败样本 ----
     def _review_frame_map(self):
         return {self._img_display_name(p): p for p in self.images}
 
@@ -4876,50 +4876,28 @@ class App:
 
     def _record_human_decision(self, res, item, decision, cls=None):
         fb = res.setdefault("feedback", {})
-        fb.setdefault("weights", {"human": 1.0, "vlm": 0.7, "auto": 0.3})
         fb.setdefault("human_decisions", []).append(
             {"track_id": item.get("track_id"), "decision": decision,
              "class": cls, "ts": time.time()})
 
     def _apply_review_decision(self, res, item, decision, cls=None):
-        """应用一条人工判定：same=合并两类 / different=保留 / assign=定类 / ignore=忽略。
+        """应用一条人工判定：assign=定类 / ignore=忽略。
         返回受影响的帧相对名集合（用于重写标签）。"""
         tracks = {tr.get("track_id"): tr for tr in res.get("tracks") or []}
         affected = set()
         tid = item.get("track_id")
-        if decision == "same" and item.get("pair"):
-            other = item["pair"].get("other_track_id")
-            ta, tb = tracks.get(tid), tracks.get(other)
-            chosen = cls or (ta or {}).get("class") or (tb or {}).get("class")
-            if not chosen:
-                chosen = self.classes[0] if self.classes else None
-            if not chosen:
-                messagebox.showwarning("无法合并", "两条轨迹都未定类，请先为其中一条定类。",
-                                       parent=self.root)
-                return None
-            for tr in (ta, tb):
-                if tr is None:
-                    continue
-                tr["class"] = chosen
-                tr["review"] = []
-                for m in tr.get("members") or []:
-                    affected.add(m.get("frame"))
-        elif decision == "assign":
+        if decision == "assign":
             tr = tracks.get(tid)
             if tr is not None and cls:
                 tr["class"] = cls
                 tr["review"] = []
                 for m in tr.get("members") or []:
                     affected.add(m.get("frame"))
-        # different / ignore：不改框，仅消除复核标记
-        if decision in ("different", "ignore"):
+        # ignore：不改框，仅消除复核标记
+        if decision == "ignore":
             tr = tracks.get(tid)
             if tr is not None:
                 tr["review"] = []
-            if item.get("pair"):
-                ot = tracks.get(item["pair"].get("other_track_id"))
-                if ot is not None:
-                    ot["review"] = []
         # 从 review 列表移除该条
         rv = res.get("review") or []
         res["review"] = [r for r in rv if r is not item]
@@ -4933,14 +4911,13 @@ class App:
             return
         px = self._px
         win = tk.Toplevel(self.root)
-        win.title("人工抽检 · 冲突与低置信复核")
+        win.title("人工抽检 · 低置信与未定类复核")
         win.configure(bg=PANEL)
         win.transient(self.root)
         win.geometry(f"{px(720)}x{px(560)}")
-        tk.Label(win, text="人工抽检（只处理 ReID 与大模型冲突 / 低置信 / 未定类）",
+        tk.Label(win, text="人工抽检（只处理低置信 / 未定类 / 本体校验 / 找框失败）",
                  bg=PANEL, fg=TEXT, font=FONT_H).pack(anchor="w", padx=px(14), pady=(px(12), px(2)))
-        tk.Label(win, text="判定为「同一物体」会合并两条轨迹的类别并重写受影响帧；"
-                           "「不同物体」保留各自类别。人工判定权重 1.0 计入数据回流。",
+        tk.Label(win, text="「定类为」把该轨迹归入所选物料并重写受影响帧；「忽略」仅消除复核标记。",
                  bg=PANEL, fg=DIM, font=FONT_S, wraplength=px(680), justify="left").pack(
             anchor="w", padx=px(14))
         body = tk.Frame(win, bg=PANEL)
@@ -5000,44 +4977,7 @@ class App:
                          bg=FIELD, fg=YELLOW, font=FONT_B, anchor="w",
                          wraplength=px(660), justify="left").pack(
                     fill="x", padx=px(10), pady=(px(8), px(4)))
-                if kind == "pair" and item.get("pair"):
-                    pr = item["pair"]
-                    row = tk.Frame(card, bg=FIELD)
-                    row.pack(fill="x", padx=px(10))
-                    ca = tk.Frame(row, bg=FIELD); ca.pack(side="left", expand=True)
-                    cb = tk.Frame(row, bg=FIELD); cb.pack(side="left", expand=True)
-                    va = (item.get("views") or [{}])[0]
-                    vb = (pr.get("other_views") or [{}])[0]
-                    tk.Label(ca, text=f"A · 轨迹 {item.get('track_id')}", bg=FIELD,
-                             fg=TEXT, font=FONT_S).pack()
-                    crop_label(ca, va.get("frame"), va.get("box"))
-                    tk.Label(cb, text=f"B · 轨迹 {pr.get('other_track_id')}", bg=FIELD,
-                             fg=TEXT, font=FONT_S).pack()
-                    crop_label(cb, vb.get("frame"), vb.get("box"))
-                    sim = pr.get("reid_sim")
-                    reid_txt = ("ReID 相似度 %.3f（%s）" % (sim, pr.get("reid_route"))
-                                if sim is not None else "ReID 不可用（几何候选）")
-                    if pr.get("vlm_is_same") is not None:
-                        vlm_txt = "大模型：%s · 置信 %.2f · %s" % (
-                            "同一" if pr.get("vlm_is_same") else "不同",
-                            pr.get("vlm_confidence") or 0.0, pr.get("vlm_reason") or "")
-                    else:
-                        vlm_txt = "大模型：未仲裁"
-                    tk.Label(card, text=reid_txt, bg=FIELD, fg=DIM, font=FONT_S,
-                             anchor="w", wraplength=px(660), justify="left").pack(
-                        fill="x", padx=px(10), pady=(px(6), 0))
-                    tk.Label(card, text=vlm_txt, bg=FIELD, fg=DIM, font=FONT_S,
-                             anchor="w", wraplength=px(660), justify="left").pack(
-                        fill="x", padx=px(10))
-                    btns = tk.Frame(card, bg=FIELD)
-                    btns.pack(fill="x", padx=px(10), pady=px(8))
-                    self._btn(btns, "同一物体", lambda it=item: conclude(res, it, "same"),
-                              green=True, style="Small.TButton").pack(side="left")
-                    self._btn(btns, "不同物体", lambda it=item: conclude(res, it, "different"),
-                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
-                    self._btn(btns, "不确定", lambda it=item: conclude(res, it, "ignore"),
-                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
-                elif kind == "ontology":
+                if kind == "ontology":
                     btns = tk.Frame(card, bg=FIELD)
                     btns.pack(fill="x", padx=px(10), pady=px(8))
                     self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),

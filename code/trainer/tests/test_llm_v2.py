@@ -21,9 +21,8 @@ if str(_TRAINER) not in sys.path:
 
 from ltcore import llm_v2  # noqa: E402
 from ltcore.llm_v2 import (  # noqa: E402
-    HIGH_CONF, LOW_CONF, VLM_CONF, _geom_score, _norm_xywh_from_xyxy,
-    _parse_arbitrate, _parse_detections, annotate_v2, build_dictionary,
-    build_geometry_tracklets, route_and_merge_tracks)
+    _geom_score, _norm_xywh_from_xyxy, _parse_detections, annotate_v2,
+    build_dictionary, build_geometry_tracklets)
 
 BOX_A = [0.10, 0.10, 0.20, 0.20]
 BOX_B = [0.60, 0.60, 0.20, 0.20]
@@ -64,20 +63,11 @@ def _patch_llm(fake):
         yield
 
 
-def _no_reid():
-    """mock 掉 ReID 模型加载，避免测试触真实 ONNX；分流退回几何 + 仲裁路径。"""
-    return mock.patch.object(llm_v2._llm, "_reid_session", return_value=None)
-
-
 def _kind(prompt):
     if prompt.startswith("你是目标检测标注员"):
         return "detect"
     if prompt.startswith("图中红框"):
         return "miss"
-    if "物料重识别专家" in prompt and "results" in prompt:
-        return "arbitrate_batch"
-    if "物料重识别专家" in prompt:
-        return "arbitrate"
     if "待检查帧" in prompt and "参考中的同一个物体" in prompt:
         return "gap"
     if "候选类别名" in prompt:
@@ -89,20 +79,6 @@ def _kind(prompt):
     if "参考图" in prompt and "同一种物料" in prompt:
         return "confirm"
     return "unknown"
-
-
-def _mk_track(tid, fis, box=BOX_A, conf="high"):
-    return {"track_id": tid, "uid": tid, "start": fis[0], "end": fis[-1],
-            "last_t": fis[-1], "last_box": list(box), "vel": (0.0, 0.0),
-            "members": [{"fi": i, "box": list(box), "confidence": conf} for i in fis],
-            "links": [], "review": []}
-
-
-def _emb(sim):
-    """构造两个单位向量，余弦相似度恰为 sim（2 维）。"""
-    a = np.array([1.0, 0.0], dtype="float32")
-    b = np.array([sim, float(np.sqrt(max(0.0, 1.0 - sim * sim)))], dtype="float32")
-    return a, b
 
 
 # ---------------------------------------------------------------------------
@@ -161,232 +137,6 @@ class TestGeometryTracklets(unittest.TestCase):
         b = [t for t in tracks if t["members"][0]["box"] == BOX_B][0]
         self.assertEqual((a["start"], a["end"]), (0, 3))
         self.assertEqual((b["start"], b["end"]), (2, 3))
-
-
-# ---------------------------------------------------------------------------
-# 2) 置信度分流 + 合并
-# ---------------------------------------------------------------------------
-class TestRouteAndMerge(unittest.TestCase):
-    def _pair_tracks(self):
-        return [_mk_track(1, [0, 1]), _mk_track(2, [4, 5])]
-
-    def _route(self, tracks, sim=None, arb=None, frames=None):
-        frames = frames or ["f%d" % i for i in range(6)]
-        if sim is None:
-            patch_emb = mock.patch.object(llm_v2, "_compute_track_embeddings",
-                                          return_value=False)
-        else:
-            ea, eb = _emb(sim)
-            def set_emb(frames_, tracks_, img_cache=None, on_log=None):
-                tracks_[0]["emb"] = ea
-                if len(tracks_) > 1:
-                    tracks_[1]["emb"] = eb
-                return True
-            patch_emb = mock.patch.object(llm_v2, "_compute_track_embeddings",
-                                          side_effect=set_emb)
-        with patch_emb:
-            if arb is not None:
-                with mock.patch.object(llm_v2, "_vlm_arbitrate_pairs",
-                                       return_value=[arb] * 10):
-                    return route_and_merge_tracks({"model": "fake"}, frames, tracks)
-            return route_and_merge_tracks({"model": "fake"}, frames, tracks)
-
-    def test_high_similarity_auto_merges_without_llm(self):
-        tracks = self._pair_tracks()
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=0.95)
-        self.assertEqual(merges, 1)
-        self.assertEqual(len(out), 1)
-        self.assertEqual([m["fi"] for m in out[0]["members"]], [0, 1, 4, 5])
-        self.assertEqual((out[0]["start"], out[0]["end"]), (0, 5))
-        self.assertEqual(out[0]["links"][-1]["route"], "auto")
-        self.assertEqual(out[0]["links"][-1]["gap"], 3)
-        self.assertEqual(alog, [])  # 高置信不走仲裁
-        self.assertEqual(rpairs, [])
-
-    def test_mid_similarity_goes_to_vlm_and_merges_on_approve(self):
-        tracks = self._pair_tracks()
-        arb = {"is_same": True, "confidence": 0.9, "reason": "同一"}
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=0.72, arb=arb)
-        self.assertEqual(merges, 1)
-        self.assertEqual(len(out), 1)
-        self.assertEqual(out[0]["links"][-1]["route"], "vlm_auto")
-        self.assertEqual(len(alog), 1)
-        self.assertTrue(alog[0]["merged"])
-        self.assertEqual(rpairs, [])
-
-    def test_vlm_reject_keeps_two_tracks_and_review(self):
-        tracks = self._pair_tracks()
-        arb = {"is_same": False, "confidence": 0.9, "reason": "不同"}
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=0.80, arb=arb)
-        self.assertEqual(merges, 0)
-        self.assertEqual(len(out), 2)
-        self.assertEqual(len(rpairs), 1)
-        # sim=0.80 >= 中点 → ReID 倾向同一，VLM 判不同 → 冲突
-        self.assertTrue(rpairs[0]["conflict"])
-        self.assertEqual(rpairs[0]["kind"], "conflict")
-
-    def test_low_conf_vlm_result_goes_human(self):
-        tracks = self._pair_tracks()
-        arb = {"is_same": True, "confidence": 0.5, "reason": "不确定"}
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=0.72, arb=arb)
-        self.assertEqual(merges, 0)
-        self.assertEqual(len(rpairs), 1)
-        self.assertEqual(rpairs[0]["kind"], "low_conf")
-
-    def test_low_similarity_weak_geometry_separate(self):
-        # sim<0.60 且几何弱相容（中心远）→ 直接保留，不复核
-        tracks = [_mk_track(1, [0], box=BOX_A), _mk_track(2, [4], box=BOX_B)]
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=0.3)
-        self.assertEqual(merges, 0)
-        self.assertEqual(len(out), 2)
-        self.assertEqual(rpairs, [])
-        self.assertTrue(any(r["route"] == "separate" for r in rlog))
-
-    def test_no_reid_falls_back_to_vlm(self):
-        tracks = self._pair_tracks()
-        arb = {"is_same": True, "confidence": 0.9, "reason": "同一"}
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=None, arb=arb)
-        self.assertEqual(merges, 1)
-        self.assertEqual(len(alog), 1)  # 无 ReID 也走仲裁
-
-    def test_overlapping_tracks_not_candidates(self):
-        tracks = [_mk_track(1, [0, 1, 2]), _mk_track(2, [1, 2, 3])]
-        out, merges, rlog, alog, rpairs = self._route(tracks, sim=0.99)
-        self.assertEqual(merges, 0)
-        self.assertEqual(len(out), 2)
-        self.assertEqual(rlog, [])
-
-    def test_chain_merges_via_union_find(self):
-        tracks = [_mk_track(1, [0]), _mk_track(2, [3]), _mk_track(3, [6])]
-        frames = ["f%d" % i for i in range(8)]
-        ea, _ = _emb(0.95)
-        def set_emb(fr, trs, img_cache=None, on_log=None):
-            for tr in trs:
-                tr["emb"] = ea
-            return True
-        with mock.patch.object(llm_v2, "_compute_track_embeddings", side_effect=set_emb):
-            out, merges, rlog, alog, rpairs = route_and_merge_tracks(
-                {"model": "fake"}, frames, tracks)
-        self.assertEqual(merges, 2)
-        self.assertEqual(len(out), 1)
-        self.assertEqual([m["fi"] for m in out[0]["members"]], [0, 3, 6])
-
-
-# ---------------------------------------------------------------------------
-# 3) 仲裁解析 / 批量 / 失败隔离 / 缓存
-# ---------------------------------------------------------------------------
-class TestArbitrate(unittest.TestCase):
-    def test_parse_numeric_and_string_confidence(self):
-        r = _parse_arbitrate({"is_same": True, "confidence": 0.88, "reason": "x"})
-        self.assertTrue(r["is_same"]); self.assertAlmostEqual(r["confidence"], 0.88)
-        r = _parse_arbitrate({"is_same": False, "confidence": "high"})
-        self.assertAlmostEqual(r["confidence"], 0.9)
-        r = _parse_arbitrate({"is_same": True, "confidence": "low"})
-        self.assertAlmostEqual(r["confidence"], 0.3)
-        r = _parse_arbitrate({"is_same": True, "confidence": 5})
-        self.assertAlmostEqual(r["confidence"], 1.0)  # clamp
-        r = _parse_arbitrate(None)
-        self.assertFalse(r["is_same"]); self.assertEqual(r["confidence"], 0.0)
-
-    def test_batch_count_mismatch_raises(self):
-        tmp = tempfile.TemporaryDirectory(prefix="llmv2_arb_")
-        self.addCleanup(tmp.cleanup)
-        frames = [_make_image(Path(tmp.name) / ("f%d.png" % i), seed=i, size=128)
-                  for i in range(2)]
-        tracks = [_mk_track(1, [0]), _mk_track(2, [1])]
-        batch = [(0, {"a": 1, "b": 2}, [{"fi": 0, "box": BOX_A}],
-                  [{"fi": 1, "box": BOX_A}], "sig")]
-        with _patch_llm(lambda *a, **k: {"results": []}):  # 数量不符
-            with self.assertRaisesRegex(ValueError, "数量不符"):
-                llm_v2._vlm_arbitrate_batch({"model": "fake"}, batch, frames)
-
-    def test_batch_success_maps_results(self):
-        tmp = tempfile.TemporaryDirectory(prefix="llmv2_arb2_")
-        self.addCleanup(tmp.cleanup)
-        frames = [_make_image(Path(tmp.name) / ("f%d.png" % i), seed=i, size=128)
-                  for i in range(2)]
-        batch = [(0, {"a": 1, "b": 2}, [{"fi": 0, "box": BOX_A}],
-                  [{"fi": 1, "box": BOX_A}], "sig")]
-        with _patch_llm(lambda *a, **k: {"results": [
-                {"pair": 1, "is_same": True, "confidence": 0.9, "reason": "ok"}]}):
-            res = llm_v2._vlm_arbitrate_batch({"model": "fake"}, batch, frames)
-        self.assertEqual(len(res), 1)
-        self.assertTrue(res[0]["is_same"])
-
-    def _pairs(self, n):
-        by_id = {}
-        pairs = []
-        for i in range(n):
-            a, b = 2 * i + 1, 2 * i + 2
-            by_id[a] = _mk_track(a, [0])
-            by_id[b] = _mk_track(b, [3])
-            pairs.append({"a": a, "b": b, "sim": 0.72})
-        return pairs, by_id
-
-    def test_failure_isolated_and_circuit_breaker(self):
-        tmp = tempfile.TemporaryDirectory(prefix="llmv2_arbfail_")
-        self.addCleanup(tmp.cleanup)
-        frames = [_make_image(Path(tmp.name) / ("f%d.png" % i), seed=i, size=128)
-                  for i in range(4)]
-        pairs, by_id = self._pairs(4)
-        with mock.patch.object(llm_v2, "_vlm_arbitrate_batch",
-                               side_effect=RuntimeError("batch boom")), \
-             mock.patch.object(llm_v2, "_vlm_arbitrate_one",
-                               side_effect=RuntimeError("HTTP 400 data_inspection_failed")):
-            with self.assertRaisesRegex(RuntimeError, "连续 3 次轨迹仲裁失败"):
-                llm_v2._vlm_arbitrate_pairs({"model": "fake"}, pairs, by_id, frames)
-
-    def test_single_failure_does_not_stop_others(self):
-        tmp = tempfile.TemporaryDirectory(prefix="llmv2_arbfail2_")
-        self.addCleanup(tmp.cleanup)
-        frames = [_make_image(Path(tmp.name) / ("f%d.png" % i), seed=i, size=128)
-                  for i in range(4)]
-        pairs, by_id = self._pairs(3)
-        calls = []
-        def one(cfg, va, vb, fr, img_cache=None, crop_root=None):
-            calls.append(1)
-            if len(calls) == 1:
-                raise RuntimeError("HTTP 400 data_inspection_failed")
-            return {"is_same": True, "confidence": 0.9, "reason": "ok"}
-        with mock.patch.object(llm_v2, "_vlm_arbitrate_batch",
-                               side_effect=RuntimeError("batch boom")), \
-             mock.patch.object(llm_v2, "_vlm_arbitrate_one", side_effect=one):
-            res = llm_v2._vlm_arbitrate_pairs({"model": "fake"}, pairs, by_id, frames)
-        self.assertEqual(len(res), 3)
-        self.assertGreaterEqual(len(calls), 2)
-        self.assertTrue(any(r.get("is_same") for r in res))
-
-    def test_cache_reuse_across_runs(self):
-        tmp = tempfile.TemporaryDirectory(prefix="llmv2_arbcache_")
-        self.addCleanup(tmp.cleanup)
-        frames = [_make_image(Path(tmp.name) / ("f%d.png" % i), seed=300 + i, size=256)
-                  for i in range(4)]
-        pairs, by_id = self._pairs(1)
-        by_id[1]["members"] = [{"fi": 0, "box": BOX_A, "confidence": "high"}]
-        by_id[2]["members"] = [{"fi": 3, "box": BOX_A, "confidence": "high"}]
-
-        class Cache:
-            def __init__(self):
-                self.d = {}
-            def inv_cache_get(self, pid, path, sig):
-                hit = self.d.get((pid, path))
-                if hit and hit[0] == sig:
-                    return [], {}, hit[1]
-                return None
-            def inv_cache_put(self, pid, path, sig, names, desc, meta=None):
-                self.d[(pid, path)] = (sig, meta)
-        cache = Cache()
-        with mock.patch.object(llm_v2, "_vlm_arbitrate_batch",
-                               return_value=[{"is_same": True, "confidence": 0.9, "reason": "s"}]) as b:
-            r1 = llm_v2._vlm_arbitrate_pairs({"model": "fake"}, pairs, by_id, frames,
-                                             cache=cache, pid="p")
-        self.assertTrue(r1[0]["is_same"])
-        self.assertGreaterEqual(b.call_count, 1)
-        with mock.patch.object(llm_v2, "_vlm_arbitrate_batch",
-                               side_effect=AssertionError("应使用仲裁缓存")):
-            r2 = llm_v2._vlm_arbitrate_pairs({"model": "fake"}, pairs, by_id, frames,
-                                             cache=cache, pid="p")
-        self.assertTrue(r2[0]["is_same"])
 
 
 # ---------------------------------------------------------------------------
@@ -596,8 +346,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": objs}
             if k == "miss":
                 return {"objects": []}
-            if k in ("arbitrate", "arbitrate_batch"):
-                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": "no"}]}
             if k == "gap":
                 return {"present": False}
             if k == "describe":
@@ -609,7 +357,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "classify":
                 return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
             raise AssertionError("未知 prompt：" + prompt[:60])
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(len(detect_calls), n)
@@ -634,9 +382,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(kinds.count("classify"), 2)
         self.assertEqual(kinds.count("describe"), 2)
         self.assertEqual(kinds.count("lexicon"), 1)
-        # 回流权重与统计
-        self.assertEqual(res["feedback"]["weights"], {"human": 1.0, "vlm": 0.7, "auto": 0.3})
-        self.assertIn("auto_merges", res["stats"])
 
     def test_miss_pass_adds_non_overlapping_box(self):
         frames = self._make_seq(2, sub="vid_miss")
@@ -646,8 +391,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
             if k == "miss":
                 return {"objects": [{"box": _px(BOX_B), "confidence": "high"}]}
-            if k in ("arbitrate", "arbitrate_batch"):
-                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": ""}]}
             if k == "gap":
                 return {"present": False}
             if k == "describe":
@@ -658,7 +401,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "classify":
                 return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
             raise AssertionError(k)
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         for nm, boxes in res["frames"].items():
@@ -672,8 +415,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
             if k == "miss":
                 return {"objects": []}
-            if k in ("arbitrate", "arbitrate_batch"):
-                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": ""}]}
             if k == "gap":
                 return {"present": False}
             if k == "describe":
@@ -688,7 +429,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "confirm":
                 return {"same_kind": True, "reason": ""}
             raise AssertionError(k)
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(len(res["tracks"]), 1)
@@ -711,8 +452,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
             if k == "miss":
                 return {"objects": []}
-            if k in ("arbitrate", "arbitrate_batch"):
-                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": ""}]}
             if k == "gap":
                 return {"present": False}
             if k == "describe":
@@ -726,7 +465,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 self.assertEqual(len(images), 2)
                 return {"same_kind": False, "reason": "本质不同"}
             raise AssertionError(k)
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         tr = res["tracks"][0]
@@ -742,8 +481,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
             if k == "miss":
                 return {"objects": []}
-            if k in ("arbitrate", "arbitrate_batch"):
-                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": ""}]}
             if k == "gap":
                 return {"present": False}
             if k == "describe":
@@ -765,7 +502,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             calls.append(kw)
             return {"name": "测试蓝盒", "desc": "", "meta": {},
                     "label": {"text": "S123"}, "zooms": 1}
-        with _patch_llm(self._zoom_base_fake()), _no_reid(), \
+        with _patch_llm(self._zoom_base_fake()), \
                 mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
@@ -783,7 +520,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                {"name": "测试红盒", "definition": "", "aliases": ["测试红盒"], "confusing": ""}]
         def fake_focus(cfg, im, rect, **kw):
             return {"name": "测试红盒", "desc": "", "meta": {}, "label": {"text": ""}, "zooms": 0}
-        with _patch_llm(self._zoom_base_fake(lexicon=lex)), _no_reid(), \
+        with _patch_llm(self._zoom_base_fake(lexicon=lex)), \
                 mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
@@ -795,7 +532,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         frames = self._make_seq(2, sub="vid_zoom_hi")
         def boom(cfg, im, rect, **kw):
             raise AssertionError("高置信轨迹不应启用 zoom 精看")
-        with _patch_llm(self._zoom_base_fake(classify_conf="high")), _no_reid(), \
+        with _patch_llm(self._zoom_base_fake(classify_conf="high")), \
                 mock.patch.object(llm_v2._llm, "_focus_one", boom):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
@@ -808,7 +545,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             n[0] += 1
             return {"name": "测试蓝盒", "desc": "", "meta": {},
                     "label": {"text": "A" if n[0] == 1 else "B"}, "zooms": 0}
-        with _patch_llm(self._zoom_base_fake()), _no_reid(), \
+        with _patch_llm(self._zoom_base_fake()), \
                 mock.patch.object(llm_v2._llm, "_focus_one", fake_focus):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
@@ -820,7 +557,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         frames = self._make_seq(2, sub="vid_zoom_fail")
         def boom(cfg, im, rect, **kw):
             raise RuntimeError("HTTP 400 data_inspection_failed")
-        with _patch_llm(self._zoom_base_fake()), _no_reid(), \
+        with _patch_llm(self._zoom_base_fake()), \
                 mock.patch.object(llm_v2._llm, "_focus_one", boom):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
@@ -839,11 +576,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": []}
             if k == "miss":
                 return {"objects": []}
-            if k == "arbitrate_batch":
-                return {"results": [{"pair": i + 1, "is_same": False, "confidence": 0.9, "reason": "不同"}
-                                    for i in range(len(images) // 2)]}
-            if k == "arbitrate":
-                return {"is_same": False, "confidence": 0.9, "reason": "不同"}
             if k == "gap":
                 gap_calls.append(len(images))
                 return {"present": True, "box": [150, 150, 350, 350], "confidence": "high"}
@@ -855,7 +587,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "classify":
                 return {"class": "测试蓝盒", "confidence": "high", "reason": ""}
             raise AssertionError("未知 prompt：" + prompt[:60])
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertGreaterEqual(len(gap_calls), 1)
@@ -880,8 +612,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high"}]}
             if k == "miss":
                 return {"objects": []}
-            if k in ("arbitrate", "arbitrate_batch"):
-                return {"results": [{"pair": 1, "is_same": False, "confidence": 0.9, "reason": ""}]}
             if k == "gap":
                 return {"present": False}
             if k == "describe":
@@ -898,7 +628,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 if prog.get("stage") == "done":
                     break
                 time.sleep(0.002)
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             t = threading.Thread(target=watcher); t.start()
             annotate_v2({"model": "fake", "workers": 2}, frames,
                         project_root=self.root, auto_add=True, workers=2, progress=prog)
@@ -912,7 +642,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         cancel.set()
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             return {"objects": []}
-        with _patch_llm(fake), _no_reid():
+        with _patch_llm(fake):
             with self.assertRaises(llm_v2._Cancelled):
                 annotate_v2({"model": "fake", "workers": 2}, frames,
                             project_root=self.root, cancel=cancel)
