@@ -72,6 +72,13 @@ from .dictionary import (
     build_hierarchy,
     propose_new_kinds,
 )
+from .postprocess import (
+    canonical_class_name,
+    filter_scene_boxes,
+    is_compound_class_name,
+    postprocess_v2_result,
+    split_tracks_on_jumps,
+)
 
 def _is_content_audit_error(err):
     s = str(err).lower()
@@ -122,12 +129,12 @@ def _detect_frame_once(cfg, path, prompt=None):
     with Image.open(path) as src:
         im = src.convert("RGB")
     obj = _ask_json(cfg, prompt or DETECT_PROMPT, [im])
-    dets = _parse_detections(obj, im.width, im.height)
+    dets = filter_scene_boxes(_parse_detections(obj, im.width, im.height))
     # 二次补漏：画上一遍的框问遗漏，交叉去重后合并；补漏失败保留一遍结果。
     try:
         obj2 = _ask_json(cfg, DETECT_MISS_PROMPT, [_draw_detect_boxes(im.copy(), dets)])
-        for d in _parse_detections(obj2, im.width, im.height):
-            if not any(_iou(d["box"], k["box"]) >= 0.85 for k in dets):
+        for d in filter_scene_boxes(_parse_detections(obj2, im.width, im.height)):
+            if not any(_iou(d["box"], k["box"]) >= 0.6 for k in dets):
                 dets.append(d)
     except Exception:
         pass
@@ -199,7 +206,7 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
         payload.append(_candidate_line(c))
     lines = list(payload)
     if existing_names:
-        lines.append("已有类别（必须保留原名和原义）：")
+        lines.append("已有类别（可按规则合并、改名或删除）：")
         for n in existing_names:
             d = _definition_of(existing_desc.get(n, ""), existing_meta.get(n))
             lines.append("- " + n + ("：" + d if d else ""))
@@ -220,9 +227,21 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
                        "aliases": aliases, "confusing": str(cl.get("confusing") or "")[:500]}
     final_defs = []
     used = set()
+    llm_alias_owner = {}
+    for _nm, _cl in by_name.items():
+        for a in _cl.get("aliases", []):
+            llm_alias_owner.setdefault(a, _nm)
+    merged_existing = {}
     for n in existing_names:
-        d = by_name.get(n) or {"name": n, "definition": _definition_of(
-            existing_desc.get(n, ""), existing_meta.get(n)), "aliases": [], "confusing": ""}
+        if n in by_name:
+            d = by_name[n]
+        elif n in llm_alias_owner and llm_alias_owner[n] != n:
+            # 词典按新规则把已有类合并进另一个规范名：不重建旧名，保留别名映射
+            merged_existing[n] = llm_alias_owner[n]
+            continue
+        else:
+            d = {"name": n, "definition": _definition_of(
+                existing_desc.get(n, ""), existing_meta.get(n)), "aliases": [], "confusing": ""}
         if not d.get("definition"):
             d["definition"] = _definition_of(existing_desc.get(n, ""), existing_meta.get(n))
         final_defs.append(d); used.add(n)
@@ -237,6 +256,9 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
         for a in d.get("aliases", []):
             if a and a not in name_set:
                 alias_to_canon[a] = d["name"]
+    for old, new in merged_existing.items():
+        if new in name_set:
+            alias_to_canon[old] = new
     for c in candidates:
         n = str(c.get("name") or "").strip()
         if n and n not in alias_to_canon and n not in name_set:
@@ -250,8 +272,16 @@ def build_dictionary(cfg, candidates, existing_names=None, existing_desc=None,
     for d in final_defs:
         nm = d["name"]
         c = next((x for x in candidates if x.get("name") == nm), None)
-        desc[nm] = existing_desc.get(nm) or (c or {}).get("desc", "")
-        meta[nm] = dict(existing_meta.get(nm) or (c or {}).get("meta") or {})
+        merged_from = [old for old, new in merged_existing.items() if new == nm]
+        ex_desc = existing_desc.get(nm) or next(
+            (existing_desc.get(old) for old in merged_from if existing_desc.get(old)), "")
+        ex_meta = dict(existing_meta.get(nm) or {})
+        for old in merged_from:
+            for k, v in (existing_meta.get(old) or {}).items():
+                if v and not ex_meta.get(k):
+                    ex_meta[k] = v
+        desc[nm] = ex_desc or (c or {}).get("desc", "")
+        meta[nm] = ex_meta or dict((c or {}).get("meta") or {})
     return names, desc, meta, alias_to_canon, final_defs
 
 
@@ -309,7 +339,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                 sig = _v2_detect_sig(p, cfg, detect_prompt)
                 hit = cache.inv_cache_get(pid, "v2detect:" + rel[p], sig)
                 if hit is not None and isinstance(hit[2], dict) and isinstance(hit[2].get("boxes"), list):
-                    dets[p] = hit[2]["boxes"]
+                    dets[p] = filter_scene_boxes(hit[2]["boxes"])
                     continue
             except Exception:
                 pass
@@ -369,13 +399,16 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
         all_tracks.extend(tks)
         if progress is not None:
             progress["done"] = si + 1
+    before_split = len(all_tracks)
+    all_tracks = split_tracks_on_jumps(all_tracks)
     for ti, tr in enumerate(all_tracks):
         tr["track_id"] = ti + 1
         tr["review"] = list(tr.get("review") or [])
     # 找框失败帧记入复核（不再静默丢数据）
     failed_frames = [rel[p] for p in images if p in failed]
     if on_log:
-        on_log("几何短轨：%d 条（找框失败 %d 帧）" % (len(all_tracks), len(failed)))
+        on_log("几何短轨：%d 条（跳变拆分 %d 条，找框失败 %d 帧）" % (
+            len(all_tracks), len(all_tracks) - before_split, len(failed)))
     if cancel.is_set():
         raise _Cancelled()
 
@@ -795,10 +828,15 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             frames[nm].append([cls, x, y, ww, hh])
 
     desc_out = dict(cdesc)
-    # zoom 读标证据写入类定义，物料清单可见（同类只写一次）
+    # zoom 读标证据写入类定义，物料清单可见（同类只写一次）；
+    # 仅在类描述本身有效且该轨迹不是“多视图不一致兜底”时补充，避免坏轨迹污染类定义。
     for i, lab in zoom_labels.items():
         c = (cls_out.get(i) or {}).get("class") or eff_class.get(i)
-        if c and lab and "标签：" not in desc_out.get(c, ""):
+        tr_i = all_tracks[i] if 0 <= i < len(all_tracks) else {}
+        reasons_i = tr_i.get("review") or []
+        if (c and lab and desc_out.get(c, "")
+                and "标签：" not in desc_out.get(c, "")
+                and "多视图描述不一致，按单视图采纳" not in reasons_i):
             desc_out[c] = (desc_out.get(c, "") + "；标签：" + lab).strip("；")
     meta_out = {n: m for n, m in cmeta.items() if m}
     tracks_out = []
@@ -818,12 +856,26 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": len(all_tracks),
                          "total": max(1, len(all_tracks))})
-    return {"names": class_names, "desc": desc_out, "meta": meta_out,
-            "aliases": alias_map, "dictionary": final_defs, "refs": refs,
-            "frames": frames, "tracks": tracks_out, "review": review, "stats": stats,
-            "v2": True, "keyframes": [],
-            "kinds": kinds, "kinds_new": new_kinds,
-            "hierarchy": build_hierarchy(class_names, meta_out, kinds)}
+    result = {"names": class_names, "desc": desc_out, "meta": meta_out,
+              "aliases": alias_map, "dictionary": final_defs, "refs": refs,
+              "frames": frames, "tracks": tracks_out, "review": review, "stats": stats,
+              "v2": True, "keyframes": [],
+              "kinds": kinds, "kinds_new": new_kinds,
+              "hierarchy": build_hierarchy(class_names, meta_out, kinds)}
+    pre_boxes = sum(len(v) for v in frames.values())
+    cleaned = postprocess_v2_result(
+        result, project_root=project_root, protected_names=existing_classes or [])
+    if on_log:
+        st = cleaned.get("stats") or {}
+        on_log("质量后处理：框 %d→%d（同帧去重 %d），轨迹 %d→%d（合并 %d/拆分 %d），"
+               "词典 %d→%d（清理 %d 类，复合类移除 %d 条轨迹）" % (
+                   pre_boxes, sum(len(v) for v in cleaned.get("frames", {}).values()),
+                   st.get("dropped_duplicate_boxes", 0),
+                   len(tracks_out), st.get("tracks", len(tracks_out)),
+                   st.get("merged_tracks", 0), st.get("split_tracks", 0),
+                   len(class_names), st.get("classes", len(class_names)),
+                   st.get("pruned_classes", 0), st.get("dropped_compound_tracks", 0)))
+    return cleaned
 
 
 class _Cancelled(Exception):
@@ -889,4 +941,9 @@ __all__ = [
     "normalize_kind",
     "build_hierarchy",
     "propose_new_kinds",
+    "canonical_class_name",
+    "is_compound_class_name",
+    "filter_scene_boxes",
+    "split_tracks_on_jumps",
+    "postprocess_v2_result",
 ]

@@ -104,16 +104,22 @@ def _geom_score(pred, cand):
     iou = _iou(pred, cand)
     a1, a2 = _bbox_area(pred), _bbox_area(cand)
     sim = min(a1, a2) / max(a1, a2)
-    if sim < 0.2:
+    if sim < 0.35:
+        return None
+    asp1 = float(pred[2]) / max(float(pred[3]), 1e-6)
+    asp2 = float(cand[2]) / max(float(cand[3]), 1e-6)
+    if max(asp1, asp2) / max(min(asp1, asp2), 1e-6) > 2.5:
         return None
     cx1, cy1 = _bbox_center(pred)
     cx2, cy2 = _bbox_center(cand)
     d = math.hypot(cx1 - cx2, cy1 - cy2)
     scale = max(math.sqrt(a1), math.sqrt(a2), 1e-6)
     nd = d / scale
-    if nd > 1.6:
+    if nd > 1.2:
         return None
-    if iou < 0.05 and nd > 0.9:
+    if iou < 0.02:
+        return None
+    if iou < 0.05 and nd > 0.6:
         return None
     return 0.55 * iou + 0.30 * max(0.0, 1.0 - nd) + 0.15 * sim
 

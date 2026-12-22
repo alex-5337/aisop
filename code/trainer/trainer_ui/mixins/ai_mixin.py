@@ -986,6 +986,12 @@ class AiMixin:
         self.material_metas = {n: dict(metas.get(n) or {}) for n in new_names if metas.get(n)}
         self.sel_class = 0 if new_names else -1
         self._persist_v2_result(res)
+        try:
+            pid = self._project_id()
+            if pid:
+                self.project_store.delete_app_state("v2_progress_" + str(pid))
+        except Exception:
+            pass
         if self.dataset_root is not None:
             try:
                 self.save_classes(silent=True)

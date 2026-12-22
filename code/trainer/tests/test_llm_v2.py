@@ -931,5 +931,109 @@ class TestValidateOntology(unittest.TestCase):
         self.assertNotIn("叉号标签", by)
 
 
+class TestPostprocessV2(unittest.TestCase):
+    def test_filter_scene_boxes_drops_giant_scene_box(self):
+        dets = [{"box": [0.0, 0.0, 0.9, 0.8], "confidence": "high"},
+                {"box": [0.1, 0.1, 0.2, 0.2], "confidence": "high"}]
+        kept = llm_v2.filter_scene_boxes(dets)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["box"], [0.1, 0.1, 0.2, 0.2])
+
+    def test_canonical_class_name_and_compound(self):
+        self.assertEqual(llm_v2.canonical_class_name("带U标识弧形支架"), "弧形支架")
+        self.assertEqual(llm_v2.canonical_class_name("带T标识弧形支架"), "弧形支架")
+        self.assertEqual(llm_v2.canonical_class_name("黑色塑料支架"), "塑料支架")
+        self.assertEqual(llm_v2.canonical_class_name("带R标塑料支架"), "塑料支架")
+        self.assertEqual(llm_v2.canonical_class_name("带二维码标签线缆"), "线缆")
+        self.assertEqual(llm_v2.canonical_class_name("胶带捆扎长条纸包"), "长条纸包")
+        self.assertTrue(llm_v2.is_compound_class_name("胶带封装箱内物品"))
+        self.assertFalse(llm_v2.is_compound_class_name("长条纸包"))
+
+    def test_split_tracks_on_jumps_splits_cross_object_track(self):
+        tr = {"uid": 0, "start": 0, "end": 1, "last_t": 1,
+              "last_box": [0.436, 0.194, 0.046, 0.294],
+              "members": [
+                  {"fi": 0, "box": [0.323, 0.244, 0.105, 0.264], "confidence": "high"},
+                  {"fi": 1, "box": [0.436, 0.194, 0.046, 0.294], "confidence": "high"}],
+              "review": [], "links": []}
+        tks = llm_v2.split_tracks_on_jumps([tr])
+        self.assertEqual(len(tks), 2)
+        self.assertEqual([len(t["members"]) for t in tks], [1, 1])
+
+    def test_postprocess_merges_duplicate_tracks_and_dedupes_frames(self):
+        res = {
+            "names": ["显示器"], "desc": {"显示器": "屏幕"}, "meta": {}, "aliases": {},
+            "dictionary": [], "refs": {},
+            "frames": {"f0.jpg": [["显示器", .1, .1, .6, .6]], "f1.jpg": [["显示器", .1, .1, .6, .6]]},
+            "tracks": [
+                {"track_id": 1, "class": "显示器", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.1, .1, .6, .6], "confidence": "high"},
+                             {"frame": "f1.jpg", "box": [.1, .1, .6, .6], "confidence": "high"}]},
+                {"track_id": 2, "class": "显示器", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.12, .11, .6, .6], "confidence": "high"},
+                             {"frame": "f1.jpg", "box": [.12, .11, .6, .6], "confidence": "high"}]}],
+            "review": [], "stats": {}}
+        out = llm_v2.postprocess_v2_result(res)
+        self.assertEqual(len(out["tracks"]), 1)
+        self.assertEqual(len(out["tracks"][0]["members"]), 2)
+        self.assertEqual(sum(len(v) for v in out["frames"].values()), 2)
+        self.assertEqual(out["stats"]["merged_tracks"], 1)
+        self.assertEqual(out["stats"]["dropped_duplicate_boxes"], 2)
+
+    def test_postprocess_merges_adjacent_same_class_fragments(self):
+        res = {
+            "names": ["线缆"], "desc": {}, "meta": {}, "aliases": {}, "dictionary": [], "refs": {},
+            "frames": {"f0.jpg": [], "f1.jpg": []},
+            "tracks": [
+                {"track_id": 1, "class": "线缆", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.1, .1, .2, .2], "confidence": "high"}]},
+                {"track_id": 2, "class": "线缆", "views": [], "review": [],
+                 "members": [{"frame": "f1.jpg", "box": [.12, .12, .2, .2], "confidence": "high"}]}],
+            "review": [], "stats": {}}
+        out = llm_v2.postprocess_v2_result(res)
+        self.assertEqual(len(out["tracks"]), 1)
+        self.assertEqual([m["frame"] for m in out["tracks"][0]["members"]], ["f0.jpg", "f1.jpg"])
+
+    def test_postprocess_canonicalizes_classes_drops_compound_and_prunes(self):
+        res = {
+            "names": ["带U标识弧形支架", "带T标识弧形支架", "黑色塑料支架", "带R标塑料支架",
+                      "胶带封装箱内物品", "零框杂物"],
+            "desc": {"带U标识弧形支架": "", "带T标识弧形支架": "",
+                     "黑色塑料支架": "深色塑料支架", "带R标塑料支架": "",
+                     "胶带封装箱内物品": "箱内包含两种物品", "零框杂物": "无"},
+            "meta": {"黑色塑料支架": {"kind": "支架"}}, "aliases": {}, "dictionary": [], "refs": {},
+            "frames": {"f0.jpg": []},
+            "tracks": [
+                {"track_id": 1, "class": "带U标识弧形支架", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.1, .1, .2, .2], "confidence": "high"}]},
+                {"track_id": 2, "class": "带T标识弧形支架", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.5, .5, .2, .2], "confidence": "high"}]},
+                {"track_id": 3, "class": "黑色塑料支架", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.3, .1, .2, .2], "confidence": "high"}]},
+                {"track_id": 4, "class": "胶带封装箱内物品", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.7, .1, .2, .2], "confidence": "high"}]}],
+            "review": [], "stats": {}}
+        out = llm_v2.postprocess_v2_result(res)
+        self.assertEqual(out["names"], ["弧形支架", "塑料支架"])
+        self.assertNotIn("零框杂物", out["names"])
+        self.assertNotIn("胶带封装箱内物品", out["names"])
+        self.assertEqual(len(out["frames"]["f0.jpg"]), 3)
+        self.assertEqual(out["stats"]["unresolved"], 1)
+        self.assertIn("深色塑料支架", out["desc"]["塑料支架"])
+        self.assertTrue(out["desc"]["弧形支架"])
+        self.assertEqual(out["stats"]["dropped_compound_tracks"], 1)
+
+    def test_lexicon_can_merge_existing_class_by_alias(self):
+        cands = [{"name": "黑色线缆", "desc": "", "meta": {}, "distinguish": ""}]
+        with mock.patch.object(llm_v2, "_ask_json", return_value={"classes": [
+                {"name": "线缆", "definition": "线缆", "aliases": ["黑色线缆"], "confusing": ""}]}):
+            names, desc, meta, aliases, defs = llm_v2.build_dictionary(
+                {"model": "fake"}, candidates=cands, existing_names=["黑色线缆"],
+                existing_desc={"黑色线缆": "黑色线缆描述"}, auto_add=True)
+        self.assertEqual(names, ["线缆"])
+        self.assertEqual(aliases["黑色线缆"], "线缆")
+        self.assertEqual(desc["线缆"], "黑色线缆描述")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
