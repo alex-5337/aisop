@@ -222,32 +222,40 @@ def build_kind_repair_prompt(kinds, items_meta=None):
 
 # 同一品类内：按属性 + 图片把候选组归并/划分为规范物料类别
 KIND_MERGE_PROMPT = (
-    "下面第 1~{nr} 张裁剪图分别对应同一品类「{kind}」的 {nr} 个候选实例组（第 i 张图 = 组 i），"
-    "每组候选由属性与图片聚类得到，并附样本数与属性摘要：\n{candidates}\n{extra}"
-    "请根据本质属性（material/form/structure/function）和图片外观，把这些候选组合并/划分为本项目的规范物料类别。\n"
+    "下面是同一品类「{kind}」的 {nr} 个候选实例组，共提供 {img_nr} 张裁剪图；"
+    "每组候选由属性与图片聚类得到，并附样本数、属性摘要及该组样例图编号（每组最多 3 张不同样例图）：\n"
+    "{candidates}\n{extra}"
+    "【裁剪样例图是主要判断依据，属性文字仅辅助】必须逐张查看每组的全部样例图，"
+    "再结合本质属性（material/form/structure/function）把候选组合并/划分为本项目的规范物料类别。\n"
     "规则：\n"
-    "1. 同一类看本质属性一致且外观一致；颜色、画面位置、数量、姿态、遮挡、光照、表面胶带缠绕方式、"
+    "1. 同一类看本质属性一致且外观轮廓一致；颜色、画面位置、数量、姿态、遮挡、光照、表面胶带缠绕方式、"
     "印刷字母/数字/二维码/标签文字、可拆卸配件等偶然或附属差异不能作为拆分依据；"
     "但形态比例/厚薄/轮廓/结构部件/材质软硬等本质属性明显不同的必须拆成不同类别，不能为凑数硬合并"
     "（同一品类下允许有多个类别，如形态明显不同的纸包、单根线缆与线缆束）。\n"
-    "2. 每个候选组必须且只能归入一个类别（groups 列出组编号）；每个类别至少包含一个组；"
+    "2. 每个候选组主体必须且只能归入一个类别（groups 列出组编号）；每个类别至少包含一个组；"
     "不要输出没有分到组的类别。\n"
-    "3. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词/类别词]，保留品类词；"
+    "3. 若某组样例图中明显混入不属于该组主体的其他物体（例如白色支架的组里出现深色塑料件、"
+    "或纸包里出现其他物件），不要因此把整个组命名成混合类：主体仍按 groups 归类，"
+    "并把异常样例写入 mixed_groups（group=组编号，outliers=该组样例图内的 1-based 序号，reason 简述）。"
+    "若一组内多张样例明显不是同一物体，也可把非主体样例写入 outliers；不确定时宁可写入 mixed_groups 交人工确认。\n"
+    "4. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词/类别词]，保留品类词；"
     "不得含颜色词、方位/大小词、字母/数字标识、二维码/标签文字、胶带缠绕等偶发词；"
     "不得用“物料”“物体”“物品”等空词；不得生成“……内物品”“……组合”“……场景”等多物体复合类名；"
     "标签/贴纸类必须按承载内容命名（叉号标签、字母标签、文字标签、数字标签、条码标签、二维码标签、图案标签等）。\n"
-    "4. 每个类别给出 desc（一句话补充）、meta（必须填全 kind/material/form/structure/function，"
+    "5. 每个类别给出 desc（一句话补充）、meta（必须填全 kind/material/form/structure/function，"
     "其中 kind 必须是「{kind}」）、aliases（只列该类别真实同义叫法，不得把品类词或其他物料名当别名）。\n"
-    "5. 不要新增没有候选组支撑的类别；同一类别尽量沿用本项目已有规范名。\n"
+    "6. 不要新增没有候选组支撑的类别；同一类别尽量沿用本项目已有规范名。\n"
     "只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"desc\":\"...\","
     "\"meta\":{\"kind\":\"{kind}\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
-    "\"groups\":[1,2],\"aliases\":[\"别名\"]}]}"
+    "\"groups\":[1,2],\"aliases\":[\"别名\"]}],"
+    "\"mixed_groups\":[{\"group\":1,\"outliers\":[2],\"reason\":\"异常样例说明\"}]}"
 )
 
 
 def build_kind_merge_prompt(kind, candidate_lines, existing_names=None,
-                            existing_desc=None, auto_add=True):
+                            existing_desc=None, auto_add=True, img_count=None):
     cands = "\n".join(candidate_lines)
+    img_n = int(img_count) if img_count else len(candidate_lines)
     names = [str(x).strip() for x in (existing_names or []) if str(x).strip()]
     if names:
         desc = existing_desc or {}
@@ -265,15 +273,17 @@ def build_kind_merge_prompt(kind, candidate_lines, existing_names=None,
     else:
         extra = ""
     return (KIND_MERGE_PROMPT.replace("{nr}", str(len(candidate_lines)))
+            .replace("{img_nr}", str(img_n))
             .replace("{kind}", str(kind)).replace("{candidates}", cands)
             .replace("{extra}", extra))
 
 
 # 跨品类/跨视角的全局类归并：把同一实物的多个候选类合并（也允许保留拆分）
 CLASS_MERGE_PROMPT = (
-    "下面是跨品类/跨视角得到的 {nr} 个候选物料类（第 i 张裁剪图 = 类 i），"
-    "每类附类名、品类 kind、本质属性、样本数、出现帧数：\n{items}\n"
-    "请判断哪些候选类代表同一种真实物料，把它们归并/划分成规范类别。\n"
+    "下面是跨品类/跨视角得到的 {nr} 个候选物料类，共提供 {img_nr} 张裁剪图；"
+    "每类附类名、品类 kind、本质属性、样本数、出现帧数及该类的样例图编号（每类最多 3 张不同样例图）：\n{items}\n"
+    "【裁剪样例图是主要判断依据，属性文字仅辅助】必须逐张看完每个候选类的全部样例图，"
+    "再判断哪些候选类代表同一种真实物料，把它们归并/划分成规范类别。\n"
     "规则：\n"
     "1. 同一类看本质属性一致且外观/轮廓/结构一致；视角远近、手部遮挡、摆动模糊、画面位置、数量、"
     "表面胶带封口/缠绕方式、印刷字母/数字/二维码/标签文字、可拆卸接头等偶然或附属差异不能作为拆分依据。\n"
@@ -281,9 +291,11 @@ CLASS_MERGE_PROMPT = (
     "（如长条纸包 vs 方形纸包、单根线缆 vs 线缆束、显示屏 vs 机箱），即使位置接近或同属包装物。\n"
     "3. 每个候选类必须且只能归入一个最终类别（sources 列出类编号）；每个最终类别至少含一个来源类；"
     "可合并多个来源类，也可单个来源类保留或改名；不要输出没有来源类的类别。\n"
-    "4. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词/类别词]；不得含颜色/方位/大小/字母数字/"
+    "4. 若某候选类的多张样例图显示它自身就混有两类明显不同的物体，必须保持该类独立、不要与其它类合并，"
+    "并在理由中说明；不要因为属性文字相近就合并图片明显不同的类。\n"
+    "5. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词/类别词]；不得含颜色/方位/大小/字母数字/"
     "二维码/标签文字/胶带缠绕等偶发词；不得用“物料”“物体”“物品”等空词；标签类按承载内容命名。\n"
-    "5. 每个类别给出 desc、meta（填全 kind/material/form/structure/function；kind 选输入类里最适合的合法品类词，"
+    "6. 每个类别给出 desc、meta（填全 kind/material/form/structure/function；kind 选输入类里最适合的合法品类词，"
     "或给出 2~4 字具体新词；同一最终类只用一个 kind）、aliases（只列真实同义/旧类名，不得把品类词当别名）。\n"
     "只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"desc\":\"...\","
     "\"meta\":{\"kind\":\"品类\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
@@ -291,9 +303,11 @@ CLASS_MERGE_PROMPT = (
 )
 
 
-def build_class_merge_prompt(class_lines):
-    return CLASS_MERGE_PROMPT.replace("{nr}", str(len(class_lines))).replace(
-        "{items}", "\n".join(class_lines))
+def build_class_merge_prompt(class_lines, img_count=None):
+    img_n = int(img_count) if img_count else len(class_lines)
+    return (CLASS_MERGE_PROMPT.replace("{nr}", str(len(class_lines)))
+            .replace("{img_nr}", str(img_n))
+            .replace("{items}", "\n".join(class_lines)))
 
 
 def pipeline_signature_v2(cfg=None):

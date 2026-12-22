@@ -60,6 +60,7 @@ from .kindmerge import (
     reduce_candidates,
     candidate_line,
     parse_kind_classes,
+    parse_mixed_groups,
     summarize_meta,
     _material_cat,
     _primary_shape,
@@ -75,6 +76,9 @@ MAX_GLOBAL_MERGE_GROUP = 12
 MIN_CLASS_BOXES = 4
 MIN_CLASS_FRAMES = 3
 MULTI_OBJ_MIN_AREA = 0.06
+KIND_SAMPLES_PER_GROUP = 3
+GLOBAL_SAMPLES_PER_CLASS = 3
+MAX_MERGE_IMAGES = 16
 
 
 class _Cancelled(Exception):
@@ -421,6 +425,88 @@ def _rep_obs_of(entry, obs_by_id):
     return max(objs, key=lambda o: (
         str(o.get("confidence") or "high").lower() == "high",
         float(o.get("sharp") or 0.0), _area(o["box"])))
+
+
+def _pick_diverse_obs(members, obs_by_id, limit=3, rep=None):
+    """从一组框里选最多 limit 张视觉差异最大的样例（代表图 + 最远哈希，优先不同帧）。"""
+    objs = [obs_by_id[i] for i in (members or []) if i in obs_by_id]
+    if not objs:
+        return []
+    if rep is None or rep.get("id") not in obs_by_id:
+        rep = _rep_obs_of({"members": list(members or [])}, obs_by_id)
+    if rep is None:
+        rep = objs[0]
+    picked = [rep]
+    used = {rep.get("id")}
+    ordered = sorted(objs, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
+    limit = max(1, int(limit))
+    while len(picked) < limit:
+        best = None
+        best_score = None
+        for o in ordered:
+            if o.get("id") in used:
+                continue
+            dmin = 999
+            for p in picked:
+                d = _hash_dist_safe(o.get("hash"), p.get("hash"))
+                if d < dmin:
+                    dmin = d
+            new_frame = 1 if all(o.get("frame") != p.get("frame") for p in picked) else 0
+            score = (dmin, new_frame)
+            if best_score is None or score > best_score:
+                best_score = score
+                best = o
+        if best is None:
+            break
+        picked.append(best)
+        used.add(best.get("id"))
+    return picked
+
+
+def _entry_samples(entry, obs_by_id, limit=3):
+    rep = _rep_obs_of(entry, obs_by_id)
+    return _pick_diverse_obs(entry.get("members") or [], obs_by_id, limit, rep=rep)
+
+
+def _image_range_label(start, count):
+    if count <= 1:
+        return "第%d张" % start
+    return "第%d~%d张" % (start, start + count - 1)
+
+
+def _split_mixed_candidate(cand, flag, obs_by_id):
+    """模型标记某候选组混入异常样例时，按图片哈希把异常成员从该组拆出。"""
+    members = [i for i in (cand.get("members") or []) if i in obs_by_id]
+    if not members:
+        return [], []
+    objs = [obs_by_id[i] for i in members]
+    out_ids = {i for i in (flag.get("outlier_ids") or []) if i in obs_by_id}
+    keep_seed_ids = [i for i in (flag.get("keep_ids") or []) if i in obs_by_id]
+    out_seeds = [obs_by_id[i] for i in out_ids]
+    keep_seeds = [obs_by_id[i] for i in keep_seed_ids]
+    if not keep_seeds:
+        rep_id = (cand.get("rep") or {}).get("id")
+        if rep_id in obs_by_id and rep_id not in out_ids:
+            keep_seeds = [obs_by_id[rep_id]]
+        else:
+            keep_seeds = [o for o in objs if o.get("id") not in out_ids][:1]
+    if not keep_seeds or not out_seeds:
+        return members, []
+    keep_ids, removed = [], []
+    for o in objs:
+        oid = o.get("id")
+        if oid in out_ids:
+            removed.append(oid)
+            continue
+        d_out = min(_hash_dist_safe(o.get("hash"), s.get("hash")) for s in out_seeds)
+        d_keep = min(_hash_dist_safe(o.get("hash"), s.get("hash")) for s in keep_seeds)
+        if d_out < d_keep and d_out < 999:
+            removed.append(oid)
+        else:
+            keep_ids.append(oid)
+    if not keep_ids:
+        return members, []
+    return keep_ids, removed
 
 
 def _class_summary(entry, obs_by_id):
@@ -1003,7 +1089,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         on_log("按品类分桶：%d 个品类，开始桶内候选聚类与多图合并…" % len(buckets))
 
     def _kind_job(kind):
-        """单品类任务：属性/图片候选聚类 → 多图合并调用 → 解析（每品类只过一次阶段同步）。"""
+        """单品类任务：属性/图片候选聚类 → 多张样例图合并调用 → 解析（每品类一次同步）。"""
         bucket = buckets[kind]
         cand_err = ""
         try:
@@ -1015,7 +1101,19 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                       "sig": ("unknown", "unknown", "unknown"), "count": len(bucket),
                       "hash": bucket[0].get("hash"),
                       "meta_summary": summarize_meta(bucket), "aspect": 1.0}]
-        lines = [candidate_line(i + 1, c) for i, c in enumerate(cands)]
+        samples_per = max(1, min(KIND_SAMPLES_PER_GROUP,
+                                 MAX_MERGE_IMAGES // max(1, len(cands))))
+        sample_lists = []
+        lines = []
+        img_no = 1
+        for i, c in enumerate(cands):
+            rep = obs_by_id.get(c.get("rep", {}).get("id")) if isinstance(c.get("rep"), dict) else None
+            samples = _pick_diverse_obs(c.get("members") or [], obs_by_id, samples_per, rep=rep)
+            sample_lists.append(samples)
+            n_imgs = max(1, len(samples))
+            base = candidate_line(i + 1, c)
+            lines.append(base + "；样例图=" + _image_range_label(img_no, n_imgs))
+            img_no += n_imgs
         if auto_add:
             # 自动新增模式只给同品类的旧类名作参考，避免其它品类/旧兜底类名干扰
             ref_names = []
@@ -1027,25 +1125,41 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             ref_desc = {n: existing_desc.get(n, "") for n in ref_names}
         else:
             ref_names, ref_desc = existing_names, existing_desc
-        prompt = build_kind_merge_prompt(kind, lines, ref_names, ref_desc, auto_add)
+        prompt = build_kind_merge_prompt(kind, lines, ref_names, ref_desc, auto_add,
+                                         img_count=max(1, img_no - 1))
         imgs = []
-        for c in cands:
-            rep = obs_by_id.get(c.get("rep", {}).get("id")) if isinstance(c.get("rep"), dict) else None
-            im = _obs_crop_im(rep, img_cache, project_root) if rep else None
-            imgs.append(_prep_llm_crop(im) if im is not None
-                        else Image.new("RGB", (64, 64), (128, 128, 128)))
+        for samples in sample_lists:
+            if not samples:
+                imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
+                continue
+            for s in samples:
+                im = _obs_crop_im(s, img_cache, project_root)
+                imgs.append(_prep_llm_crop(im) if im is not None
+                            else Image.new("RGB", (64, 64), (128, 128, 128)))
         try:
             obj = ask_json(cfg, prompt, imgs)
             parsed = parse_kind_classes(obj, len(cands))
+            mixed_parsed = parse_mixed_groups(obj, len(cands),
+                                              [len(s) for s in sample_lists])
+            mixed = {}
+            for gi, out_ords in mixed_parsed.items():
+                ss = sample_lists[gi] if 0 <= gi < len(sample_lists) else []
+                out_ids = [ss[j]["id"] for j in out_ords if 0 <= j < len(ss)]
+                keep_ids = [o["id"] for j, o in enumerate(ss) if j not in out_ords]
+                if out_ids:
+                    mixed[gi] = {"outlier_ids": out_ids, "keep_ids": keep_ids}
             err = ""
         except Exception as ex:
             parsed = []
+            mixed = {}
             err = str(ex)[:160]
-        return {"cands": cands, "parsed": parsed, "error": err, "cand_error": cand_err}
+        return {"cands": cands, "parsed": parsed, "mixed": mixed,
+                "error": err, "cand_error": cand_err}
 
     used_names = set()
     all_entries = []
     total_cands = 0
+    mixed_reviewed = 0
     kind_results = {}
     if buckets:
         kind_results = _run_pool(list(buckets.keys()), _kind_job, w, cancel,
@@ -1075,6 +1189,28 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                     on_log("品类「%s」合并调用失败，按属性组回退：%s" % (kind, r["error"]))
             elif not parsed and on_log:
                 on_log("品类「%s」返回空结果，按属性组回退" % kind)
+            mixed = r.get("mixed") or {}
+            if mixed:
+                for gi, flag in mixed.items():
+                    if not isinstance(gi, int) or not (0 <= gi < len(cands)):
+                        continue
+                    keep_ids, out_ids = _split_mixed_candidate(cands[gi], flag, obs_by_id)
+                    if not out_ids:
+                        continue
+                    cands[gi]["members"] = keep_ids
+                    cands[gi]["count"] = len(keep_ids)
+                    rep_id = (cands[gi].get("rep") or {}).get("id")
+                    if rep_id not in keep_ids:
+                        cands[gi]["rep"] = _rep_obs_of({"members": keep_ids}, obs_by_id)
+                    for oid in out_ids:
+                        o = obs_by_id.get(oid)
+                        if o is not None:
+                            o["review"].append(
+                                "样例图显示与候选组主体不一致，已从品类「%s」剔出待确认" % kind)
+                    mixed_reviewed += len(out_ids)
+                    if on_log:
+                        on_log("品类「%s」候选组 %d 样例混入其他物体，剔除 %d 框转复核"
+                               % (kind, gi + 1, len(out_ids)))
         total_cands += len(cands)
         entries = _finalize_kind_classes(
             kind, cands, parsed, obs_by_id, existing_names, existing_desc,
@@ -1113,15 +1249,29 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
 
             def _global_job(gi):
                 g = groups[gi]
-                lines = [_class_prompt_line(k + 1, merged[idx], obs_by_id)
-                         for k, idx in enumerate(g)]
-                prompt = build_class_merge_prompt(lines)
+                samples_per = max(1, min(GLOBAL_SAMPLES_PER_CLASS,
+                                         MAX_MERGE_IMAGES // max(1, len(g))))
+                sample_lists = []
+                lines = []
+                img_no = 1
+                for k, idx in enumerate(g):
+                    ent = merged[idx]
+                    samples = _entry_samples(ent, obs_by_id, samples_per)
+                    sample_lists.append(samples)
+                    n_imgs = max(1, len(samples))
+                    lines.append(_class_prompt_line(k + 1, ent, obs_by_id)
+                                 + "；样例图=" + _image_range_label(img_no, n_imgs))
+                    img_no += n_imgs
+                prompt = build_class_merge_prompt(lines, img_count=max(1, img_no - 1))
                 imgs = []
-                for idx in g:
-                    rep = _rep_obs_of(merged[idx], obs_by_id)
-                    im = _obs_crop_im(rep, img_cache, project_root) if rep else None
-                    imgs.append(_prep_llm_crop(im) if im is not None
-                                else Image.new("RGB", (64, 64), (128, 128, 128)))
+                for samples in sample_lists:
+                    if not samples:
+                        imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
+                        continue
+                    for s in samples:
+                        im = _obs_crop_im(s, img_cache, project_root)
+                        imgs.append(_prep_llm_crop(im) if im is not None
+                                    else Image.new("RGB", (64, 64), (128, 128, 128)))
                 return ask_json(cfg, prompt, imgs)
 
             gres = _run_pool(list(range(len(groups))), _global_job, w, cancel,
@@ -1429,6 +1579,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "global_merge_groups": global_merge_groups,
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
+        "mixed_reviewed": mixed_reviewed,
         "multi_object_dropped": len(dropped_multi),
     }
     if progress is not None:

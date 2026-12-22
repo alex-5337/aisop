@@ -666,6 +666,33 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         dropped = llm_v2._drop_multi_object_boxes(entries, obs_by_id)
         self.assertEqual(dropped, {1, 4, 7, 10})
 
+    def test_kind_merge_receives_multiple_sample_images(self):
+        frames = [_make_image(self.root / "images" / "video" / "vid_samples" /
+                              ("f%03d.png" % i), seed=0, size=400) for i in range(4)]
+        seen = []
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒", "material": "硬塑料",
+                                              "form": "方形"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                seen.append((len(images), prompt))
+                return {"classes": [{"name": "测试蓝盒", "desc": "",
+                                     "meta": {"kind": "盒"},
+                                     "groups": [1], "aliases": []}]}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        self.assertEqual(res["names"], ["测试蓝盒"])
+        self.assertTrue(seen)
+        self.assertEqual(seen[0][0], 3)
+        self.assertIn("样例图=第1~3张", seen[0][1])
+        self.assertIn("主要判断依据", seen[0][1])
+
     def test_cancel_raises_and_writes_nothing(self):
         frames = self._make_seq(3, sub="vid_cancel")
         cancel = __import__("threading").Event()
@@ -1149,6 +1176,29 @@ class TestKindMergeHelpers(unittest.TestCase):
         p2 = llm_v2.build_kind_merge_prompt("包", ["- 组1：样本 2 个"],
                                             existing_names=["长条纸包"], auto_add=False)
         self.assertIn("只允许使用以下已有类别", p2)
+
+    def test_parse_mixed_groups_and_split(self):
+        from ltcore.llm_v2 import kindmerge, pipeline as pl
+        mixed = kindmerge.parse_mixed_groups(
+            {"mixed_groups": [{"group": 1, "outliers": [2], "reason": "x"}],
+             "classes": []}, 2, [3, 3])
+        self.assertEqual(mixed, {0: [1]})
+        self.assertEqual(kindmerge.parse_mixed_groups({"mixed_groups": {"2": [1, 5]}},
+                                                      2, [3, 3]), {1: [0]})
+        def h(seed):
+            arr = np.zeros(256, dtype=bool)
+            arr[seed:seed + 40] = True
+            return arr
+        obs_by_id = {
+            1: {"id": 1, "frame": "f0", "box": [0, 0, .1, .1], "hash": h(0)},
+            2: {"id": 2, "frame": "f1", "box": [0, 0, .1, .1], "hash": h(5)},
+            3: {"id": 3, "frame": "f2", "box": [0, 0, .1, .1], "hash": h(150)},
+        }
+        keep, out = pl._split_mixed_candidate(
+            {"members": [1, 2, 3], "rep": obs_by_id[1]},
+            {"outlier_ids": [3], "keep_ids": [1, 2]}, obs_by_id)
+        self.assertEqual(keep, [1, 2])
+        self.assertEqual(out, [3])
 
 
 if __name__ == "__main__":

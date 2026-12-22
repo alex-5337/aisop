@@ -12,8 +12,9 @@ from collections import Counter, defaultdict
 from ..config import ONTOLOGY_FIELDS
 from ..llm import _hash_dist
 
-MAX_KIND_CANDIDATES = 12     # 单品类一次交给大模型的候选组上限（每组 1 张代表图）
+MAX_KIND_CANDIDATES = 12     # 单品类一次交给大模型的候选组上限（每组最多 3 张样例图）
 IMG_HASH_THR = 34            # 16x16 均值哈希汉明距离：同候选组图片相似阈值
+ABSORB_HASH_MAX = 48         # 小簇并入显著簇的最大图片距离；超过则单独成候选组，避免混入异类
 MAJOR_CLUSTER_RATIO = 0.08   # 属性组内达到该占比（且≥3个）才算一个独立视觉候选
 MAJOR_CLUSTER_MIN = 3
 
@@ -253,7 +254,8 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
         if not major:
             candidates.append(_make_candidate(group, sig))
             continue
-        # 小簇：每个观测并入图片最相近的显著簇
+        # 小簇：图片相近的观测并入显著簇；明显不同（如深色件混入白色支架）则单独成候选
+        orphans = []
         for c in clusters:
             if len(c) >= threshold:
                 continue
@@ -264,9 +266,14 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
                         d = _hash_dist_safe(o.get("hash"), q.get("hash"))
                         if d < best_d:
                             best_d, best_i = d, i
-                major[best_i].append(o)
+                if best_d <= ABSORB_HASH_MAX:
+                    major[best_i].append(o)
+                else:
+                    orphans.append(o)
         for m in major:
             candidates.append(_make_candidate(m, sig))
+        if orphans:
+            candidates.append(_make_candidate(orphans, sig))
     candidates.sort(key=lambda c: (-c["count"], c["sig"]))
     return candidates
 
@@ -314,6 +321,67 @@ def candidate_line(idx, cand):
         extra = "；框长宽比≈%.2f" % asp
     return "- 组%d：样本 %d 个；%s%s" % (idx, int(cand.get("count") or 0),
                                          "；".join(bits) or "属性缺失", extra)
+
+
+def parse_mixed_groups(obj, n_groups, sample_counts=None):
+    """解析模型返回的 mixed_groups：{组下标0based: {异常样例下标0based}}。
+
+    支持 [{"group":1,"outliers":[2]}]、{"1":[2]}、[{"group":1,"sample":2}] 等写法；
+    超出 groups/样例数量范围的编号忽略。
+    """
+    if not isinstance(obj, dict):
+        return {}
+    raw = obj.get("mixed_groups")
+    if raw is None:
+        raw = obj.get("outlier_groups")
+    if raw is None:
+        raw = obj.get("outliers")
+    if raw is None:
+        return {}
+    out = defaultdict(set)
+
+    def add(group, vals):
+        try:
+            gi = int(str(group).strip()) - 1
+        except Exception:
+            return
+        if gi < 0 or gi >= n_groups:
+            return
+        if isinstance(vals, (int, float, str)):
+            vals = [vals]
+        if not isinstance(vals, (list, tuple, set)):
+            return
+        limit = sample_counts[gi] if sample_counts and gi < len(sample_counts) else None
+        for v in vals:
+            if isinstance(v, dict):
+                v = v.get("sample") or v.get("index") or v.get("id")
+            try:
+                oi = int(str(v).strip()) - 1
+            except Exception:
+                continue
+            if oi < 0:
+                continue
+            if limit is not None and oi >= limit:
+                continue
+            out[gi].add(oi)
+
+    if isinstance(raw, dict):
+        for g, vals in raw.items():
+            add(g, vals)
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            g = item.get("group") or item.get("group_id") or item.get("id")
+            if g is None:
+                continue
+            vals = item.get("outliers")
+            if vals is None:
+                vals = item.get("samples")
+            if vals is None:
+                vals = item.get("sample")
+            add(g, vals)
+    return {gi: sorted(vals) for gi, vals in out.items() if vals}
 
 
 def parse_kind_classes(obj, n_candidates):
