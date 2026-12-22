@@ -2644,7 +2644,7 @@ class App:
                                         justify="left", text="选中物料查看参考图",
                                         compound="left")
         self.class_ref_label.pack(fill="x", padx=px(12), pady=(0, px(4)))
-        tk.Label(mat, text="提示：Ctrl / Shift 点击多选；同品类内上下拖动可调整顺序",
+        tk.Label(mat, text="提示：Ctrl / Shift 点击多选；拖动可排序，拖到其他品类可改归属",
                  bg=PANEL, fg=DIM, font=FONT_S, anchor="w", justify="left",
                  wraplength=px(176)).pack(fill="x", padx=px(12), pady=(0, px(8)))
         sb3 = ttk.Scrollbar(lf2, style="Slim.Vertical.TScrollbar")
@@ -2664,7 +2664,7 @@ class App:
             "物料树（品类 → 物料）：单击选中，点品类节点选中整类，双击物料编辑属性；"
             "按住 Ctrl / Shift 点击可多选，"
             "多选后配合上方「合并」按钮合并同物异名物料或「删除」按钮批量删除；"
-            "「复制」按钮可复制选中物料；同品类内上下拖动可调整物料顺序")
+            "「复制」按钮可复制选中物料；上下拖动可调整顺序，拖到其他品类分组即改归属")
 
         # 中栏：验证工具条 + 画布（主区块，不可隐藏）
         mid = tk.Frame(self.hpaned, bg=BG)
@@ -6295,6 +6295,22 @@ class App:
             self.log(f"已保存标注：{lp.name}（{len(self.boxes)} 框）")
 
     # ---- 类别 ----
+    def _remember_kind(self, word):
+        """属性窗里输入的品类词若不在项目词表，自动并入词表（成为独立分组）；返回原词。"""
+        w = (word or "").strip()
+        if not w or w == "其他":
+            return w
+        pid = self._project_id()
+        if not pid:
+            return w
+        try:
+            if w not in self.project_store.kind_vocab(pid) and \
+                    self.project_store.kind_vocab_add(pid, w):
+                self.log(f"品类词表新增：{w}")
+        except Exception as e:
+            self.log(f"品类词表写入失败：{e}")
+        return w
+
     def add_class(self):
         name = self.class_entry.get().strip()
         if not name:
@@ -6304,15 +6320,32 @@ class App:
         if name in self.classes:
             self.log(f"物料已存在：{name}")
             return
-        self.classes.append(name)
-        self.material_descs.setdefault(name, "")
-        self.material_metas.setdefault(name, {})
+        val = self._ask_material_props(name, "", {}, is_new=True)
+        if not val:
+            return
+        new_name, desc, meta = val
+        new_name = new_name.strip()
+        if not new_name:
+            return
+        if new_name in self.classes:
+            messagebox.showwarning("名称重复", f"物料「{new_name}」已存在，请使用另一个名称。",
+                                   parent=self.root)
+            return
+        if meta.get("kind"):
+            meta["kind"] = self._remember_kind(meta["kind"])
+        self.classes.append(new_name)
+        self.material_descs[new_name] = desc
+        self.material_metas[new_name] = meta if meta else {}
         self.counts.append(0)
         self.sel_class = len(self.classes) - 1
         self.class_entry.delete(0, "end")
         self._refresh_classes()
         self._refresh_status()
         self.save_classes(silent=True)
+        if self.project_root is not None:
+            self._load_manifest()
+        kind_txt = f"（品类:{meta['kind']}）" if meta.get("kind") else ""
+        self.log(f"已新增物料：{new_name}{kind_txt}")
 
     def _tree_sel_indices(self):
         """树选中项 → 物料索引：叶节点直接取索引，品类节点展开为其全部子物料。"""
@@ -6341,7 +6374,7 @@ class App:
                 self.sel_class = idx
                 self.edit_class_properties(idx)
 
-    # ---- 物料拖动排序（同品类内） ----
+    # ---- 物料拖动（同品类内排序；跨品类改归属） ----
     def _class_drag_press(self, e):
         """按下物料叶节点：记录起点；带 Ctrl/Shift 的多选操作与品类节点不进入拖动。"""
         self._cls_drag = None
@@ -6354,11 +6387,11 @@ class App:
         if e.state & 0x0001 or e.state & 0x0004:  # Shift / Ctrl
             return None
         self._cls_drag = {"iid": iid, "idx": int(iid), "y_root": e.y_root,
-                          "parent": tree.parent(iid), "active": False, "moved": False}
+                          "active": False, "moved": False}
         return None
 
     def _class_drag_motion(self, e):
-        """同品类内拖动：实时移动叶节点预览；跨品类/品类行忽略，返回 break 阻止默认扩选。"""
+        """拖动叶节点：同品类内移动=排序；拖到其他品类或其叶子上=改归属（层级）并定位。"""
         d = self._cls_drag
         if not d:
             return None
@@ -6378,11 +6411,24 @@ class App:
             tree.yview_scroll(-1, "units")
         elif e.y > h - edge:
             tree.yview_scroll(1, "units")
+        iid = d["iid"]
         target = tree.identify_row(e.y)
-        if (target and not target.startswith("kind:")
-                and tree.parent(target) == d["parent"]
-                and tree.index(target) != tree.index(d["iid"])):
-            tree.move(d["iid"], d["parent"], tree.index(target))
+        if not target or target == iid:
+            return "break"
+        if target.startswith("kind:"):
+            if target != tree.parent(iid):
+                tree.move(iid, target, "end")
+                d["moved"] = True
+            return "break"
+        tparent = tree.parent(target)
+        if not tparent:
+            return "break"
+        if tparent == tree.parent(iid):
+            if tree.index(target) != tree.index(iid):
+                tree.move(iid, tparent, tree.index(target))
+                d["moved"] = True
+        else:
+            tree.move(iid, tparent, tree.index(target))
             d["moved"] = True
         return "break"
 
@@ -6391,18 +6437,40 @@ class App:
         self._cls_drag = None
         if not d:
             return None
+        tree = self.class_tree
         try:
-            self.class_tree.configure(cursor="")
+            tree.configure(cursor="")
         except tk.TclError:
             pass
         if not d.get("active"):
             return None
-        if d.get("moved"):
-            order = [int(c) for kid in self.class_tree.get_children()
-                     for c in self.class_tree.get_children(kid)]
-            self.reorder_classes(order, select_old=d["idx"])
-        else:
+        if not d.get("moved"):
             self._refresh_classes()
+            return "break"
+        pid = self._project_id()
+        kinds = self.project_store.kind_vocab(pid) if pid else None
+        rekind = []
+        for kid in tree.get_children():
+            word = kid.split(":", 1)[1]
+            for c in tree.get_children(kid):
+                idx = int(c)
+                name = self.classes[idx]
+                meta = self.material_metas.setdefault(name, {})
+                if normalize_kind(meta.get("kind", ""), name, kinds) != word:
+                    meta["kind"] = word
+                    rekind.append(f"{name}→{word}")
+        order = [int(c) for kid in tree.get_children()
+                 for c in tree.get_children(kid)]
+        moved = self.reorder_classes(order, select_old=d["idx"])
+        if not moved:
+            if rekind:
+                self.save_classes(silent=True)
+                if self.project_root is not None:
+                    self._load_manifest()
+            self._refresh_classes()
+            self._refresh_status()
+        if rekind:
+            self.log("已调整物料层级：" + "、".join(rekind))
         return "break"
 
     def reorder_classes(self, order, select_old=None):
@@ -6506,6 +6574,8 @@ class App:
         if not val:
             return
         new_name, desc, meta = val
+        if meta.get("kind"):
+            meta["kind"] = self._remember_kind(meta["kind"])
         if new_name != old_name:
             if new_name in self.classes:
                 messagebox.showwarning("名称重复", f"物料「{new_name}」已存在，请使用另一个名称。",
@@ -6536,11 +6606,11 @@ class App:
         self.log(f"已更新物料属性：{new_name}{renamed}"
                  + (f"（{meta_txt}）" if meta_txt else "（未填本体属性）"))
 
-    def _ask_material_props(self, name, desc, meta, ref_path=None):
-        """物料属性编辑窗：返回 (名称, 说明, 元数据dict) 或 None。"""
+    def _ask_material_props(self, name, desc, meta, ref_path=None, is_new=False):
+        """物料属性编辑窗（is_new=True 为新增物料）：返回 (名称, 说明, 元数据dict) 或 None。"""
         px = self._px
         win = tk.Toplevel(self.root)
-        win.title("物料属性")
+        win.title("新增物料" if is_new else "物料属性")
         win.configure(bg=PANEL)
         win.transient(self.root)
         win.resizable(False, False)
@@ -6560,7 +6630,8 @@ class App:
         body = tk.Frame(win, bg=PANEL)
         body.pack(fill="both", expand=True, padx=px(16), pady=px(14))
         body.columnconfigure(1, weight=1)
-        tk.Label(body, text="编辑物料属性", bg=PANEL, fg=TEXT, font=FONT_H).grid(
+        tk.Label(body, text="新增物料" if is_new else "编辑物料属性",
+                 bg=PANEL, fg=TEXT, font=FONT_H).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, px(2)))
         tk.Label(body, text="品类/材质/形态/结构/用途 属本体本质属性，跨照片稳定，用于区分物料与命名；"
                            "不要填颜色、大小、方位、动作等随照片变化的偶然属性。",
@@ -6587,9 +6658,38 @@ class App:
             "function": "用途（如 包装 / 承载 / 分隔 / 固定，可空）",
         }
         meta_vars = {}
+        pid = self._project_id()
+        try:
+            kind_words = list(self.project_store.kind_vocab(pid)) if pid else []
+        except Exception:
+            kind_words = []
         for i, (key, zh) in enumerate(ONTOLOGY_COLUMNS):
-            meta_vars[key], _ = _field(4 + i, zh, (meta or {}).get(key, ""))
-        tk.Label(body, text="可选字段留空即可；字段含义：" + "；".join(
+            row = 4 + i
+            if key == "kind":
+                tk.Label(body, text=zh, bg=PANEL, fg=DIM, font=FONT_S).grid(
+                    row=row, column=0, sticky="w", pady=px(4))
+                var = tk.StringVar(value=(meta or {}).get(key, "") or "")
+                combo = DarkCombo(body, textvariable=var, width=34)
+                combo.configure(values=kind_words)
+                combo.grid(row=row, column=1, sticky="ew", padx=(px(10), 0), pady=px(4))
+                # 下拉展开时 Enter 只确认选中项，不连带触发窗口「保存」
+                combo.entry.unbind("<Return>")
+
+                def _combo_return(_e=None, c=combo):
+                    if c._popup is not None and c._shown:
+                        c._on_return()
+                        return "break"
+                    return None
+
+                combo.entry.bind("<Return>", _combo_return)
+                self._attach_tip(combo.entry,
+                                 "品类：点右侧箭头从项目品类词表选择，或直接输入新词"
+                                 "（保存时自动加入词表并作为新分组）")
+                meta_vars[key] = var
+            else:
+                meta_vars[key], _ = _field(row, zh, (meta or {}).get(key, ""))
+        tk.Label(body, text="品类可从项目词表下拉选择，也可输入新词（保存时自动加入词表）；"
+                           "可选字段留空即可；字段含义：" + "；".join(
             f"{zh}—{hint_map.get(key, zh)}" for key, zh in ONTOLOGY_COLUMNS),
             bg=PANEL, fg=DIM, font=FONT_S, wraplength=px(480),
             justify="left").grid(row=4 + len(ONTOLOGY_COLUMNS), column=0, columnspan=2,
