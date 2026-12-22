@@ -1968,6 +1968,12 @@ class App:
         st.map("Slim.Vertical.TScrollbar", background=[("active", pal["SCROLL_ACTIVE_BG"])])
         st.configure("TScale", background=PANEL, troughcolor=FIELD,
                      bordercolor=FIELD, lightcolor=GREEN, darkcolor=GREEN)
+        # 物料树（品类 → 物料）：与列表同底色，选中绿底绿字
+        st.configure("Cls.Treeview", background=FIELD, foreground=TEXT,
+                     fieldbackground=FIELD, font=FONT_S, rowheight=px(22),
+                     borderwidth=0)
+        st.map("Cls.Treeview", background=[("selected", GREEN_DIM)],
+               foreground=[("selected", GREEN)])
 
     def _btn(self, parent, text, cmd, green=False, style=None, **kw):
         kw.setdefault("cursor", "hand2")
@@ -2630,7 +2636,7 @@ class App:
                        ).grid(row=0, column=5, sticky="ew", padx=(px(2), 0))
         self._icon_btn(row, "≣",
                        lambda: self._show_kind_vocab_win(self.root, self._refresh_classes),
-                       "品类维护（增删改合并品类词；物料列表行首显示品类归属）"
+                       "品类维护（增删改合并品类词；物料列表按品类树形分组）"
                        ).grid(row=0, column=6, sticky="ew", padx=(px(2), 0))
         lf2 = tk.Frame(mat, bg=PANEL)
         lf2.pack(fill="both", expand=True, padx=px(12), pady=(px(6), px(2)))
@@ -2638,36 +2644,27 @@ class App:
                                         justify="left", text="选中物料查看参考图",
                                         compound="left")
         self.class_ref_label.pack(fill="x", padx=px(12), pady=(0, px(4)))
-        tk.Label(mat, text="提示：Ctrl / Shift 点击多选；上下拖动可调整物料顺序",
+        tk.Label(mat, text="提示：Ctrl / Shift 点击多选；同品类内上下拖动可调整顺序",
                  bg=PANEL, fg=DIM, font=FONT_S, anchor="w", justify="left",
                  wraplength=px(176)).pack(fill="x", padx=px(12), pady=(0, px(8)))
         sb3 = ttk.Scrollbar(lf2, style="Slim.Vertical.TScrollbar")
         sb3.pack(side="right", fill="y")
-        self.class_list = tk.Listbox(lf2, bg=FIELD, fg=TEXT, font=FONT_S, bd=0,
-                                     highlightthickness=0,
-                                     selectbackground=GREEN_DIM, selectforeground=GREEN,
-                                     activestyle="none", selectmode="extended",
-                                     exportselection=False,
-                                     yscrollcommand=sb3.set)
-        self.class_list.pack(fill="both", expand=True)
-        sb3.config(command=self.class_list.yview)
-        self.class_list.bind("<<ListboxSelect>>", self._on_class_select)
-        self.class_list.bind("<<ListboxSelect>>",
-                             lambda e: self._sync_marquee("cls", self.class_list), add="+")
-        self.class_list.bind("<ButtonRelease-1>",
-                             lambda e: self._sync_marquee("cls", self.class_list), add="+")
-        self.class_list.bind("<Configure>",
-                             lambda e: self._sync_marquee("cls", self.class_list), add="+")
-        self.class_list.bind("<Double-Button-1>", self._on_class_dblclick)
-        self.class_list.bind("<ButtonPress-1>", self._class_drag_press, add="+")
-        self.class_list.bind("<B1-Motion>", self._class_drag_motion, add="+")
-        self.class_list.bind("<ButtonRelease-1>", self._class_drag_release, add="+")
+        self.class_tree = ttk.Treeview(lf2, style="Cls.Treeview", show="tree",
+                                       selectmode="extended", yscrollcommand=sb3.set)
+        self.class_tree.column("#0", width=px(190), stretch=True)
+        self.class_tree.pack(fill="both", expand=True)
+        sb3.config(command=self.class_tree.yview)
+        self.class_tree.bind("<<TreeviewSelect>>", self._on_class_select)
+        self.class_tree.bind("<Double-Button-1>", self._on_class_dblclick)
+        self.class_tree.bind("<ButtonPress-1>", self._class_drag_press, add="+")
+        self.class_tree.bind("<B1-Motion>", self._class_drag_motion, add="+")
+        self.class_tree.bind("<ButtonRelease-1>", self._class_drag_release, add="+")
         self._attach_tip(
-            self.class_list,
-            "物料列表：单击选中，双击编辑属性，上下拖动可调整物料顺序；"
+            self.class_tree,
+            "物料树（品类 → 物料）：单击选中，点品类节点选中整类，双击物料编辑属性；"
             "按住 Ctrl / Shift 点击可多选，"
             "多选后配合上方「合并」按钮合并同物异名物料或「删除」按钮批量删除；"
-            "「复制」按钮可复制选中物料")
+            "「复制」按钮可复制选中物料；同品类内上下拖动可调整物料顺序")
 
         # 中栏：验证工具条 + 画布（主区块，不可隐藏）
         mid = tk.Frame(self.hpaned, bg=BG)
@@ -3131,7 +3128,7 @@ class App:
         """跑马灯动画：每次左移一个字，循环展示；不超长的选中项不滚动。"""
         self._marquee_job = None
         more = False
-        for key, attr in (("img", "img_list"), ("cls", "class_list")):
+        for key, attr in (("img", "img_list"),):
             lb = getattr(self, attr, None)
             st = self._marquee.get(key)
             if lb is None or st is None:
@@ -3207,20 +3204,37 @@ class App:
         self.list_title.configure(text=f"图片列表 {len(self.images)} 张")
 
     def _refresh_classes(self):
+        if getattr(self, "_cls_drag", None) and self._cls_drag.get("active"):
+            return  # 拖动预览中不重建，避免打乱拖动状态
+        tree = self.class_tree
         pid = self._project_id()
         kinds = self.project_store.kind_vocab(pid) if pid else None
-        fulls = []
+        open_state = {iid: bool(tree.item(iid, "open")) for iid in tree.get_children()}
+        sel_idx = self._tree_sel_indices()
+        tree.delete(*tree.get_children())
+        groups = {}
         for i, c in enumerate(self.classes):
             k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, kinds)
-            n = self.counts[i] if i < len(self.counts) else 0
-            fulls.append(f"{i + 1:>2}  {k}｜{c}    {n}")
-        self._set_list_items(self.class_list, "cls", fulls)
-        for i in range(len(self.classes)):
-            self.class_list.itemconfigure(i, foreground=class_color(i))
-        if 0 <= self.sel_class < len(self.classes):
-            self.class_list.selection_set(self.sel_class)
-            self.class_list.see(self.sel_class)
-        self._sync_marquee("cls", self.class_list)
+            groups.setdefault(k, []).append(i)
+        order = sorted(k for k in groups if k != "其他")
+        if "其他" in groups:
+            order.append("其他")
+        tree.tag_configure("kindnode", foreground=DIM)
+        for k in order:
+            idxs = groups[k]
+            kid = tree.insert("", "end", iid=f"kind:{k}", text=f"{k}（{len(idxs)}）",
+                              open=open_state.get(f"kind:{k}", True), tags=("kindnode",))
+            for i in idxs:
+                n = self.counts[i] if i < len(self.counts) else 0
+                tree.insert(kid, "end", iid=str(i),
+                            text=f"{i + 1:>2}  {self.classes[i]}    {n}", tags=(f"cls{i}",))
+                tree.tag_configure(f"cls{i}", foreground=class_color(i))
+        keep = [str(i) for i in sel_idx if 0 <= i < len(self.classes)]
+        if not keep and 0 <= self.sel_class < len(self.classes):
+            keep = [str(self.sel_class)]
+        if keep:
+            tree.selection_set(keep)
+            tree.see(keep[0])
         if hasattr(self, "cls_count_label"):
             self.cls_count_label.configure(text=f"共 {len(self.classes)} 个物料")
         self._refresh_class_ref()
@@ -3240,7 +3254,7 @@ class App:
     def _refresh_class_ref(self):
         if not hasattr(self, "class_ref_label"):
             return
-        sel = self.class_list.curselection()
+        sel = self._tree_sel_indices()
         idx = sel[0] if sel else self.sel_class
         name = self.classes[idx] if 0 <= idx < len(self.classes) else None
         p = self._class_ref_path(name) if name else None
@@ -5055,7 +5069,7 @@ class App:
         win.configure(bg=PANEL)
         win.geometry(f"{px(420)}x{px(480)}")
         win.transient(parent)
-        tk.Label(win, text="品类词表（物料列表行首显示品类归属；删/改/合并时在用物料同步改归）",
+        tk.Label(win, text="品类词表（物料列表按品类树形分组；删/改/合并时在用物料同步改归）",
                  bg=PANEL, fg=DIM, font=FONT_S, wraplength=px(380),
                  justify="left").pack(anchor="w", padx=px(10), pady=(px(10), px(6)))
         lb = tk.Listbox(win, selectmode="extended", bg=FIELD, fg=TEXT, font=FONT_S,
@@ -6300,99 +6314,77 @@ class App:
         self._refresh_status()
         self.save_classes(silent=True)
 
+    def _tree_sel_indices(self):
+        """树选中项 → 物料索引：叶节点直接取索引，品类节点展开为其全部子物料。"""
+        out = []
+        for iid in self.class_tree.selection():
+            if iid.startswith("kind:"):
+                out.extend(int(c) for c in self.class_tree.get_children(iid))
+            else:
+                out.append(int(iid))
+        return sorted(set(out))
+
     def _on_class_select(self, _e):
         if getattr(self, "_cls_drag", None) and self._cls_drag.get("active"):
             return
-        sel = self.class_list.curselection()
+        sel = self._tree_sel_indices()
         if sel:
             self.sel_class = sel[0]
         self._refresh_class_ref()
 
     def _on_class_dblclick(self, e):
-        """双击物料列表某一行：打开该物料的属性编辑窗口。"""
-        idx = self.class_list.nearest(e.y)
-        if 0 <= idx < len(self.classes):
-            self.sel_class = idx
-            self.edit_class_properties(idx)
+        """双击物料叶节点：打开该物料的属性编辑窗口；双击品类节点保持默认开合。"""
+        iid = self.class_tree.identify_row(e.y)
+        if iid and not iid.startswith("kind:"):
+            idx = int(iid)
+            if 0 <= idx < len(self.classes):
+                self.sel_class = idx
+                self.edit_class_properties(idx)
 
-    # ---- 物料拖动排序 ----
+    # ---- 物料拖动排序（同品类内） ----
     def _class_drag_press(self, e):
-        """按下物料行：记录起点；带 Ctrl/Shift 的多选操作不进入拖动排序。"""
+        """按下物料叶节点：记录起点；带 Ctrl/Shift 的多选操作与品类节点不进入拖动。"""
         self._cls_drag = None
-        lb = self.class_list
+        tree = self.class_tree
         if not self.classes:
             return None
-        idx = lb.nearest(e.y)
-        if not (0 <= idx < len(self.classes)):
-            return None
-        bb = lb.bbox(idx)
-        if not bb or not (bb[1] <= e.y <= bb[1] + bb[3]):
+        iid = tree.identify_row(e.y)
+        if not iid or iid.startswith("kind:"):
             return None
         if e.state & 0x0001 or e.state & 0x0004:  # Shift / Ctrl
             return None
-        self._cls_drag = {"idx": idx, "y_root": e.y_root, "order": list(range(len(self.classes))),
-                          "active": False, "cur_row": idx, "moved": False}
+        self._cls_drag = {"iid": iid, "idx": int(iid), "y_root": e.y_root,
+                          "parent": tree.parent(iid), "active": False, "moved": False}
         return None
 
     def _class_drag_motion(self, e):
-        """按住拖动：超过阈值后按指针所在行实时预览移动，返回 break 阻止列表默认扩选。"""
+        """同品类内拖动：实时移动叶节点预览；跨品类/品类行忽略，返回 break 阻止默认扩选。"""
         d = self._cls_drag
         if not d:
             return None
+        tree = self.class_tree
         if not d["active"]:
             if abs(e.y_root - d["y_root"]) < self._px(5):
                 return None
-            sel = tuple(self.class_list.curselection())
-            if len(sel) != 1 or sel[0] != d["idx"]:
+            sel = tree.selection()
+            if len(sel) != 1 or sel[0] != d["iid"]:
                 self._cls_drag = None
                 return None
             d["active"] = True
-            self.class_list.configure(cursor="fleur")
-            if self._marquee_job is not None:
-                try:
-                    self.root.after_cancel(self._marquee_job)
-                except Exception:
-                    pass
-                self._marquee_job = None
-        lb = self.class_list
-        n = len(self.classes)
-        h = lb.winfo_height()
+            tree.configure(cursor="fleur")
+        h = tree.winfo_height()
         edge = self._px(16)
         if e.y < edge:
-            lb.yview_scroll(-1, "units")
+            tree.yview_scroll(-1, "units")
         elif e.y > h - edge:
-            lb.yview_scroll(1, "units")
-        row = max(0, min(n - 1, lb.nearest(e.y)))
-        d["moved"] = True
-        if row != d["cur_row"]:
-            order = d["order"]
-            orig = order.pop(d["cur_row"])
-            order.insert(row, orig)
-            d["cur_row"] = row
-        self._class_drag_preview()
+            tree.yview_scroll(1, "units")
+        target = tree.identify_row(e.y)
+        if (target and not target.startswith("kind:")
+                and tree.parent(target) == d["parent"]
+                and tree.index(target) != tree.index(d["iid"])):
+            tree.move(d["iid"], d["parent"], tree.index(target))
+            d["moved"] = True
         return "break"
-
-    def _class_drag_preview(self):
-        """拖动过程中按临时顺序刷新列表文本与颜色（不落盘、不改索引）。"""
-        d = self._cls_drag
-        lb = self.class_list
-        order, cur = d["order"], d["cur_row"]
-        avail = self._list_avail_width(lb)
-        fulls = [f"{pos + 1:>2}  {self.classes[orig]}    "
-                 f"{self.counts[orig] if orig < len(self.counts) else 0}"
-                 for pos, orig in enumerate(order)]
-        trunc = [self._fit_list_text(t, avail) for t in fulls]
-        st = self._marquee.get("cls")
-        if isinstance(st, dict):
-            st.update({"full": fulls, "trunc": trunc, "active": cur, "off": 0,
-                       "src_idx": -1, "avail": avail})
-        lb.delete(0, "end")
-        for pos, t in enumerate(trunc):
-            lb.insert("end", t)
-            lb.itemconfigure(pos, foreground=class_color(pos))
-        if 0 <= cur < lb.size():
-            lb.selection_set(cur)
-            lb.see(cur)
 
     def _class_drag_release(self, e):
         d = self._cls_drag
@@ -6400,13 +6392,15 @@ class App:
         if not d:
             return None
         try:
-            self.class_list.configure(cursor="")
+            self.class_tree.configure(cursor="")
         except tk.TclError:
             pass
         if not d.get("active"):
             return None
-        if d.get("moved") and d["order"] != list(range(len(self.classes))):
-            self.reorder_classes(d["order"], select_old=d["idx"])
+        if d.get("moved"):
+            order = [int(c) for kid in self.class_tree.get_children()
+                     for c in self.class_tree.get_children(kid)]
+            self.reorder_classes(order, select_old=d["idx"])
         else:
             self._refresh_classes()
         return "break"
@@ -6469,7 +6463,7 @@ class App:
     def copy_class(self, idx=None):
         """复制选中物料：生成新条目并继承说明与本体属性，不复制标注框。"""
         if idx is None:
-            sel = list(self.class_list.curselection())
+            sel = self._tree_sel_indices()
             if not sel:
                 self.log("请先在物料列表中选中一个物料，再点复制按钮")
                 return
@@ -6497,7 +6491,7 @@ class App:
     def edit_class_properties(self, idx=None):
         """编辑物料属性：名称、说明及本体本质属性（品类/材质/形态/结构/用途）。"""
         if idx is None:
-            sel = self.class_list.curselection()
+            sel = self._tree_sel_indices()
             if len(sel) != 1:
                 self.log("请先在物料列表中选中一个物料，再点「属性」编辑（也可双击物料）")
                 return
@@ -6679,7 +6673,7 @@ class App:
 
     def merge_classes(self):
         """把选中的多个同物异名物料合并为一个：改写全部标注文件并保存，并登记别名。"""
-        sel = sorted(self.class_list.curselection())
+        sel = self._tree_sel_indices()
         if len(sel) < 2:
             self.log("请先在物料列表中选中至少两个要合并的物料（Ctrl/Shift 可多选）")
             return
@@ -6762,7 +6756,7 @@ class App:
                  f"（改写标注框 {changed_boxes} 个）")
 
     def delete_class(self):
-        sel = list(self.class_list.curselection())
+        sel = self._tree_sel_indices()
         if not sel:
             self.log("请先在物料列表中选中要删除的物料")
             return
