@@ -62,6 +62,7 @@ from .globalmerge import (
     _merge_entries,
     _merge_strong_duplicate_entries,
 )
+from .diffusion import diffusion_merge
 from .recheck import _rebalance_visual_outliers, _refine_confusable_classes
 from .entity import _correct_instance_consistency, link_instances
 from .prototype import _prototype_reassign_classes
@@ -292,6 +293,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
 
     if auto_add and len(merged) > 1:
         merged = _merge_strong_duplicate_entries(merged, obs_by_id, on_log)
+
+    diffusion_merged, diffusion_tracks = 0, 0
+    if auto_add and merged:
+        try:
+            merged, diffusion_merged, diffusion_tracks = diffusion_merge(
+                merged, obs_by_id, on_log=on_log)
+        except Exception as ex:
+            if on_log:
+                on_log("扩散聚类跳过：%s" % str(ex)[:120])
 
     tiny_entries = []
     tiny_unresolved = 0
@@ -541,6 +551,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "mixed_reviewed": mixed_reviewed,
         "proto_reassigned": proto_reassigned,
         "proto_reviewed": proto_reviewed,
+        "diffusion_merged": diffusion_merged,
+        "diffusion_tracks": diffusion_tracks,
         "recheck_reassigned": recheck_moved,
         "recheck_reviewed": recheck_reviewed,
         "recheck_rebalanced": recheck_rebalanced,

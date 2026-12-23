@@ -73,21 +73,28 @@ def _primary_shape(form):
     return "unknown"
 
 
+_MATERIAL_GROUPS = (
+    ("玻璃", ("玻璃", "液晶", "屏幕")),
+    ("泡沫", ("泡沫", "发泡", "海绵", "珍珠棉")),
+    ("纸", ("牛皮纸", "瓦楞纸", "纸板", "纸质", "包装纸", "纸张", "硬纸", "纸")),
+    ("塑料", ("塑料", "橡胶", "硅胶", "亚克力", "树脂", "ABS", "PVC", "外皮")),
+    ("金属", ("金属", "钢", "铝", "铁", "铜", "银灰", "合金")),
+    ("布", ("布", "织物", "编织", "棉")),
+)
+
+
 def _material_cat(meta):
     t = str((meta or {}).get("material", "") or "")
-    if any(w in t for w in ("玻璃", "液晶", "屏幕")):
-        return "玻璃"
-    if any(w in t for w in ("泡沫", "发泡", "海绵", "珍珠棉")):
-        return "泡沫"
-    if any(w in t for w in ("牛皮纸", "瓦楞纸", "纸板", "纸质", "包装纸", "纸张", "硬纸", "纸")):
-        return "纸"
-    if any(w in t for w in ("塑料", "橡胶", "硅胶", "亚克力", "树脂", "ABS", "PVC", "外皮")):
-        return "塑料"
-    if any(w in t for w in ("金属", "钢", "铝", "铁", "铜", "银灰", "合金")):
-        return "金属"
-    if any(w in t for w in ("布", "织物", "编织", "棉")):
-        return "布"
+    for cat, words in _MATERIAL_GROUPS:
+        if any(w in t for w in words):
+            return cat
     return "unknown"
+
+
+def material_cats(*texts):
+    """返回文本涉及的全部材质大类集合（如「塑料/金属」→ {塑料, 金属}），供软兼容判断。"""
+    t = " ".join(str(x or "") for x in texts)
+    return {cat for cat, words in _MATERIAL_GROUPS if any(w in t for w in words)}
 
 
 def _func_group(meta):
