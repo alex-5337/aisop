@@ -72,3 +72,72 @@ class TestVisEmb(unittest.TestCase):
         self.assertEqual(calls[0][1], [0.0, 0.0, 1.0, 1.0])
         self.assertEqual(calls[0][2], 0.0)
         self.assertAlmostEqual(float(np.linalg.norm(obs[0]["emb"])), 1.0, places=5)
+
+    def test_load_obs_embeddings_respects_rotations_param(self):
+        obs = [{"id": 1, "box": [0.1, 0.1, 0.2, 0.2]}]
+        im = Image.new("RGB", (6, 6), (50, 60, 70))
+        calls = []
+        logs = []
+
+        def fake_embed(image, bbox, sess, pad=0.05):
+            calls.append(image.size)
+            return np.array([1.0, 0.0], dtype="float32")
+
+        with mock.patch("ltcore.llm.tracking._reid_session", return_value=("fake", None)), \
+                mock.patch("ltcore.llm.tracking._reid_embed", side_effect=fake_embed), \
+                mock.patch.object(visemb, "_obs_crop_im", return_value=im):
+            ok = visemb.load_obs_embeddings(obs, on_log=logs.append, rotations=3, workers=2)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(any("3 向旋转平均" in m for m in logs))
+
+    def test_normalize_track_cfg_emb_rotations_int_and_bounds(self):
+        from ltcore.config import normalize_track_cfg
+        self.assertEqual(normalize_track_cfg(None)["emb_rotations"], 8)
+        self.assertEqual(normalize_track_cfg({"emb_rotations": 0})["emb_rotations"], 1)
+        self.assertEqual(normalize_track_cfg({"emb_rotations": 20})["emb_rotations"], 16)
+        v = normalize_track_cfg({"emb_rotations": "6"})["emb_rotations"]
+        self.assertEqual(v, 6)
+        self.assertIsInstance(v, int)
+
+    def test_pipeline_passes_cfg_rotations_and_workers(self):
+        import tempfile
+        from ltcore.llm_v2 import annotate_v2, pipeline as pl
+        from v2_fixtures import BOX_A, _kind, _make_image, _patch_llm
+        tmp = tempfile.TemporaryDirectory(prefix="visemb_cfg_", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / "images" / "v" / ("f%03d.png" % i), seed=i, size=200)
+                  for i in range(2)]
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                x, y, w, h = BOX_A
+                return {"objects": [{"box": [int(x * 1000), int(y * 1000),
+                                             int((x + w) * 1000), int((y + h) * 1000)],
+                                     "confidence": "high",
+                                     "meta": {"kind": "盒", "material": "硬塑料",
+                                              "form": "方形"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                return {"classes": [{"name": "测试盒", "desc": "",
+                                     "meta": {"kind": "盒"},
+                                     "groups": list(range(1, len(images) + 1)),
+                                     "aliases": []}]}
+            return {}
+
+        seen = {}
+        real = pl.load_obs_embeddings
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return real(*args, **kwargs)
+
+        with _patch_llm(fake), mock.patch.object(pl, "load_obs_embeddings", side_effect=spy):
+            annotate_v2({"model": "fake", "workers": 2,
+                         "track_cfg": {"emb_rotations": 3}}, frames,
+                        project_root=root, auto_add=True, workers=2)
+        self.assertEqual(seen.get("rotations"), 3)
+        self.assertEqual(seen.get("workers"), 2)

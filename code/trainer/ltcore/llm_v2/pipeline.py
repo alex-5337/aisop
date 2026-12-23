@@ -22,6 +22,7 @@ from ..config import (
     effective_kind_vocab,
     is_invalid_kind,
     is_valid_new_kind,
+    normalize_track_cfg,
 )
 from .prompts import build_detect_prompt, build_miss_prompt
 from .geometry import _safe_rel, _run_pool
@@ -132,7 +133,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if cancel.is_set():
         raise _Cancelled()
     load_obs_embeddings(valid_obs, project_root, img_cache, on_log=on_log,
-                        progress=progress, cancel=cancel)
+                        progress=progress, cancel=cancel,
+                        rotations=normalize_track_cfg(cfg.get("track_cfg"))["emb_rotations"],
+                        workers=w)
     if cancel.is_set():
         raise _Cancelled()
     # 跨帧实例关联只用于多视图聚合与最终一致性校正，不作为 kind/命名特征

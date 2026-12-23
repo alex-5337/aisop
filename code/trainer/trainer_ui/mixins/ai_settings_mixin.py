@@ -295,6 +295,8 @@ class AiSettingsMixin:
             ("max_box_area", "最大框面积占比", "单个候选框面积占画面比例超过多少视为整箱/背景大框丢弃（0.05~1.0）"),
             ("tracker_score_thr", "补帧置信度阈值", "ViT 本地跟踪置信度低于该值算跟丢（0~1）"),
             ("merge_sim_thr", "同名合并阈值", "同品类名称相似度≥该值自动归并（0~1）"),
+            ("emb_rotations", "外观旋转方向数", "每张裁剪图做旋转平均的方向数（1~16，默认 8）；"
+                                                "方向越多越抗旋转误归，但外观特征提取越慢"),
         ]
         grid = tk.Frame(win, bg=theme.PANEL)
         grid.pack(fill="x", padx=px(16), pady=(px(10), px(2)))

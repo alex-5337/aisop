@@ -32,6 +32,7 @@ TRACK_TUNING_DEFAULTS = {
     "max_box_area": 0.45,       # 单个候选框面积占画面比例超过多少视为整箱/背景大框丢弃
     "tracker_score_thr": 0.20,  # ViT 本地跟踪置信度低于多少算跟丢
     "merge_sim_thr": 0.80,      # 同品类名称相似度达到多少自动归并（代码兜底）
+    "emb_rotations": 8,         # 外观特征旋转平均方向数（1~16；越多越抗旋转，提取越慢）
 }
 TRACK_TUNING_BOUNDS = {
     "track_gap_sec": (0.0, 3600.0),
@@ -43,6 +44,7 @@ TRACK_TUNING_BOUNDS = {
     "max_box_area": (0.05, 1.0),
     "tracker_score_thr": (0.0, 1.0),
     "merge_sim_thr": (0.0, 1.0),
+    "emb_rotations": (1, 16),
 }
 
 
@@ -63,6 +65,8 @@ def normalize_track_cfg(raw):
             except (TypeError, ValueError):
                 continue
             out[k] = max(lo, min(hi, v))
+    # 方向数必须是正整数（界面按数字输入，落库可能是浮点）
+    out["emb_rotations"] = int(round(out["emb_rotations"]))
     return out
 
 # 物料元数据的本体论定义（通用，不含任何具体场景物料）：

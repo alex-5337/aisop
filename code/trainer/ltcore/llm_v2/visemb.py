@@ -14,8 +14,9 @@ from PIL import Image
 
 from .imaging import _obs_crop_im
 
-VISEMB_ROTATIONS = 8  # 45° 步长 8 向旋转平均
-VISEMB_WORKERS = 4    # 外观特征提取并发线程数（CPU 预处理与模型推理并行）
+VISEMB_ROTATIONS = 8  # 45° 步长 8 向旋转平均（默认值，前端「高级参数」可调）
+VISEMB_WORKERS = 4    # 本地推理线程上限：实测 4 线程最优，线程再多因推理争用反而变慢；
+                      # 实际并发 = min(前端大模型并发数, 该上限)，不另设并发开关
 
 
 def _unit(vec):
@@ -58,8 +59,13 @@ def embed_crop_rotation_avg(im, embed_fn, rotations=VISEMB_ROTATIONS):
 
 
 def load_obs_embeddings(obs_list, project_root=None, img_cache=None, on_log=None,
-                        progress=None, cancel=None):
-    """为每个观测框提取旋转鲁棒外观向量存入 o['emb']；模型不可用时返回 False。"""
+                        progress=None, cancel=None, rotations=None, workers=None):
+    """为每个观测框提取旋转鲁棒外观向量存入 o['emb']；模型不可用时返回 False。
+
+    rotations 为旋转平均方向数（前端高级参数可调，缺省 8）；
+    workers 复用前端大模型并发数，本地推理按实测最优线程数封顶。
+    """
+    k = max(1, int(rotations or VISEMB_ROTATIONS))
     for o in obs_list:
         o["emb"] = None
     if not obs_list:
@@ -92,14 +98,14 @@ def load_obs_embeddings(obs_list, project_root=None, img_cache=None, on_log=None
             im = _obs_crop_im(o, img_cache, project_root)
             if im is None:
                 return False
-            o["emb"] = embed_crop_rotation_avg(im, _embed_im)
+            o["emb"] = embed_crop_rotation_avg(im, _embed_im, rotations=k)
             return o["emb"] is not None
         except Exception:
             o["emb"] = None
             return False
 
-    workers = max(1, min(VISEMB_WORKERS, total))
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    n_threads = max(1, min(int(workers or VISEMB_WORKERS), VISEMB_WORKERS, total))
+    with ThreadPoolExecutor(max_workers=n_threads) as ex:
         futs = [ex.submit(_job, o) for o in obs_list]
         done = 0
         for fut in as_completed(futs):
@@ -113,5 +119,5 @@ def load_obs_embeddings(obs_list, project_root=None, img_cache=None, on_log=None
                 progress["done"] = done
     if on_log:
         on_log("外观特征：%d/%d 框（ReID %d 向旋转平均，用时 %.1fs）"
-               % (n_ok, total, VISEMB_ROTATIONS, time.time() - t0))
+               % (n_ok, total, k, time.time() - t0))
     return True
