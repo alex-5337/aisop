@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from ..config import ONTOLOGY_GUIDE, effective_kind_vocab
+from ..config import MAX_SCOPE_NOTE_CHARS, ONTOLOGY_GUIDE, effective_kind_vocab
 
 V2_SYSTEM = "你是严谨的视觉标注引擎，只输出合法 JSON，不要解释或 Markdown。"
 
@@ -58,9 +58,22 @@ DETECT_PROMPT = (
 )
 
 
-def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None):
+def _apply_scope_note(text, scope_note):
+    note = str(scope_note or "").strip()
+    if not note:
+        return text
+    return (text + "\n补充：本项目标注范围说明如下（界定哪些算应框出的标注目标；"
+                  "与上文通用范围冲突时以本说明为准）：\n" + note[:MAX_SCOPE_NOTE_CHARS])
+
+
+def build_miss_prompt(scope_note=None):
+    return _apply_scope_note(DETECT_MISS_PROMPT, scope_note)
+
+
+def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None,
+                        scope_note=None):
     """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）
-    与本项目品类词表（供 meta.kind 初判选词）。"""
+    与本项目品类词表（供 meta.kind 初判选词），以及可选的项目标注范围说明。"""
     base = DETECT_PROMPT
     vocab = effective_kind_vocab(kinds)
     if vocab:
@@ -70,7 +83,7 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
                  "即使只有局部可见也要选最接近的品类词，不能留空或用“其他/未知/未分类/物料/物体/物品”占位。")
     names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
     if not names:
-        return base
+        return _apply_scope_note(base, scope_note)
     desc = existing_desc or {}
     lines = []
     for n in names:
@@ -78,14 +91,17 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
         lines.append("- " + n + ("：" + d if d else ""))
     listing = "\n".join(lines)
     if auto_add:
-        return (base
-                + "\n补充：本项目已有标注类别及其定义如下（只用于帮助判断目标范围，本步不要输出类别名）：\n"
-                + listing
-                + "\n画面中若存在清单之外、但确属独立实体物料的物体，也照常框出。")
-    return (base
-            + "\n补充：本项目要标注的目标类别只有以下类别及其定义（仅用于判断目标范围，"
-              "本步不要输出类别名）：\n" + listing
-            + "\n只框属于以上类别的独立物体；不属于以上类别的（人员衣物、家具、场景设施等）不要框。")
+        return _apply_scope_note(
+            base
+            + "\n补充：本项目已有标注类别及其定义如下（只用于帮助判断目标范围，本步不要输出类别名）：\n"
+            + listing
+            + "\n画面中若存在清单之外、但确属独立实体物料的物体，也照常框出。", scope_note)
+    return _apply_scope_note(
+        base
+        + "\n补充：本项目要标注的目标类别只有以下类别及其定义（仅用于判断目标范围，"
+          "本步不要输出类别名）：\n" + listing
+        + "\n只框属于以上类别的独立物体；不属于以上类别的（人员衣物、家具、场景设施等）不要框。",
+        scope_note)
 
 
 DETECT_MISS_PROMPT = (

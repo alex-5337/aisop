@@ -1,7 +1,7 @@
 """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（跟踪/归并阈值）弹窗。"""
 
 import tkinter as tk
-from ltcore.config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
+from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import llm_chat
 from tkinter import messagebox, ttk
 
@@ -73,6 +73,28 @@ class AiSettingsMixin:
         tk.Label(krow, text="盘点方式", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
         tk.Label(krow, text="视频帧按间隔取锚点交给 AI，其余帧本地跟踪补全；独立图片全部参与",
                  bg=theme.PANEL, fg=theme.GREEN, font=FONT_S).pack(side="left", padx=(px(8), 0))
+        pid = None
+        try:
+            pid = self._project_id()
+        except Exception:
+            pid = None
+        scope_var = tk.StringVar(value="")
+        if pid:
+            try:
+                scope_var.set(self.project_store.get_app_state(
+                    AI_SCOPE_NOTE_KEY_PREFIX + str(pid)) or "")
+            except Exception:
+                pass
+        tk.Label(win, text="标注范围说明（当前项目，仅新流程找框/补漏生效）", bg=theme.PANEL,
+                 fg=theme.DIM, font=FONT_S).pack(anchor="w", padx=px(16), pady=(px(10), px(2)))
+        tk.Entry(win, textvariable=scope_var, width=48, bg=theme.FIELD, fg=theme.TEXT,
+                 insertbackground=theme.TEXT, bd=0, relief="flat", highlightthickness=1,
+                 highlightbackground=theme.BORDER, highlightcolor=theme.GREEN,
+                 font=FONT_S).pack(fill="x", padx=px(16), ipady=px(4))
+        tk.Label(win, text="留空沿用通用目标范围；填写后注入找框与补漏提示词（如只标某类物料、"
+                           "不标某类），最多 500 字，按当前项目保存",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(anchor="w", padx=px(16),
+                                                                 pady=(px(2), 0))
         tk.Label(win, text="说明：本地跟踪用 ViT 跟踪模型（有 NVIDIA GPU 时自动走 CUDA 加速）；"
                            "跨帧串轨迹用外观模型 + 运动预测；阈值可在「高级参数…」里单独打开窗口调整。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(520), justify="left").pack(
@@ -200,6 +222,16 @@ class AiSettingsMixin:
             except Exception as e:
                 messagebox.showerror("保存失败", f"配置写入数据库失败：{e}", parent=win)
                 return
+            if pid:
+                note = scope_var.get().strip()[:MAX_SCOPE_NOTE_CHARS]
+                try:
+                    key_scope = AI_SCOPE_NOTE_KEY_PREFIX + str(pid)
+                    if note:
+                        self.project_store.set_app_state(key_scope, note)
+                    elif hasattr(self.project_store, "delete_app_state"):
+                        self.project_store.delete_app_state(key_scope)
+                except Exception:
+                    pass
             self.llm_cfg = self.llm_store.load()
             self.ai_workers = int(self.llm_cfg.get("workers", DEFAULT_WORKERS))
             self.ai_model_label.configure(text=f"模型: {self.llm_cfg['model']}")

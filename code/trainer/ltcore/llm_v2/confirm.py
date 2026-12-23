@@ -23,7 +23,7 @@ from ._shared import _Cancelled
 
 
 def detect_frames(cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel,
-                  on_log, progress=None):
+                  on_log, progress=None, miss_prompt=None):
     """阶段一 A：全帧找框（缓存命中直接复用，否则并发调用模型并回写缓存）。"""
     dets = {}
     pend = []
@@ -51,7 +51,7 @@ def detect_frames(cfg, images, rel, detect_prompt, ask_json, cache, pid, w, canc
         on_log("找框：%d 帧（复用缓存 %d 帧）…" % (len(pend), len(images) - len(pend)))
     if pend:
         def _det_job(p):
-            return _detect_frame(cfg, p, detect_prompt, ask_json)
+            return _detect_frame(cfg, p, detect_prompt, ask_json, miss_prompt=miss_prompt)
         results = _run_pool(pend, _det_job, w, cancel, progress, on_log, 10, "找框")
         for p in pend:
             r = results.get(p)

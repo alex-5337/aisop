@@ -23,7 +23,7 @@ from ..config import (
     is_invalid_kind,
     is_valid_new_kind,
 )
-from .prompts import build_detect_prompt
+from .prompts import build_detect_prompt, build_miss_prompt
 from .geometry import _safe_rel, _run_pool
 from .dictionary import (
     _definition_of,
@@ -78,7 +78,7 @@ GLOBAL_SAMPLES_PER_CLASS = 3
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
                          existing_classes=None, existing_desc=None, existing_meta=None,
                          auto_add=True, workers=None, cancel=None, on_log=None,
-                         cache=None, pid=None, progress=None, kinds=None):
+                         cache=None, pid=None, progress=None, kinds=None, scope_note=None):
     kinds_in = effective_kind_vocab(kinds)
     kind_list = list(kinds_in)
     kinds_new = []
@@ -100,12 +100,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     w = max(1, min(MAX_WORKERS, int(workers or cfg.get("workers") or 32)))
     cancel = cancel or _NeverCancel()
     rel = {p: _safe_rel(display_name, p) for p in images}
-    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list)
+    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list,
+                                        scope_note=scope_note)
+    miss_prompt = build_miss_prompt(scope_note)
     img_cache = {}
 
     # ---------------- 阶段一：找框与品类确认 ----------------
     dets, failed, sigs, detect_calls = detect_frames(
-        cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log, progress)
+        cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log, progress,
+        miss_prompt=miss_prompt)
     if cancel.is_set():
         raise _Cancelled()
     archive_frame_crops(images, dets, rel, project_root, img_cache, w, cancel,

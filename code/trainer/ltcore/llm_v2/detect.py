@@ -15,13 +15,14 @@ SAME_FRAME_DUP_IOU = 0.45
 SAME_FRAME_DUP_CONTAIN = 0.75
 
 
-def _detect_frame(cfg, path, prompt, ask_json):
+def _detect_frame(cfg, path, prompt, ask_json, miss_prompt=None):
     with Image.open(path) as src:
         im = src.convert("RGB")
     obj = ask_json(cfg, prompt or DETECT_PROMPT, [im])
     dets = filter_scene_boxes(_parse_detections(obj, im.width, im.height))
     try:
-        obj2 = ask_json(cfg, DETECT_MISS_PROMPT, [_draw_detect_boxes(im.copy(), dets)])
+        obj2 = ask_json(cfg, miss_prompt or DETECT_MISS_PROMPT,
+                        [_draw_detect_boxes(im.copy(), dets)])
         for d in filter_scene_boxes(_parse_detections(obj2, im.width, im.height)):
             if not any(_iou(d["box"], k["box"]) >= 0.6 for k in dets):
                 dets.append(d)
