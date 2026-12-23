@@ -162,7 +162,16 @@ def _confusable_groups(entries, obs_by_id):
 
 
 def _apply_member_changes(entries, moved_out, moved_in):
-    """按移出/移入集合更新类别成员与候选组成员列表。"""
+    """按移出/移入集合更新类别成员与候选组成员列表。
+
+    移入的框保留其原来所在候选组的分组关系，避免不同来源的框被合成一条展示轨迹/示例组。
+    """
+    source_key = {}
+    for e in entries:
+        for grp in e.get("cand_members") or []:
+            gid = id(grp)
+            for oid in grp:
+                source_key.setdefault(oid, gid)
     by_name = {e["name"]: e for e in entries}
     for name, e in by_name.items():
         out_set = moved_out.get(name, set())
@@ -181,6 +190,17 @@ def _apply_member_changes(entries, moved_out, moved_in):
             if ng:
                 newc.append(ng)
                 seen.update(ng)
+        incoming = defaultdict(list)
+        for i in sorted(in_set):
+            if i not in mset or i in seen:
+                continue
+            key = source_key.get(i)
+            incoming[key if key is not None else ("solo", i)].append(i)
+        for key in sorted(incoming, key=lambda k: (isinstance(k, tuple), str(k))):
+            ids = [i for i in incoming[key] if i not in seen]
+            if ids:
+                newc.append(ids)
+                seen.update(ids)
         rest = [i for i in new_members if i not in seen]
         if rest:
             newc.append(rest)

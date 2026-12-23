@@ -1,15 +1,74 @@
 """归并回写阶段：多物体大框过滤、物料参考图落盘、展示分组与复核队列整理。"""
 from __future__ import annotations
 
+import math
 import shutil
 from collections import defaultdict
 from pathlib import Path
+
+import numpy as np
 
 from ..paths import safe_dir_name
 from .geometry import _area, _contain
 from .imaging import _obs_crop_im
 
 MULTI_OBJ_MIN_AREA = 0.06
+REF_ASPECT_WEIGHT = 0.15     # 参考图代表框选择时，形态偏离中位的惩罚权重
+REF_FALLBACK_AREA_WEIGHT = 0.5  # 无外观特征时，面积偏离中位的惩罚权重
+
+
+def _elongation(box):
+    try:
+        a = max(1e-6, float(box[2]) / max(float(box[3]), 1e-6))
+    except Exception:
+        return 1.0
+    return max(a, 1.0 / a)
+
+
+def _unit_vec(v):
+    if v is None:
+        return None
+    try:
+        a = np.asarray(v, dtype="float32").reshape(-1)
+    except Exception:
+        return None
+    if a.size == 0 or not np.all(np.isfinite(a)):
+        return None
+    n = float(np.linalg.norm(a))
+    return a / n if n > 1e-6 else None
+
+
+def _pick_ref_rep(members):
+    """选类别参考图代表框：靠拢类外观原型/中位形态，避免单个离群尖框当代表。"""
+    cands = [o for o in members if o.get("box") and o["box"][2] > 0 and o["box"][3] > 0]
+    if not cands:
+        return members[0] if members else None
+    elong = sorted(_elongation(o["box"]) for o in cands)
+    med_e = elong[len(elong) // 2]
+    areas = sorted(_area(o["box"]) for o in cands)
+    med_a = areas[len(areas) // 2]
+
+    def _quality(o):
+        return (str(o.get("confidence") or "high").lower() == "high",
+                float(o.get("sharp") or 0.0), _area(o["box"]))
+
+    with_emb = [(o, _unit_vec(o.get("emb"))) for o in cands]
+    with_emb = [(o, v) for o, v in with_emb if v is not None]
+    if len(with_emb) >= 2:
+        proto = _unit_vec(np.sum([v for _o, v in with_emb], axis=0))
+        if proto is not None:
+            def _score(item):
+                o, v = item
+                dev = abs(math.log(max(_elongation(o["box"]), 1e-6) / max(med_e, 1e-6)))
+                return (float(np.dot(v, proto)) - REF_ASPECT_WEIGHT * dev,) + _quality(o)
+            return max(with_emb, key=_score)[0]
+
+    def _fallback_score(o):
+        dev_e = abs(math.log(max(_elongation(o["box"]), 1e-6) / max(med_e, 1e-6)))
+        dev_a = abs(math.log(max(_area(o["box"]), 1e-12) / max(med_a, 1e-12)))
+        return (-dev_e - REF_FALLBACK_AREA_WEIGHT * dev_a,) + _quality(o)
+
+    return max(cands, key=_fallback_score)
 
 
 def _build_tracks_and_review(final_entries, tiny_entries, tiny_unresolved, obs,
@@ -108,9 +167,9 @@ def _save_material_refs(final_entries, obs_by_id, project_root, img_cache, on_lo
             members = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
             if not members:
                 continue
-            rep = max(members, key=lambda o: (
-                str(o.get("confidence") or "high").lower() == "high",
-                float(o.get("sharp") or 0.0), _area(o["box"])))
+            rep = _pick_ref_rep(members)
+            if rep is None:
+                continue
             dst = ref_dir / (safe_dir_name(name) + ".jpg")
             done = False
             cp = rep.get("crop")

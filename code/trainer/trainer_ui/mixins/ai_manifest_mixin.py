@@ -27,9 +27,14 @@ class AiManifestMixin:
                     raw_v2 = self.project_store.get_app_state(f"v2_state_{pid}")
                     if raw_v2:
                         saved_v2 = json.loads(raw_v2)
+                        v2_names = list(saved_v2.get("names") or []) if isinstance(saved_v2, dict) else []
+                        man_names = list(data.get("names") or [])
+                        # 拖拽调整物料顺序只改清单顺序，不应让 v2 状态失效；按集合比较是否仍是同一批物料
                         if (isinstance(saved_v2, dict) and saved_v2.get("v2")
-                                and list(saved_v2.get("names") or []) == list(data.get("names") or [])):
-                            for k in ("frames", "tracks", "dictionary", "review", "stats", "refs"):
+                                and len(v2_names) == len(man_names)
+                                and set(v2_names) == set(man_names)):
+                            for k in ("frames", "tracks", "dictionary", "review", "stats",
+                                      "refs", "track_group_v"):
                                 if k in saved_v2:
                                     data[k] = saved_v2.get(k)
                             data["v2"] = True

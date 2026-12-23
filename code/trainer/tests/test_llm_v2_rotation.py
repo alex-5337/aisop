@@ -138,3 +138,43 @@ class TestRotationRecheck(unittest.TestCase):
         self.assertEqual(moved, 1)
         by_name = {e["name"]: e for e in new_entries}
         self.assertEqual(sorted(by_name["揉皱团件"]["members"]), [1, 3, 4])
+
+
+class TestMemberGroupingAndRefRep(unittest.TestCase):
+    def test_apply_member_changes_keeps_incoming_source_groups_separate(self):
+        entries = [
+            {"name": "甲", "members": [1, 2, 3], "cand_members": [[1, 2, 3]]},
+            {"name": "乙", "members": [4], "cand_members": [[4]]},
+            {"name": "丙", "members": [5], "cand_members": [[5]]},
+        ]
+        rc._apply_member_changes(
+            entries,
+            {"甲": {1, 2}, "乙": {4}},
+            {"丙": {1, 2, 4}},
+        )
+        by_name = {e["name"]: e for e in entries}
+        self.assertEqual(sorted(by_name["丙"]["members"]), [1, 2, 4, 5])
+        groups = {tuple(sorted(g)) for g in by_name["丙"]["cand_members"]}
+        # 同源移入的 [1,2] 保持一组，来自乙的 [4] 单独一组，不能混成一条展示轨迹
+        self.assertEqual(groups, {(5,), (1, 2), (4,)})
+
+    def test_pick_ref_rep_prefers_prototype_inlier_over_sharp_outlier(self):
+        from ltcore.llm_v2 import writeback as wb
+        members = [
+            {"id": 1, "box": [0, 0, .2, .2], "confidence": "high", "sharp": 1.0,
+             "emb": np.array([1.0, 0.0], dtype="float32")},
+            {"id": 2, "box": [0, 0, .21, .2], "confidence": "high", "sharp": 1.0,
+             "emb": np.array([0.98, 0.2], dtype="float32")},
+            {"id": 3, "box": [0, 0, .8, .02], "confidence": "high", "sharp": 9.0,
+             "emb": np.array([0.0, 1.0], dtype="float32")},
+        ]
+        self.assertIn(wb._pick_ref_rep(members)["id"], (1, 2))
+
+    def test_pick_ref_rep_fallback_uses_median_shape_when_no_embeddings(self):
+        from ltcore.llm_v2 import writeback as wb
+        members = [
+            {"id": 1, "box": [0, 0, .2, .2], "confidence": "high", "sharp": 1.0},
+            {"id": 2, "box": [0, 0, .22, .2], "confidence": "high", "sharp": 1.0},
+            {"id": 3, "box": [0, 0, .8, .02], "confidence": "high", "sharp": 9.0},
+        ]
+        self.assertIn(wb._pick_ref_rep(members)["id"], (1, 2))

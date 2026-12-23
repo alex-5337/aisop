@@ -76,7 +76,9 @@ class ReferenceMixin:
         out, seen = [], set()
         man = self.ai_manifest or {}
         fmap = None
-        for tr in (man.get("tracks") or []):
+        # 仅新版展示分组（按移入来源保持候选组）才用 tracks；旧状态混组结果退回按当前标注裁图
+        use_tracks = int(man.get("track_group_v") or 0) >= 2
+        for tr in ((man.get("tracks") or []) if use_tracks else []):
             if tr.get("class") != name:
                 continue
             for v in (tr.get("views") or []):

@@ -261,13 +261,20 @@ class MaterialTreeMixin:
         else:
             self.sel_class = max(0, min(self.sel_class, n - 1))
         self.sel_box = -1
+        # 标签文件已按新顺序重写，必须清掉旧的标注缓存与示例缓存，否则界面仍用旧索引查框会错位
+        try:
+            self._label_boxes_cache.clear()
+        except Exception:
+            pass
+        self._sample_cache = None
+        self._ref_sig = None
+        self.save_classes(silent=True)
+        if self.project_root is not None:
+            self._load_manifest()
         self._refresh_counts()
         self._refresh_classes()
         self._redraw()
         self._refresh_status()
-        self.save_classes(silent=True)
-        if self.project_root is not None:
-            self._load_manifest()
         moved = self.classes[self.sel_class] if self.classes else ""
         self.log(f"已调整物料顺序：{moved} → 第 {self.sel_class + 1} 位"
                  f"（同步改写标注框 {changed_boxes} 个）")

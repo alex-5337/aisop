@@ -91,8 +91,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     existing_meta = dict(existing_meta or {})
     if not images:
         return {"names": list(existing_names), "desc": {}, "meta": {}, "aliases": {},
-                "v2": True, "frames": {}, "tracks": [], "dictionary": [], "review": [],
-                "stats": {}, "keyframes": [], "kinds": kinds_in, "kinds_new": [],
+                "v2": True, "track_group_v": 2, "frames": {}, "tracks": [], "dictionary": [],
+                "review": [], "stats": {}, "keyframes": [], "kinds": kinds_in, "kinds_new": [],
                 "hierarchy": build_hierarchy(existing_names, existing_meta, kinds_in)}
     if progress is not None:
         progress.clear()
@@ -566,6 +566,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "review": review,
         "stats": stats,
         "v2": True,
+        "track_group_v": 2,
         "keyframes": [],
         "kinds": kinds_final,
         "kinds_new": list(final_kinds_new),
