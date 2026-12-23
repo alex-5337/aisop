@@ -3,8 +3,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from PIL import Image
+
 from ..config import ONTOLOGY_FIELDS, is_invalid_kind, is_valid_new_kind
 from ..llm import _iou
+from .prompts import build_class_merge_prompt
+from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import _definition_of, normalize_kind
 from .kindmerge import (
     parse_kind_classes,
@@ -20,6 +24,7 @@ from .kindmerge import (
 from ._shared import (
     _append_unique,
     _entry_samples,
+    _image_range_label,
     _match_class_name,
     _median_box,
     _rep_obs_of,
@@ -245,6 +250,33 @@ def _class_prompt_line(idx, entry, obs_by_id):
     aliases = "/".join(entry.get("aliases") or [])
     return "- 类%d：name=%s；%s；样本=%d；帧数=%d；别名=%s" % (
         idx, entry.get("name", ""), "；".join(bits), len(members), frames_n, aliases)
+
+
+def _class_merge_job(cfg, group, merged, obs_by_id, samples_per, img_cache,
+                     project_root, ask_json):
+    """跨品类归并单组调用：汇总各类样例图与说明，交给模型判断哪些类同物。"""
+    sample_lists = []
+    lines = []
+    img_no = 1
+    for k, idx in enumerate(group):
+        ent = merged[idx]
+        samples = _entry_samples(ent, obs_by_id, samples_per)
+        sample_lists.append(samples)
+        n_imgs = max(1, len(samples))
+        lines.append(_class_prompt_line(k + 1, ent, obs_by_id)
+                     + "；样例图=" + _image_range_label(img_no, n_imgs))
+        img_no += n_imgs
+    prompt = build_class_merge_prompt(lines, img_count=max(1, img_no - 1))
+    imgs = []
+    for samples in sample_lists:
+        if not samples:
+            imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
+            continue
+        for s in samples:
+            im = _obs_crop_im(s, img_cache, project_root)
+            imgs.append(_prep_llm_crop(im) if im is not None
+                        else Image.new("RGB", (64, 64), (128, 128, 128)))
+    return ask_json(cfg, prompt, imgs)
 
 
 def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,

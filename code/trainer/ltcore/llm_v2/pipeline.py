@@ -12,10 +12,8 @@
 """
 from __future__ import annotations
 
-import shutil
 from collections import defaultdict
 from pathlib import Path
-from PIL import Image
 
 from ..config import (
     MAX_WORKERS,
@@ -24,49 +22,33 @@ from ..config import (
     is_invalid_kind,
     is_valid_new_kind,
 )
-from ..paths import safe_dir_name
-from .prompts import (
-    build_detect_prompt,
-    build_kind_repair_prompt,
-    build_kind_merge_prompt,
-    build_class_merge_prompt,
-)
-from .geometry import _area, _v2_detect_sig, _safe_rel, _run_pool
-from .imaging import _obs_crop_im, _prep_llm_crop, _save_frame_crops
+from .prompts import build_detect_prompt
+from .geometry import _safe_rel, _run_pool
 from .dictionary import (
     _definition_of,
     validate_ontology,
     normalize_kind,
     build_hierarchy,
 )
-from .postprocess import filter_scene_boxes
-from .kindmerge import (
-    MAX_KIND_CANDIDATES,
-    build_candidates,
-    reduce_candidates,
-    candidate_line,
-    parse_kind_classes,
-    parse_mixed_groups,
-    summarize_meta,
-)
+from .kindmerge import summarize_meta
 from ._shared import (
     MAX_MERGE_IMAGES,
     _append_unique,
     _class_name_key,
-    _entry_samples,
-    _image_range_label,
-    _pick_diverse_obs,
     _rep_obs_of,
+    _Cancelled,
+    _NeverCancel,
 )
-from .detect import (
-    _detect_frame,
-    _dedupe_same_kind_obs,
-    _parse_repair_response,
-    _resolve_kind_snapshot,
-    _resolve_kind_word,
+from .detect import _dedupe_same_kind_obs, _parse_repair_response
+from .confirm import (
+    archive_frame_crops,
+    build_obs,
+    detect_frames,
+    repair_kinds,
+    writeback_repaired_kinds,
 )
+from .bucketjob import kind_bucket_job
 from .kindbucket import (
-    _allocate_sample_limits,
     _finalize_kind_classes,
     _load_obs_hashes,
     _split_mixed_candidate,
@@ -74,31 +56,21 @@ from .kindbucket import (
 from .globalmerge import (
     _apply_global_merge,
     _class_essence_conflict,
-    _class_prompt_line,
+    _class_merge_job,
     _global_merge_groups,
     _merge_entries,
     _merge_strong_duplicate_entries,
 )
 from .paper import _rebalance_paper_outliers, _refine_paper_packaging
-from .writeback import _drop_multi_object_boxes
+from .writeback import (
+    _build_tracks_and_review,
+    _drop_multi_object_boxes,
+    _save_material_refs,
+)
 
 MIN_CLASS_BOXES = 8
 MIN_CLASS_FRAMES = 5
 GLOBAL_SAMPLES_PER_CLASS = 3
-
-
-class _Cancelled(Exception):
-    pass
-
-
-class _NeverCancel:
-    def is_set(self):
-        return False
-
-
-def _is_content_audit_error(err):
-    s = str(err).lower()
-    return "data_inspection_failed" in s or "inappropriate content" in s
 
 
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
@@ -128,189 +100,19 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     rel = {p: _safe_rel(display_name, p) for p in images}
     detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list)
     img_cache = {}
-    sigs = {}
 
-    # ---------------- 阶段一 A：全帧找框（每帧只调用一次） ----------------
-    dets = {}
-    pend = []
-    failed = set()
-    for p in images:
-        dets[p] = []
-        try:
-            sig = _v2_detect_sig(p, cfg, detect_prompt)
-            sigs[p] = sig
-        except Exception:
-            sigs[p] = ""
-        if cache is not None and pid:
-            try:
-                hit = cache.inv_cache_get(pid, "v2detect:" + rel[p], sigs[p])
-                if hit is not None and isinstance(hit[2], dict) and isinstance(hit[2].get("boxes"), list):
-                    dets[p] = filter_scene_boxes(hit[2]["boxes"])
-                    continue
-            except Exception:
-                pass
-        pend.append(p)
-    if progress is not None:
-        progress["done"] = len(images) - len(pend)
-    if on_log:
-        on_log("找框：%d 帧（复用缓存 %d 帧）…" % (len(pend), len(images) - len(pend)))
-    if pend:
-        def _det_job(p):
-            return _detect_frame(cfg, p, detect_prompt, ask_json)
-        results = _run_pool(pend, _det_job, w, cancel, progress, on_log, 10, "找框")
-        for p in pend:
-            r = results.get(p)
-            if isinstance(r, Exception):
-                dets[p] = []
-                failed.add(p)
-                if on_log:
-                    on_log("找框失败 %s：%s" % (rel[p], str(r)[:200]))
-            elif r is not None:
-                dets[p] = r
-                if cache is not None and pid:
-                    try:
-                        boxes = [{k: v for k, v in d.items() if k != "crop"} for d in dets[p]]
-                        cache.inv_cache_put(pid, "v2detect:" + rel[p], sigs[p], [], {}, {"boxes": boxes})
-                    except Exception:
-                        pass
-        if cancel.is_set():
-            raise _Cancelled()
-    detect_calls = len(pend)
+    # ---------------- 阶段一：找框与品类确认 ----------------
+    dets, failed, sigs, detect_calls = detect_frames(
+        cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log, progress)
     if cancel.is_set():
         raise _Cancelled()
-
-    # 切图存档前置：每个找框框即裁即存，供品类修复与代表图复用
-    crop_frames = [p for p in images if dets[p]] if project_root is not None else []
-    if crop_frames:
-        if progress is not None:
-            progress.update({"stage": "confirm", "label": "找框与品类确认 · 切图",
-                             "done": 0, "total": len(crop_frames)})
-        if on_log:
-            on_log("切图存档：%d 帧检测框…" % len(crop_frames))
-
-        def _crop_job(p):
-            _save_frame_crops(p, rel[p], dets[p], project_root, img_cache)
-        _run_pool(crop_frames, _crop_job, w, cancel, progress, on_log, 10, "切图存档")
-        if cancel.is_set():
-            raise _Cancelled()
-
-    # ---------------- 阶段一 B：观测 = 每个框 + 属性 + 裁剪（不建轨迹） ----------------
-    obs = []
-    for fi, p in enumerate(images):
-        for di, d in enumerate(dets[p]):
-            mt = {k: str((d.get("meta") or {}).get(k, "") or "").strip() for k in ONTOLOGY_FIELDS}
-            o = {"id": len(obs), "fi": fi, "frame": rel[p], "frame_path": p,
-                 "det_box_index": di, "box": [float(v) for v in d["box"]],
-                 "confidence": d.get("confidence", "high"), "meta": mt,
-                 "crop": d.get("crop"), "kind": "", "hash": None, "sharp": 0.0,
-                 "cluma": None, "review": [], "_feat": None}
-            obs.append(o)
-
-    # ---------------- 阶段一 C：kind 强制校验 / 条件 AI 修复 ----------------
-    pending = []
-    for o in obs:
-        raw = o["meta"].get("kind", "")
-        k = normalize_kind(raw, "", kind_list)
-        if not k and is_valid_new_kind(raw):
-            k = str(raw).strip()
-            if k not in kind_list:
-                kind_list.append(k)
-            if k not in kinds_new:
-                kinds_new.append(k)
-        if k:
-            o["kind"] = k
-            o["meta"]["kind"] = k
-        else:
-            pending.append(o)
-
-    repaired_ok = repaired_fail = 0
-    if pending:
-        if progress is not None:
-            progress.update({"stage": "confirm", "label": "找框与品类确认 · 品类修复",
-                             "done": 0, "total": len(pending)})
-        by_frame = defaultdict(list)
-        for o in pending:
-            by_frame[o["frame_path"]].append(o)
-        jobs = list(by_frame.keys())
-        if on_log:
-            on_log("品类修复：%d 个框 kind 缺失或为兜底词，按帧定向修复…" % len(pending))
-        vocab_snapshot = list(effective_kind_vocab(kind_list))
-
-        def _repair_job(fp):
-            frame_obs = by_frame[fp]
-            prompt = build_kind_repair_prompt(vocab_snapshot,
-                                              [o["meta"] for o in frame_obs])
-            imgs = []
-            for o in frame_obs:
-                im = _obs_crop_im(o, img_cache, project_root)
-                imgs.append(_prep_llm_crop(im) if im is not None
-                            else Image.new("RGB", (64, 64), (128, 128, 128)))
-            try:
-                obj = ask_json(cfg, prompt, imgs)
-                parsed = _parse_repair_response(obj, len(frame_obs))
-            except Exception:
-                parsed = {}
-            out = {}
-            for i, o in enumerate(frame_obs):
-                wd = str(parsed.get(i, "") or "").strip()
-                if not _resolve_kind_snapshot(wd, vocab_snapshot):
-                    try:
-                        p1 = build_kind_repair_prompt(vocab_snapshot, [o["meta"]])
-                        obj1 = ask_json(cfg, p1, [imgs[i]])
-                        d1 = _parse_repair_response(obj1, 1)
-                        wd = str(d1.get(0, "") or "").strip()
-                    except Exception:
-                        wd = ""
-                out[o["id"]] = wd
-            return out
-
-        res = _run_pool(jobs, _repair_job, w, cancel, progress, None, 10, "品类修复")
-        for fp in jobs:
-            frame_obs = by_frame[fp]
-            r = res.get(fp)
-            if isinstance(r, Exception):
-                for o in frame_obs:
-                    o["review"].append("品类修复失败：" + str(r)[:120])
-                    repaired_fail += 1
-                continue
-            r = r or {}
-            for o in frame_obs:
-                k = _resolve_kind_word(r.get(o["id"], ""), kind_list, kinds_new)
-                if k:
-                    o["kind"] = k
-                    o["meta"]["kind"] = k
-                    repaired_ok += 1
-                else:
-                    o["review"].append("品类无法判定（修复失败）")
-                    repaired_fail += 1
-        if on_log:
-            on_log("品类修复完成：成功 %d 框，失败 %d 框" % (repaired_ok, repaired_fail))
-        if cancel.is_set():
-            raise _Cancelled()
-
-    # 回写缓存里已修复/归一的 kind（下次复用缓存不再重复修复）
-    if cache is not None and pid:
-        changed = set()
-        for o in obs:
-            if not o.get("kind"):
-                continue
-            try:
-                d = dets[o["frame_path"]][o["det_box_index"]]
-            except Exception:
-                continue
-            if str((d.get("meta") or {}).get("kind", "") or "").strip() != o["kind"]:
-                mt = dict(d.get("meta") or {})
-                mt["kind"] = o["kind"]
-                d["meta"] = mt
-                changed.add(o["frame_path"])
-        for fp in changed:
-            try:
-                boxes = [{k: v for k, v in d.items() if k != "crop"}
-                         for d in dets[fp]]
-                cache.inv_cache_put(pid, "v2detect:" + rel[fp], sigs.get(fp, ""),
-                                    [], {}, {"boxes": boxes})
-            except Exception:
-                pass
+    archive_frame_crops(images, dets, rel, project_root, img_cache, w, cancel,
+                        on_log, progress)
+    obs = build_obs(images, dets, rel)
+    repaired_ok, repaired_fail = repair_kinds(
+        cfg, obs, kind_list, kinds_new, ask_json, img_cache, project_root,
+        w, cancel, on_log, progress)
+    writeback_repaired_kinds(obs, dets, rel, sigs, cache, pid)
 
     # 同帧同品类重复框去重（不跨品类，避免把显示器上的线缆当重复）
     obs, dropped_dups = _dedupe_same_kind_obs(obs)
@@ -332,163 +134,23 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if on_log:
         on_log("按品类分桶：%d 个品类，开始桶内候选聚类与多图合并…" % len(buckets))
 
-    def _kind_job(kind):
-        """单品类任务：属性/图片候选聚类 → 多张样例图合并调用 → 解析（每品类一次同步）。"""
-        bucket = buckets[kind]
-        cand_err = ""
-        try:
-            cands = build_candidates(bucket)
-            cands = reduce_candidates(cands, obs_by_id, max_n=MAX_KIND_CANDIDATES)
-        except Exception as ex:
-            cand_err = str(ex)[:160]
-            cands = [{"members": [o["id"] for o in bucket], "rep": bucket[0],
-                      "sig": ("unknown", "unknown", "unknown"), "count": len(bucket),
-                      "hash": bucket[0].get("hash"),
-                      "meta_summary": summarize_meta(bucket), "aspect": 1.0}]
-        sample_limits = _allocate_sample_limits(cands)
-        sample_lists = []
-        for i, c in enumerate(cands):
-            rep = obs_by_id.get(c.get("rep", {}).get("id")) if isinstance(c.get("rep"), dict) else None
-            samples = _pick_diverse_obs(c.get("members") or [], obs_by_id, sample_limits[i], rep=rep)
-            sample_lists.append(samples)
-        if auto_add:
-            # 自动新增模式只给同品类的旧类名作参考，避免其它品类/旧兜底类名干扰
-            ref_names = []
-            for n in existing_names:
-                mk = normalize_kind((existing_meta.get(n) or {}).get("kind", ""),
-                                    n, kind_list)
-                if mk == kind:
-                    ref_names.append(n)
-            ref_desc = {n: existing_desc.get(n, "") for n in ref_names}
-        else:
-            ref_names, ref_desc = existing_names, existing_desc
-
-        def _call_subset(indices, sample_limit, allow_mixed=True):
-            lines = []
-            sub_samples = []
-            imgs = []
-            img_no = 1
-            for li, ci in enumerate(indices):
-                c = cands[ci]
-                cap = (sample_limit[ci] if isinstance(sample_limit, (list, tuple, dict))
-                       else sample_limit)
-                samples = list((sample_lists[ci] or [])[:cap])
-                sub_samples.append(samples)
-                n_imgs = max(1, len(samples))
-                lines.append(candidate_line(li + 1, c)
-                             + "；样例图=" + _image_range_label(img_no, n_imgs))
-                img_no += n_imgs
-                if not samples:
-                    imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
-                    continue
-                for s in samples:
-                    im = _obs_crop_im(s, img_cache, project_root)
-                    imgs.append(_prep_llm_crop(im) if im is not None
-                                else Image.new("RGB", (64, 64), (128, 128, 128)))
-            prompt = build_kind_merge_prompt(kind, lines, ref_names, ref_desc, auto_add,
-                                             img_count=max(1, img_no - 1))
-            obj = ask_json(cfg, prompt, imgs)
-            parsed_local = parse_kind_classes(obj, len(indices))
-            parsed_global = []
-            for cl in parsed_local:
-                if not isinstance(cl, dict):
-                    continue
-                gs = []
-                for g in cl.get("groups") or []:
-                    try:
-                        li = int(g) - 1
-                    except Exception:
-                        continue
-                    if 0 <= li < len(indices):
-                        gi = indices[li] + 1
-                        if gi not in gs:
-                            gs.append(gi)
-                if gs:
-                    cl2 = dict(cl)
-                    cl2["groups"] = gs
-                    parsed_global.append(cl2)
-            mixed_out = {}
-            if allow_mixed:
-                mixed_parsed = parse_mixed_groups(
-                    obj, len(indices), [len(s) for s in sub_samples])
-                for li, out_ords in mixed_parsed.items():
-                    if not (0 <= li < len(indices)):
-                        continue
-                    ss = sub_samples[li]
-                    out_ids = [ss[j]["id"] for j in out_ords if 0 <= j < len(ss)]
-                    keep_ids = [o["id"] for j, o in enumerate(ss) if j not in out_ords]
-                    if out_ids:
-                        mixed_out[indices[li]] = {
-                            "outlier_ids": out_ids, "keep_ids": keep_ids}
-            return parsed_global, mixed_out
-
-        retry_mode = ""
-        try:
-            parsed, mixed = _call_subset(list(range(len(cands))), sample_limits)
-            err = ""
-        except Exception as ex:
-            err = str(ex)[:160]
-            parsed, mixed = [], {}
-            low = err.lower()
-            audit_fail = (_is_content_audit_error(ex) or "inspection" in low
-                          or "inappropriate" in low or "审核" in err)
-            if audit_fail:
-                # 1) 每组仅传代表图重试；2) 拆小批次；3) 单候选重试，只让真正失败的候选回退
-                try:
-                    parsed, mixed = _call_subset(list(range(len(cands))), 1)
-                    retry_mode = "rep_only"
-                    err = ""
-                except Exception as ex2:
-                    err = str(ex2)[:160]
-                    idxs = list(range(len(cands)))
-                    chunks = [idxs[i:i + 4] for i in range(0, len(idxs), 4)]
-                    parsed, mixed = [], {}
-                    any_ok = False
-                    failed = []
-                    for ch in chunks:
-                        done = False
-                        for lim, allow_mixed in ((2, True), (1, False)):
-                            try:
-                                p2, m2 = _call_subset(ch, lim, allow_mixed=allow_mixed)
-                                parsed.extend(p2)
-                                mixed.update(m2)
-                                done = True
-                                any_ok = True
-                                break
-                            except Exception as ex3:
-                                err = str(ex3)[:160]
-                        if not done:
-                            for ci in ch:
-                                try:
-                                    p3, m3 = _call_subset([ci], 1, allow_mixed=False)
-                                    parsed.extend(p3)
-                                    mixed.update(m3)
-                                    any_ok = True
-                                except Exception:
-                                    failed.append(ci)
-                    if any_ok:
-                        retry_mode = "chunks"
-                        if failed:
-                            err = "部分候选组审核失败，按属性组回退"
-                        else:
-                            err = ""
-                    else:
-                        parsed, mixed = [], {}
-                        retry_mode = "chunks_failed"
-        return {"cands": cands, "parsed": parsed, "mixed": mixed,
-                "error": err, "retry_mode": retry_mode, "cand_error": cand_err}
-
-    used_names = set()
-    all_entries = []
-    total_cands = 0
-    mixed_reviewed = 0
     kind_results = {}
     if buckets:
+        def _kind_job(kind):
+            return kind_bucket_job(
+                kind, buckets[kind], cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
+                img_cache=img_cache, project_root=project_root,
+                existing_names=existing_names, existing_desc=existing_desc,
+                existing_meta=existing_meta, auto_add=auto_add, kind_list=kind_list)
         kind_results = _run_pool(list(buckets.keys()), _kind_job, w, cancel,
                                  progress, on_log, 5, "按品类合并")
         if cancel.is_set():
             raise _Cancelled()
 
+    used_names = set()
+    all_entries = []
+    total_cands = 0
+    mixed_reviewed = 0
     for kind in buckets:
         r = kind_results.get(kind)
         if isinstance(r, Exception):
@@ -575,28 +237,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 g = groups[gi]
                 samples_per = max(1, min(GLOBAL_SAMPLES_PER_CLASS,
                                          MAX_MERGE_IMAGES // max(1, len(g))))
-                sample_lists = []
-                lines = []
-                img_no = 1
-                for k, idx in enumerate(g):
-                    ent = merged[idx]
-                    samples = _entry_samples(ent, obs_by_id, samples_per)
-                    sample_lists.append(samples)
-                    n_imgs = max(1, len(samples))
-                    lines.append(_class_prompt_line(k + 1, ent, obs_by_id)
-                                 + "；样例图=" + _image_range_label(img_no, n_imgs))
-                    img_no += n_imgs
-                prompt = build_class_merge_prompt(lines, img_count=max(1, img_no - 1))
-                imgs = []
-                for samples in sample_lists:
-                    if not samples:
-                        imgs.append(Image.new("RGB", (64, 64), (128, 128, 128)))
-                        continue
-                    for s in samples:
-                        im = _obs_crop_im(s, img_cache, project_root)
-                        imgs.append(_prep_llm_crop(im) if im is not None
-                                    else Image.new("RGB", (64, 64), (128, 128, 128)))
-                return ask_json(cfg, prompt, imgs)
+                return _class_merge_job(cfg, g, merged, obs_by_id, samples_per,
+                                        img_cache, project_root, ask_json)
 
             gres = _run_pool(list(range(len(groups))), _global_job, w, cancel,
                              progress, on_log, 5, "跨品类归并")
@@ -798,125 +440,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         on_log("本体校验：%d 个新增类有问题，记复核（不自动改名）" % len(onto_issues))
 
     # 物料参考图
-    refs = {}
-    ref_dir = Path(project_root) / "material_refs" if project_root is not None else None
-    if ref_dir is not None:
-        ref_dir.mkdir(parents=True, exist_ok=True)
-        for e in final_entries:
-            name = e["name"]
-            members = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
-            if not members:
-                continue
-            rep = max(members, key=lambda o: (
-                str(o.get("confidence") or "high").lower() == "high",
-                float(o.get("sharp") or 0.0), _area(o["box"])))
-            dst = ref_dir / (safe_dir_name(name) + ".jpg")
-            done = False
-            cp = rep.get("crop")
-            if cp:
-                sp = Path(project_root) / str(cp)
-                if sp.exists():
-                    try:
-                        shutil.copyfile(sp, dst)
-                        done = True
-                    except Exception:
-                        done = False
-            if not done:
-                im = _obs_crop_im(rep, img_cache, project_root)
-                if im is not None:
-                    try:
-                        im.save(dst, quality=88)
-                        done = True
-                    except Exception:
-                        done = False
-            if done:
-                refs[name] = str(dst.relative_to(Path(project_root))).replace("\\", "/")
-        if on_log:
-            on_log("物料参考图：%d 类已存图" % len(refs))
+    refs = _save_material_refs(final_entries, obs_by_id, project_root, img_cache,
+                               on_log=on_log)
     if progress is not None:
         progress["done"] = 2
 
-    # 界面兼容的 tracks：只按最终类别把候选组整理成分组展示，不参与任何判断
-    tracks_out = []
-    review = []
-    tid = 0
-    for e in final_entries:
-        name = e["name"]
-        for gids in (e.get("cand_members") or ([e["members"]] if e.get("members") else [])):
-            objs = [obs_by_id[i] for i in gids if i in obs_by_id]
-            if not objs:
-                continue
-            objs.sort(key=lambda o: (o["fi"], o["box"][0], o["box"][1]))
-            tid += 1
-            members = [{"frame": o["frame"], "box": list(o["box"]),
-                        "confidence": o.get("confidence", "high")} for o in objs]
-            picked, seen_frames = [], set()
-            for o in sorted(objs, key=lambda o: (
-                    str(o.get("confidence") or "high").lower() == "high",
-                    float(o.get("sharp") or 0.0), _area(o["box"])), reverse=True):
-                if len(picked) >= 3:
-                    break
-                if o["frame"] in seen_frames:
-                    continue
-                picked.append(o)
-                seen_frames.add(o["frame"])
-            if not picked:
-                picked = objs[:1]
-            views = [{"frame": o["frame"], "box": list(o["box"]),
-                      "crop": o.get("crop")} for o in picked]
-            tracks_out.append({"track_id": tid, "class": name, "members": members,
-                               "views": views, "review": [], "links": []})
-
-    # 小样本类按类聚合为一条复核轨迹（不再每框一条）
-    for te in tiny_entries:
-        objs = [obs_by_id[i] for i in (te.get("members") or []) if i in obs_by_id]
-        if not objs:
-            continue
-        objs.sort(key=lambda o: (o["fi"], o["box"][0], o["box"][1]))
-        tid += 1
-        members = [{"frame": o["frame"], "box": list(o["box"]),
-                    "confidence": o.get("confidence", "high")} for o in objs]
-        picked, seen_frames = [], set()
-        for o in sorted(objs, key=lambda o: (
-                str(o.get("confidence") or "high").lower() == "high",
-                float(o.get("sharp") or 0.0), _area(o["box"])), reverse=True):
-            if len(picked) >= 3:
-                break
-            if o["frame"] in seen_frames:
-                continue
-            picked.append(o)
-            seen_frames.add(o["frame"])
-        if not picked:
-            picked = objs[:1]
-        views = [{"frame": o["frame"], "box": list(o["box"]),
-                  "crop": o.get("crop")} for o in picked]
-        reasons = [te["reason"]]
-        tracks_out.append({"track_id": tid, "class": None, "members": members,
-                           "views": views, "review": reasons, "links": []})
-        review.append({"track_id": tid, "kind": "track", "reasons": reasons, "views": views})
-
-    unresolved = tiny_unresolved
-    for o in obs:
-        if o.get("class") or o.get("suppressed") or o.get("review_handled"):
-            continue
-        unresolved += 1
-        tid += 1
-        reasons = list(dict.fromkeys(o.get("review") or ["品类无法判定（修复失败）"]))
-        v = [{"frame": o["frame"], "box": list(o["box"]), "crop": o.get("crop")}]
-        tracks_out.append({
-            "track_id": tid, "class": None,
-            "members": [{"frame": o["frame"], "box": list(o["box"]),
-                         "confidence": o.get("confidence", "high")}],
-            "views": v, "review": reasons, "links": []})
-        review.append({"track_id": tid, "kind": "track", "reasons": reasons, "views": v})
-
     failed_frames = [rel[p] for p in images if p in failed]
-    for nm in failed_frames:
-        review.append({"track_id": None, "kind": "failed_frame", "frame": nm,
-                       "reasons": ["找框失败，需人工补标"], "views": []})
-    for oi in onto_issues:
-        review.append({"track_id": None, "kind": "ontology", "name": oi["name"],
-                       "reasons": oi["issues"], "views": []})
+    tracks_out, review, unresolved = _build_tracks_and_review(
+        final_entries, tiny_entries, tiny_unresolved, obs, obs_by_id,
+        failed_frames, onto_issues)
 
     frames = {rel[p]: [] for p in images}
     assigned_boxes = 0

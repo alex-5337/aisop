@@ -105,3 +105,12 @@ def _append_unique(dst, items):
         x = str(x or "").strip()
         if x and x not in dst:
             dst.append(x)
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _NeverCancel:
+    def is_set(self):
+        return False
