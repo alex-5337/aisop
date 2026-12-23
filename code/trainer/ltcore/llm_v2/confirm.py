@@ -152,32 +152,55 @@ def repair_kinds(cfg, obs, kind_list, kinds_new, ask_json, img_cache, project_ro
                 parsed = _parse_repair_response(obj, len(frame_obs))
             except Exception:
                 parsed = {}
-            out = {}
-            for i, o in enumerate(frame_obs):
-                wd = str(parsed.get(i, "") or "").strip()
-                if not _resolve_kind_snapshot(wd, vocab_snapshot):
-                    try:
-                        p1 = build_kind_repair_prompt(vocab_snapshot, [o["meta"]])
-                        obj1 = ask_json(cfg, p1, [imgs[i]])
-                        d1 = _parse_repair_response(obj1, 1)
-                        wd = str(d1.get(0, "") or "").strip()
-                    except Exception:
-                        wd = ""
-                out[o["id"]] = wd
-            return out
+            return {o["id"]: str(parsed.get(i, "") or "").strip()
+                    for i, o in enumerate(frame_obs)}
 
         res = _run_pool(jobs, _repair_job, w, cancel, progress, None, 10, "品类修复")
+        words = {}
+        frame_failed = {}
         for fp in jobs:
-            frame_obs = by_frame[fp]
             r = res.get(fp)
             if isinstance(r, Exception):
-                for o in frame_obs:
-                    o["review"].append("品类修复失败：" + str(r)[:120])
-                    repaired_fail += 1
+                frame_failed[fp] = r
                 continue
             r = r or {}
+            for o in by_frame[fp]:
+                words[o["id"]] = str(r.get(o["id"], "") or "").strip()
+
+        # 批量修复结果无效的框跨帧合并为一次并发池单独重试，不再逐框串行等待
+        obs_by_id = {o["id"]: o for o in pending}
+        retry_ids = [o["id"] for o in pending
+                     if o["id"] in words
+                     and not _resolve_kind_snapshot(words[o["id"]], vocab_snapshot)]
+        if retry_ids:
+            def _single_job(oid):
+                o = obs_by_id[oid]
+                im = _obs_crop_im(o, img_cache, project_root)
+                img = _prep_llm_crop(im) if im is not None \
+                    else Image.new("RGB", (64, 64), (128, 128, 128))
+                try:
+                    p1 = build_kind_repair_prompt(vocab_snapshot, [o["meta"]])
+                    obj1 = ask_json(cfg, p1, [img])
+                    d1 = _parse_repair_response(obj1, 1)
+                    return str(d1.get(0, "") or "").strip()
+                except Exception:
+                    return ""
+
+            sres = _run_pool(retry_ids, _single_job, w, cancel, None, None, 10, "品类修复")
+            for oid in retry_ids:
+                r = sres.get(oid)
+                words[oid] = "" if isinstance(r, Exception) else str(r or "").strip()
+
+        for fp in jobs:
+            frame_obs = by_frame[fp]
+            if fp in frame_failed:
+                err = str(frame_failed[fp])[:120]
+                for o in frame_obs:
+                    o["review"].append("品类修复失败：" + err)
+                    repaired_fail += 1
+                continue
             for o in frame_obs:
-                k = _resolve_kind_word(r.get(o["id"], ""), kind_list, kinds_new)
+                k = _resolve_kind_word(words.get(o["id"], ""), kind_list, kinds_new)
                 if k:
                     o["kind"] = k
                     o["meta"]["kind"] = k

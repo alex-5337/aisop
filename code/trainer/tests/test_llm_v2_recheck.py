@@ -140,6 +140,64 @@ class TestRefineConfusableClasses(unittest.TestCase):
         self.assertEqual(by_name["圆盒"]["members"], [3])
 
 
+def test_refine_confusable_groups_run_in_parallel(self):
+        import threading
+        import time
+        h = np.ones(256, dtype=bool)
+
+        def mk(i, mat, kind, func):
+            return {"id": i, "frame": "f%d" % i, "box": [0.1, 0.1, 0.15, 0.3],
+                    "confidence": "high", "sharp": 1.0, "hash": h, "cluma": None,
+                    "review": [], "meta": {"kind": kind, "material": mat,
+                                           "form": "", "function": func}}
+
+        obs_by_id = {
+            1: mk(1, "牛皮纸", "包", "包装"), 2: mk(2, "牛皮纸", "包", "包装"),
+            3: mk(3, "硬塑料", "盒", "容纳"), 4: mk(4, "硬塑料", "盒", "容纳"),
+        }
+        entries = [
+            {"name": "大纸袋", "desc": "",
+             "meta": {"kind": "包", "material": "牛皮纸", "form": "", "function": "包装"},
+             "members": [1], "cand_members": [[1]]},
+            {"name": "小纸袋", "desc": "",
+             "meta": {"kind": "包", "material": "牛皮纸", "form": "", "function": "包装"},
+             "members": [2], "cand_members": [[2]]},
+            {"name": "圆塑料盒", "desc": "",
+             "meta": {"kind": "盒", "material": "硬塑料", "form": "", "function": "容纳"},
+             "members": [3], "cand_members": [[3]]},
+            {"name": "方塑料盒", "desc": "",
+             "meta": {"kind": "盒", "material": "硬塑料", "form": "", "function": "容纳"},
+             "members": [4], "cand_members": [[4]]},
+        ]
+        lock = threading.Lock()
+        state = {"active": 0, "max": 0}
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            with lock:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+            time.sleep(0.1)
+            with lock:
+                state["active"] -= 1
+            if "纸袋" in prompt:
+                return {"assignments": [{"id": 1, "class": "小纸袋"},
+                                        {"id": 2, "class": "大纸袋"}]}
+            return {"assignments": [{"id": 1, "class": "方塑料盒"},
+                                    {"id": 2, "class": "圆塑料盒"}]}
+
+        out, moved, reviewed = rc._refine_confusable_classes(
+            {}, entries, obs_by_id, None, {}, fake, w=4,
+            cancel=threading.Event())
+        self.assertEqual((moved, reviewed), (4, 0))
+        # 两个易混组的两批请求必须同时在跑（旧实现按组串行，max 只会是 1）
+        self.assertGreaterEqual(state["max"], 2)
+        by_name = {e["name"]: e for e in out}
+        self.assertEqual(by_name["大纸袋"]["members"], [2])
+        self.assertEqual(by_name["小纸袋"]["members"], [1])
+        self.assertEqual(by_name["圆塑料盒"]["members"], [4])
+        self.assertEqual(by_name["方塑料盒"]["members"], [3])
+
+
 class TestRebalanceVisualOutliers(unittest.TestCase):
     def test_rebalance_visual_outliers_moves_visual_mismatch(self):
         def o(i, frame, x, asp, cl):

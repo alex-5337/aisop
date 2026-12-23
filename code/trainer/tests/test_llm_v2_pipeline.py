@@ -555,5 +555,32 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                             project_root=self.root, cancel=cancel)
 
 
+class TestKindRepairRetry(unittest.TestCase):
+    def test_repair_invalid_batch_word_retried_individually(self):
+        import threading
+        from ltcore.llm_v2 import confirm as _confirm
+        obs = []
+        for fp in ("f1", "f2"):
+            for _i in range(2):
+                obs.append({"id": len(obs), "frame_path": fp, "frame": fp,
+                            "box": [0.1, 0.1, 0.2, 0.2], "review": [],
+                            "meta": {"kind": "其他", "material": "金属"}})
+        calls = []
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            calls.append(len(images))
+            if len(images) == 2:
+                # 每帧 2 框：第 1 框给无效答案 → 走单框并发重试，第 2 框直接有效
+                return {"kinds": ["其他", "线缆"]}
+            return {"kinds": ["线缆"]}
+
+        ok, fail = _confirm.repair_kinds(
+            {}, obs, ["线缆"], [], fake, {}, None, 4, threading.Event(), None)
+        self.assertEqual((ok, fail), (4, 0))
+        self.assertEqual(sorted(calls), [1, 1, 2, 2])
+        for o in obs:
+            self.assertEqual(o["kind"], "线缆")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

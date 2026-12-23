@@ -391,6 +391,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         except Exception as ex:
             if on_log:
                 on_log("样例图逐框复核跳过：%s" % str(ex)[:120])
+        if progress is not None:
+            progress.update({"label": "归并回写与复核", "done": 0, "total": 3})
         try:
             final_entries, recheck_rebalanced = _rebalance_visual_outliers(
                 final_entries, obs_by_id, on_log=on_log)

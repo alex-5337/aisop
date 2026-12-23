@@ -209,15 +209,17 @@ def _apply_member_changes(entries, moved_out, moved_in):
 
 def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache, ask_json,
                                on_log=None, w=8, cancel=None, progress=None):
-    """样例图逐框复核：易混类组按类别示例图逐框重判，改类或转复核。"""
+    """样例图逐框复核：易混类组按类别示例图逐框重判，改类或转复核。
+
+    各易混组由类别连通分量划分、互不相交，组间无依赖：把所有组的批次合并成一份
+    任务一次性并发提交（并发度 w），完成后按组回放改类/复核结果。
+    """
     groups = _confusable_groups(entries, obs_by_id)
     if not groups:
         return entries, 0, 0
-    total_moves = 0
-    total_reviews = 0
-    total_failed = 0
+    plans = []
+    jobs = []
     for group in groups:
-        moved_out, moved_in = defaultdict(set), defaultdict(set)
         base_imgs = []
         class_lines = []
         name_map = {}
@@ -256,35 +258,55 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
                     tasks.append((oid, e["name"], o))
         if not tasks:
             continue
-        batches = [tasks[i:i + RECHECK_BATCH_SIZE] for i in range(0, len(tasks), RECHECK_BATCH_SIZE)]
+        batches = [tasks[i:i + RECHECK_BATCH_SIZE]
+                   for i in range(0, len(tasks), RECHECK_BATCH_SIZE)]
+        gi = len(plans)
+        plans.append({"base_imgs": base_imgs, "class_lines": class_lines,
+                      "name_map": name_map, "class_geom": class_geom, "batches": batches})
+        for bi in range(len(batches)):
+            jobs.append((gi, bi))
+    if not jobs:
+        return entries, 0, 0
+    if progress is not None:
+        progress.update({"label": "归并回写与复核 · 易混类复判",
+                         "done": 0, "total": len(jobs)})
 
-        def _job(bi):
-            batch = batches[bi]
-            test_lines = []
-            imgs = list(base_imgs)
-            cur = len(base_imgs) + 1
-            for k, (oid, old_name, o) in enumerate(batch, 1):
-                im = _obs_crop_im(o, img_cache, project_root)
-                imgs.append(_prep_llm_crop(im) if im is not None
-                            else Image.new("RGB", (64, 64), (128, 128, 128)))
-                asp = _box_aspect(o.get("box") or [0, 0, 1, 1])
-                test_lines.append("- 待判定 %d：原类别=%s；外框长短边比=%.2f；样例图=%s" % (
-                    k, old_name, _aspect_elongation(asp), _image_range_label(cur, 1)))
-                cur += 1
-            prompt = build_recheck_box_prompt(class_lines, test_lines, len(batch))
-            try:
-                obj = ask_json(cfg, prompt, imgs)
-                return _parse_box_assignments(obj, len(batch))
-            except Exception:
-                return None
+    def _job(job):
+        gi, bi = job
+        plan = plans[gi]
+        batch = plan["batches"][bi]
+        test_lines = []
+        imgs = list(plan["base_imgs"])
+        cur = len(imgs) + 1
+        for k, (oid, old_name, o) in enumerate(batch, 1):
+            im = _obs_crop_im(o, img_cache, project_root)
+            imgs.append(_prep_llm_crop(im) if im is not None
+                        else Image.new("RGB", (64, 64), (128, 128, 128)))
+            asp = _box_aspect(o.get("box") or [0, 0, 1, 1])
+            test_lines.append("- 待判定 %d：原类别=%s；外框长短边比=%.2f；样例图=%s" % (
+                k, old_name, _aspect_elongation(asp), _image_range_label(cur, 1)))
+            cur += 1
+        prompt = build_recheck_box_prompt(plan["class_lines"], test_lines, len(batch))
+        try:
+            obj = ask_json(cfg, prompt, imgs)
+            return _parse_box_assignments(obj, len(batch))
+        except Exception:
+            return None
 
-        res = _run_pool(list(range(len(batches))), _job, min(max(1, int(w)), 8),
-                        cancel, progress, on_log, 10, "易混类逐框复核")
+    res = _run_pool(jobs, _job, max(1, int(w)), cancel, progress, on_log, 10,
+                    "易混类逐框复核")
+    total_moves = 0
+    total_reviews = 0
+    total_failed = 0
+    for gi, plan in enumerate(plans):
+        name_map = plan["name_map"]
+        class_geom = plan["class_geom"]
+        moved_out, moved_in = defaultdict(set), defaultdict(set)
         moves = []
         reviews = []
         failed = 0
-        for bi, batch in enumerate(batches):
-            r = res.get(bi)
+        for bi, batch in enumerate(plan["batches"]):
+            r = res.get((gi, bi))
             if not isinstance(r, dict):
                 failed += len(batch)
                 continue
