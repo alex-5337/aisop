@@ -332,10 +332,12 @@ def link_instances(obs, max_gap=ENTITY_MAX_GAP_FRAMES, min_score=ENTITY_MIN_GEOM
 
 
 def _correct_instance_consistency(entries, obs_by_id, drop_empty=True, on_log=None,
-                                  project_root=None, img_cache=None, embed_fn=None):
+                                  project_root=None, img_cache=None, embed_fn=None,
+                                  instances=None):
     """跨帧同一实例被分到多个类别时：多数主导则并入主导类，否则整实例转复核。
 
-    只统一最终类别，不改变任何 kind 与命名判断。
+    只统一最终类别，不改变任何 kind 与命名判断；instances 可由调用方传入
+    （与候选多视图聚合复用同一份实例关联结果，避免重复计算）。
     """
     cls_of = {}
     for e in entries:
@@ -343,9 +345,10 @@ def _correct_instance_consistency(entries, obs_by_id, drop_empty=True, on_log=No
             cls_of[oid] = e["name"]
     if not cls_of:
         return entries, 0, 0
-    obs_list = [o for o in obs_by_id.values() if o.get("box")]
-    instances = link_instances(obs_list, embed_fn=embed_fn, project_root=project_root,
-                               img_cache=img_cache, on_log=on_log)
+    if instances is None:
+        obs_list = [o for o in obs_by_id.values() if o.get("box")]
+        instances = link_instances(obs_list, embed_fn=embed_fn, project_root=project_root,
+                                   img_cache=img_cache, on_log=on_log)
     moved_out, moved_in = defaultdict(set), defaultdict(set)
     reassigned = 0
     reviewed = 0

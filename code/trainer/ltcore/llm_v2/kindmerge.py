@@ -1,13 +1,17 @@
 """品类先行合并：第一轮找框结果（框 + 本质属性 + 裁剪图）按品类分桶后，
-在品类内按本质属性与图片（感知哈希）聚类成候选组，供大模型按组命名与合并。
+在品类内按本质属性与旋转鲁棒外观特征（ReID 旋转平均向量，缺失时退回感知哈希）
+聚类成候选组，供大模型按组命名与合并。
 
-这里不做任何跨帧轨迹判断：输入只有每个框自身的属性与裁剪图。
+外观分组只使用每个框自身的属性与裁剪图特征；跨帧实例关联仅用于多视图聚合。
+长宽比按旋转不变的「长短边比」比较，非刚性/不规则形态不做长宽比硬门控。
 """
 from __future__ import annotations
 
 import math
 import re
 from collections import Counter, defaultdict
+
+import numpy as np
 
 from ..config import ONTOLOGY_FIELDS
 from ..llm import _hash_dist
@@ -19,9 +23,13 @@ COLOR_LUMA_MAX = 65          # 中心亮度差上限：避免深色件与白色�
 ORPHAN_LUMA_GAP = 45         # 零散候选按中心亮度分组时的相邻间隔阈值
 MAJOR_CLUSTER_RATIO = 0.08   # 属性组内达到该占比（且≥3个）才算一个独立视觉候选
 MAJOR_CLUSTER_MIN = 3
-ASPECT_NARROW_MAX = 0.34      # w/h < 0.34 视为细长（如长条纸包、支架）
-ASPECT_WIDE_MIN = 0.62        # w/h ≥ 0.62 视为扁宽（如扁平纸包、包装袋）
-ASPECT_MATCH_RATIO = 1.7      # 同候选/同类的框长宽比相差超过该倍数视为形态冲突
+ASPECT_NARROW_MAX = 0.34      # 长短边比 ≥ 2.94 视为细长（如长条纸包、支架）
+ASPECT_WIDE_MIN = 0.62        # 长短边比 ≤ 1.61 视为扁宽/方正（如扁平纸包、包装袋）
+ASPECT_MATCH_RATIO = 1.7      # 同候选/同类的框长短边比相差超过该倍数视为形态冲突
+EMB_CLUSTER_SIM = 0.80        # ReID 旋转平均特征：同候选组余弦相似度下限
+EMB_MATCH_MIN = 0.78          # 小簇并入大簇 / 候选合并的余弦下限
+_NONRIGID_WORDS = ("不规则", "揉皱", "褶皱", "皱", "团", "蓬松", "软", "变形",
+                   "扭曲", "挤压", "蜷曲", "揉成", "异形")
 
 _STRUCT_WORDS = ("胶带", "缠绕", "多股", "线束", "单根", "单条", "折叠", "揉皱", "褶皱",
                  "孔", "提手", "盖", "标签", "字母", "二维码", "接头", "插头", "凹槽",
@@ -91,6 +99,15 @@ def _func_group(meta):
     return "unknown"
 
 
+def is_nonrigid_form(*texts):
+    t = " ".join(str(x or "") for x in texts)
+    return any(w in t for w in _NONRIGID_WORDS)
+
+
+def _obs_nonrigid(obs):
+    return bool(obs_features(obs).get("nonrigid"))
+
+
 def obs_features(obs):
     """提取确定性属性特征（材质大类、形态大类、用途大类、结构/用途词集合、形态bigram）。"""
     cached = obs.get("_feat")
@@ -108,6 +125,7 @@ def obs_features(obs):
         "st": {w for w in _STRUCT_WORDS if w in st_text},
         "fu": {w for w in _FUNC_WORDS if w in str(m.get("function", "") or "")},
         "form_bigrams": bigrams,
+        "nonrigid": is_nonrigid_form(form, m.get("structure"), m.get("material")),
     }
     obs["_feat"] = feat
     return feat
@@ -168,16 +186,28 @@ def _box_aspect(box):
         return 1.0
 
 
+def _aspect_elongation(asp):
+    """旋转不变长短边比：w/h 与 h/w 映射到同一值。"""
+    try:
+        a = float(asp)
+    except Exception:
+        return 1.0
+    if a <= 0:
+        return 1.0
+    return max(a, 1.0 / a)
+
+
 def _aspect_bin_value(asp):
     try:
         a = float(asp)
     except Exception:
         return "mid"
-    if a < ASPECT_NARROW_MAX:
+    e = _aspect_elongation(a)
+    if e >= 1.0 / ASPECT_NARROW_MAX:
         return "narrow"
-    if a < ASPECT_WIDE_MIN:
-        return "mid"
-    return "wide"
+    if e <= 1.0 / ASPECT_WIDE_MIN:
+        return "wide"
+    return "mid"
 
 
 def _aspects_compatible(a, b, max_ratio=ASPECT_MATCH_RATIO):
@@ -187,7 +217,27 @@ def _aspects_compatible(a, b, max_ratio=ASPECT_MATCH_RATIO):
         return True
     if a <= 0 or b <= 0:
         return True
-    return max(a, b) / max(min(a, b), 1e-6) <= max_ratio
+    ea, eb = _aspect_elongation(a), _aspect_elongation(b)
+    return max(ea, eb) / max(min(ea, eb), 1e-6) <= max_ratio
+
+
+def _unit_vec(v):
+    if v is None:
+        return None
+    try:
+        a = np.asarray(v, dtype="float32").reshape(-1)
+    except Exception:
+        return None
+    if a.size == 0 or not np.all(np.isfinite(a)):
+        return None
+    nrm = float(np.linalg.norm(a))
+    if nrm <= 1e-6:
+        return None
+    return a / nrm
+
+
+def _obs_emb(obs):
+    return _unit_vec(obs.get("emb"))
 
 
 def _rep_key(obs):
@@ -216,6 +266,14 @@ def summarize_meta(members):
     return out
 
 
+def _mean_emb(members):
+    vecs = [_obs_emb(o) for o in members]
+    vecs = [v for v in vecs if v is not None]
+    if not vecs:
+        return None
+    return _unit_vec(np.sum(vecs, axis=0))
+
+
 def _make_candidate(members, sig):
     members = sorted(members, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
     rep = _choose_rep(members)
@@ -230,12 +288,18 @@ def _make_candidate(members, sig):
         "cluma": cluma,
         "meta_summary": summarize_meta(members),
         "aspect": _median_aspect(members),
+        "emb": _mean_emb(members),
+        "nonrigid": any(_obs_nonrigid(o) for o in members),
     }
 
 
 def _image_clusters(group, thr=IMG_HASH_THR):
+    """外观聚类：有 ReID 旋转平均向量时按余弦构图并用簇质心护栏合并，
+    避免单链把两类串在一起；无特征时退回感知哈希连通。"""
     n = len(group)
     parent = list(range(n))
+    comp_sum = [None] * n
+    comp_n = [0] * n
 
     def find(x):
         while parent[x] != x:
@@ -243,24 +307,85 @@ def _image_clusters(group, thr=IMG_HASH_THR):
             x = parent[x]
         return x
 
-    def union(a, b):
+    def _combine(ra, rb):
+        if comp_sum[ra] is None:
+            comp_sum[ra] = comp_sum[rb]
+        elif comp_sum[rb] is not None:
+            comp_sum[ra] = comp_sum[ra] + comp_sum[rb]
+        comp_n[ra] += comp_n[rb]
+        parent[rb] = ra
+
+    def union_plain(a, b):
         ra, rb = find(a), find(b)
         if ra != rb:
-            parent[rb] = ra
+            _combine(ra, rb)
+
+    def union_guarded(a, b):
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return True
+        if comp_sum[ra] is not None and comp_sum[rb] is not None:
+            ca, cb = _unit_vec(comp_sum[ra]), _unit_vec(comp_sum[rb])
+            if ca is not None and cb is not None and float(np.dot(ca, cb)) < EMB_CLUSTER_SIM:
+                return False
+        _combine(ra, rb)
+        return True
 
     hashes = [o.get("hash") for o in group]
     frames = [str(o.get("frame") or "") for o in group]
     aspects = [_box_aspect(o.get("box") or [0, 0, 1, 1]) for o in group]
-    for i in range(n):
-        if hashes[i] is None:
-            continue
-        for j in range(i + 1, n):
-            if hashes[j] is None or frames[i] == frames[j]:
+    embs = [_obs_emb(o) for o in group]
+    for i, e in enumerate(embs):
+        if e is not None:
+            comp_sum[i] = e.copy()
+            comp_n[i] = 1
+    # 同一跨帧实例的多个视图先归为同组（多视图聚合，不引入轨迹特征参与命名）
+    by_inst = defaultdict(list)
+    for i, o in enumerate(group):
+        inst = o.get("inst_id")
+        if inst is not None:
+            by_inst[inst].append(i)
+    for idxs in by_inst.values():
+        for j in idxs[1:]:
+            union_plain(idxs[0], j)
+
+    def _aspect_ok(i, j):
+        if _obs_nonrigid(group[i]) or _obs_nonrigid(group[j]):
+            return True
+        return _aspects_compatible(aspects[i], aspects[j])
+
+    if sum(1 for e in embs if e is not None) >= 2:
+        edges = []
+        for i in range(n):
+            for j in range(i + 1, n):
+                if frames[i] == frames[j] or not _aspect_ok(i, j):
+                    continue
+                if embs[i] is not None and embs[j] is not None:
+                    sim = float(np.dot(embs[i], embs[j]))
+                    if sim < EMB_CLUSTER_SIM:
+                        continue
+                else:
+                    if hashes[i] is None or hashes[j] is None:
+                        continue
+                    d = _hash_dist_safe(hashes[i], hashes[j])
+                    if d > thr:
+                        continue
+                    sim = 1.0 - d / 256.0
+                edges.append((sim, i, j))
+        edges.sort(key=lambda x: (-x[0], x[1], x[2]))
+        for _sim, i, j in edges:
+            union_guarded(i, j)
+    else:
+        for i in range(n):
+            if hashes[i] is None:
                 continue
-            if not _aspects_compatible(aspects[i], aspects[j]):
-                continue
-            if _hash_dist_safe(hashes[i], hashes[j]) <= thr:
-                union(i, j)
+            for j in range(i + 1, n):
+                if hashes[j] is None or frames[i] == frames[j]:
+                    continue
+                if not _aspect_ok(i, j):
+                    continue
+                if _hash_dist_safe(hashes[i], hashes[j]) <= thr:
+                    union_plain(i, j)
     buckets = defaultdict(list)
     for i, o in enumerate(group):
         buckets[find(i)].append(o)
@@ -286,8 +411,14 @@ def _split_orphans_by_color(orphans, sig):
                 continue
             aps = sorted(_box_aspect(x.get("box") or [0, 0, 1, 1]) for x in g)
             ga = aps[len(aps) // 2]
-            if not _aspects_compatible(oa, ga):
-                continue
+            if not (_obs_nonrigid(o) or any(_obs_nonrigid(x) for x in g)):
+                if not _aspects_compatible(oa, ga):
+                    continue
+            eo = _obs_emb(o)
+            if eo is not None:
+                sims = [float(np.dot(eo, _obs_emb(x))) for x in g if _obs_emb(x) is not None]
+                if sims and max(sims) < EMB_MATCH_MIN:
+                    continue
             g.append(o)
             placed = True
             break
@@ -319,22 +450,34 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
             for c in clusters:
                 candidates.append(_make_candidate(c, sig))
             continue
-        # 小簇：图片相近的观测并入显著簇；明显不同（如深色件混入白色支架）则单独成候选
+        # 小簇：外观相近的观测并入显著簇；明显不同（如深色件混入白色支架）则单独成候选
         orphans = []
         for c in clusters:
             if len(c) >= threshold:
                 continue
             for o in c:
-                best_i, best_d = 0, 999
+                best_i, best_score = 0, None
                 oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
+                eo = _obs_emb(o)
                 for i, m in enumerate(major):
                     for q in m:
-                        if not _aspects_compatible(oa, _box_aspect(q.get("box") or [0, 0, 1, 1])):
-                            continue
-                        d = _hash_dist_safe(o.get("hash"), q.get("hash"))
-                        if d < best_d:
-                            best_d, best_i = d, i
-                if best_d <= ABSORB_HASH_MAX:
+                        if not (_obs_nonrigid(o) or _obs_nonrigid(q)):
+                            if not _aspects_compatible(oa, _box_aspect(q.get("box") or [0, 0, 1, 1])):
+                                continue
+                        eq = _obs_emb(q)
+                        if eo is not None and eq is not None:
+                            sim = float(np.dot(eo, eq))
+                            if sim < EMB_MATCH_MIN:
+                                continue
+                            sc = sim
+                        else:
+                            d = _hash_dist_safe(o.get("hash"), q.get("hash"))
+                            if d > ABSORB_HASH_MAX:
+                                continue
+                            sc = 1.0 - d / 256.0
+                        if best_score is None or sc > best_score:
+                            best_score, best_i = sc, i
+                if best_score is not None:
                     major[best_i].append(o)
                 else:
                     orphans.append(o)
@@ -346,8 +489,9 @@ def build_candidates(obs_list, img_thr=IMG_HASH_THR):
 
 
 def _compat_score(a, b):
-    if not _aspects_compatible(a.get("aspect") or 0, b.get("aspect") or 0):
-        return None
+    if not (a.get("nonrigid") or b.get("nonrigid")):
+        if not _aspects_compatible(a.get("aspect") or 0, b.get("aspect") or 0):
+            return None
     score = 0.0
     for fa, fb in zip(a.get("sig") or (), b.get("sig") or ()):
         if fa and fb and fa not in ("unknown", "any") and fb not in ("unknown", "any"):
@@ -360,7 +504,14 @@ def _compat_score(a, b):
         if abs(ca - cb) > COLOR_LUMA_MAX:
             return None
         score -= abs(ca - cb) / 20.0
-    score -= _hash_dist_safe(a.get("hash"), b.get("hash")) / 10.0
+    ea, eb = _unit_vec(a.get("emb")), _unit_vec(b.get("emb"))
+    if ea is not None and eb is not None:
+        sim = float(np.dot(ea, eb))
+        if sim < EMB_MATCH_MIN:
+            return None
+        score += sim * 50.0
+    else:
+        score -= _hash_dist_safe(a.get("hash"), b.get("hash")) / 10.0
     return score
 
 
@@ -400,9 +551,9 @@ def candidate_line(idx, cand):
     extra = ""
     asp = cand.get("aspect")
     if asp and asp > 0:
-        hint = ("偏细长" if asp < ASPECT_NARROW_MAX
-                else "中等/扁宽" if asp < ASPECT_WIDE_MIN else "扁宽")
-        extra = "；框长宽比≈%.2f（%s）" % (asp, hint)
+        e = _aspect_elongation(asp)
+        hint = "偏细长" if e >= 2.5 else "较方正/扁宽" if e <= 1.6 else "中等"
+        extra = "；外框长短边比≈%.2f（%s，旋转不影响）" % (e, hint)
     return "- 组%d：样本 %d 个；%s%s" % (idx, int(cand.get("count") or 0),
                                          "；".join(bits) or "属性缺失", extra)
 

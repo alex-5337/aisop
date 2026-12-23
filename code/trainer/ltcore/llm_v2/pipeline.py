@@ -63,7 +63,9 @@ from .globalmerge import (
     _merge_strong_duplicate_entries,
 )
 from .recheck import _rebalance_visual_outliers, _refine_confusable_classes
-from .entity import _correct_instance_consistency
+from .entity import _correct_instance_consistency, link_instances
+from .prototype import _prototype_reassign_classes
+from .visemb import load_obs_embeddings
 from .writeback import (
     _build_tracks_and_review,
     _drop_multi_object_boxes,
@@ -128,6 +130,25 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     _load_obs_hashes(valid_obs, project_root, img_cache, w, cancel, on_log, progress)
     if cancel.is_set():
         raise _Cancelled()
+    load_obs_embeddings(valid_obs, project_root, img_cache, on_log=on_log,
+                        progress=progress, cancel=cancel)
+    if cancel.is_set():
+        raise _Cancelled()
+    # 跨帧实例关联只用于多视图聚合与最终一致性校正，不作为 kind/命名特征
+    obs_instances = []
+    if valid_obs:
+        try:
+            obs_instances = link_instances(
+                valid_obs, embed_fn=lambda o: o.get("emb"),
+                project_root=project_root, img_cache=img_cache, on_log=on_log)
+        except Exception as ex:
+            if on_log:
+                on_log("跨帧实例关联跳过：%s" % str(ex)[:120])
+    for ii, members in enumerate(obs_instances):
+        for oid in members:
+            o = obs_by_id.get(oid)
+            if o is not None:
+                o["inst_id"] = ii
 
     # ---------------- 阶段二：按品类分桶 → 桶内候选聚类 → 多图合并 → 解析 ----------------
     buckets = defaultdict(list)
@@ -341,6 +362,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if on_log:
                 on_log("多物体大框过滤：丢弃 %d 个框" % len(dropped_multi))
 
+    proto_reassigned, proto_reviewed = 0, 0
+    if final_entries:
+        try:
+            final_entries, proto_reassigned, proto_reviewed = _prototype_reassign_classes(
+                final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log)
+        except Exception as ex:
+            if on_log:
+                on_log("视觉原型重分配跳过：%s" % str(ex)[:120])
+
     recheck_moved, recheck_reviewed = 0, 0
     recheck_rebalanced = 0
     if auto_add and final_entries:
@@ -363,7 +393,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         try:
             final_entries, entity_reassigned, entity_reviewed = _correct_instance_consistency(
                 final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log,
-                project_root=project_root, img_cache=img_cache)
+                project_root=project_root, img_cache=img_cache,
+                embed_fn=lambda o: o.get("emb"), instances=obs_instances)
         except Exception as ex:
             if on_log:
                 on_log("跨帧实例一致性校正跳过：%s" % str(ex)[:120])
@@ -508,6 +539,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
         "mixed_reviewed": mixed_reviewed,
+        "proto_reassigned": proto_reassigned,
+        "proto_reviewed": proto_reviewed,
         "recheck_reassigned": recheck_moved,
         "recheck_reviewed": recheck_reviewed,
         "recheck_rebalanced": recheck_rebalanced,

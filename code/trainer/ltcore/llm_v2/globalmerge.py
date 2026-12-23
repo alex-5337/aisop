@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+import numpy as np
 from PIL import Image
 
 from ..config import ONTOLOGY_FIELDS, is_invalid_kind, is_valid_new_kind
@@ -11,6 +12,7 @@ from .prompts import build_class_merge_prompt
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import _definition_of, normalize_kind
 from .kindmerge import (
+    EMB_MATCH_MIN,
     parse_kind_classes,
     summarize_meta,
     _material_cat,
@@ -20,6 +22,8 @@ from .kindmerge import (
     _box_aspect,
     _aspect_bin_value,
     _aspects_compatible,
+    _mean_emb,
+    is_nonrigid_form,
 )
 from ._shared import (
     _append_unique,
@@ -145,23 +149,31 @@ def _class_summary(entry, obs_by_id):
         "mat": _material_cat(meta),
         "shape": _primary_shape(meta.get("form", "")),
         "fg": _func_group(meta),
+        "emb": _mean_emb(members),
+        "nonrigid": is_nonrigid_form(entry.get("name"), entry.get("desc"),
+                                     meta.get("form"), meta.get("structure"),
+                                     meta.get("material")),
     }
 
 
 def _class_essence_conflict(entries, obs_by_id):
-    """归并前硬校验：来源类之间本质形态/长宽比/单根多股冲突则禁止合并。"""
+    """归并前硬校验：来源类之间本质形态/长短边比/单根多股冲突则禁止合并。
+
+    非刚性/不规则类（揉皱纸、软包装等）取消形态与长宽比硬门控，只保留单根/多股冲突。
+    """
     shapes = set()
     aspect_bins = set()
     singles, bundles = 0, 0
     for e in entries:
         cs = _class_summary(e, obs_by_id)
+        nonrigid = bool(cs.get("nonrigid"))
         s = cs.get("shape") or "unknown"
-        if s != "unknown":
+        if s != "unknown" and not nonrigid:
             shapes.add(s)
         box = cs.get("box") if cs else None
         if not (box and any(float(v) > 0 for v in box[2:4])):
             box = e.get("box")
-        if box and any(float(v) > 0 for v in box[2:4]):
+        if not nonrigid and box and any(float(v) > 0 for v in box[2:4]):
             aspect_bins.add(_aspect_bin_value(_box_aspect(box)))
         text = " ".join([
             str(e.get("name") or ""), str(e.get("desc") or ""),
@@ -196,15 +208,22 @@ def _global_merge_groups(entries, obs_by_id):
             sj = sums[j]
             hd = _hash_dist_safe(si["hash"], sj["hash"])
             iv = _iou(si["box"], sj["box"])
-            if not _aspects_compatible(_box_aspect(si["box"]),
-                                       _box_aspect(sj["box"])):
-                continue
+            if not (si.get("nonrigid") or sj.get("nonrigid")):
+                if not _aspects_compatible(_box_aspect(si["box"]),
+                                           _box_aspect(sj["box"])):
+                    continue
             shape_ok = (si["shape"] == "unknown" or sj["shape"] == "unknown"
-                        or si["shape"] == sj["shape"])
+                        or si["shape"] == sj["shape"]
+                        or si.get("nonrigid") or sj.get("nonrigid"))
             same_attr = (si["mat"] != "unknown" and si["mat"] == sj["mat"]
                          and si["fg"] != "unknown" and si["fg"] == sj["fg"]
                          and shape_ok)
-            if hd <= GLOBAL_IMG_DIST or iv >= GLOBAL_BOX_IOU or same_attr:
+            emb_sim = None
+            ea, eb = si.get("emb"), sj.get("emb")
+            if ea is not None and eb is not None:
+                emb_sim = float(np.dot(ea, eb))
+            emb_ok = emb_sim is not None and emb_sim >= EMB_MATCH_MIN
+            if hd <= GLOBAL_IMG_DIST or iv >= GLOBAL_BOX_IOU or same_attr or emb_ok:
                 score = 0.0
                 if hd <= GLOBAL_IMG_DIST:
                     score += float(GLOBAL_IMG_DIST - hd)
@@ -212,6 +231,8 @@ def _global_merge_groups(entries, obs_by_id):
                     score += iv * 30.0
                 if same_attr:
                     score += 12.0
+                if emb_ok:
+                    score += emb_sim * 20.0
                 edges.append((score, i, j))
     edges.sort(key=lambda x: -x[0])
     parent = list(range(n))

@@ -12,7 +12,14 @@ from PIL import Image
 from .prompts import build_recheck_box_prompt
 from .geometry import _run_pool
 from .imaging import _obs_crop_im, _prep_llm_crop
-from .kindmerge import _material_cat, _func_group, _box_aspect, _aspects_compatible
+from .kindmerge import (
+    _material_cat,
+    _func_group,
+    _box_aspect,
+    _aspect_elongation,
+    _aspects_compatible,
+    is_nonrigid_form,
+)
 from ._shared import (
     _class_name_key,
     _entry_samples,
@@ -83,6 +90,12 @@ def _parse_box_assignments(obj, n):
             if 1 <= idx <= n and cls:
                 out[idx] = cls
     return out
+
+
+def _entry_nonrigid(entry):
+    m = entry.get("meta") or {}
+    return is_nonrigid_form(entry.get("name"), entry.get("desc"), m.get("form"),
+                            m.get("structure"), m.get("material"))
 
 
 def _entry_material_cat(entry, obs_by_id):
@@ -235,8 +248,8 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
                 imgs.append(_prep_llm_crop(im) if im is not None
                             else Image.new("RGB", (64, 64), (128, 128, 128)))
                 asp = _box_aspect(o.get("box") or [0, 0, 1, 1])
-                test_lines.append("- 待判定 %d：原类别=%s；框长宽比=%.2f；样例图=%s" % (
-                    k, old_name, asp, _image_range_label(cur, 1)))
+                test_lines.append("- 待判定 %d：原类别=%s；外框长短边比=%.2f；样例图=%s" % (
+                    k, old_name, _aspect_elongation(asp), _image_range_label(cur, 1)))
                 cur += 1
             prompt = build_recheck_box_prompt(class_lines, test_lines, len(batch))
             try:
@@ -270,12 +283,16 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
                     failed += 1
                     continue
                 if te["name"] != old_name:
-                    # 形态/亮度硬校验：长条与扁平、深色与亮色差异过大时即使模型判错也不允许改类，
-                    # 避免复判阶段把整类箱子换乱。
+                    # 形态/亮度硬校验：长短边比按旋转不变口径比较；非刚性/不规则类
+                    # （如异形纸包揉皱/旋转后轮廓变化）取消长宽比门控，避免正确改类被拦下。
                     ga = class_geom.get(te["name"]) or (None, None)
                     oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
                     oc = o.get("cluma")
-                    if ga[0] is not None and not _aspects_compatible(
+                    old_e = name_map.get(old_name) or name_map.get(
+                        "__canon__" + _class_name_key(old_name))
+                    skip_aspect = _entry_nonrigid(te) or (
+                        old_e is not None and _entry_nonrigid(old_e))
+                    if ga[0] is not None and not skip_aspect and not _aspects_compatible(
                             oa, ga[0], RECHECK_ASPECT_RATIO_MAX):
                         failed += 1
                         continue
@@ -304,9 +321,9 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
 
 
 def _rebalance_visual_outliers(entries, obs_by_id, on_log=None):
-    """易混类视觉一致性校正：按各类中心亮度+长宽比原型，把明显离群的框归回更接近的类。
+    """易混类视觉一致性校正：按各类中心亮度+旋转不变长短边比原型，把明显离群的框归回更接近的类。
 
-    只处理差距悬殊的明显离群框，避免大模型偶发误分组残留。
+    只处理差距悬殊的明显离群框；非刚性/不规则类忽略长短边比，避免旋转/揉皱造成误移。
     """
     groups = _confusable_groups(entries, obs_by_id)
     if not groups:
@@ -314,10 +331,13 @@ def _rebalance_visual_outliers(entries, obs_by_id, on_log=None):
     total_moved = 0
     for group in groups:
         proto = {}
+        nonrigid_map = {}
         for e in group:
+            nonrigid_map[e["name"]] = _entry_nonrigid(e)
             ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
             cs = sorted(float(m["cluma"]) for m in ms if m.get("cluma") is not None)
-            aps = sorted(_box_aspect(m.get("box") or [0, 0, 1, 1]) for m in ms)
+            aps = sorted(_aspect_elongation(_box_aspect(m.get("box") or [0, 0, 1, 1]))
+                         for m in ms)
             if cs and aps:
                 proto[e["name"]] = (cs[len(cs) // 2], aps[len(aps) // 2])
         if len(proto) < 2:
@@ -333,10 +353,16 @@ def _rebalance_visual_outliers(entries, obs_by_id, on_log=None):
                 if o is None or o.get("cluma") is None:
                     continue
                 cl = float(o["cluma"])
-                la = math.log(max(_box_aspect(o.get("box") or [0, 0, 1, 1]), 1e-6))
-                ds = {n: abs(cl - proto[n][0]) / REBALANCE_LUMA_SCALE
-                      + abs(la - math.log(max(proto[n][1], 1e-6))) / REBALANCE_ASPECT_SCALE
-                      for n in names}
+                le = math.log(max(_aspect_elongation(
+                    _box_aspect(o.get("box") or [0, 0, 1, 1])), 1e-6))
+                ds = {}
+                for n in names:
+                    luma_part = abs(cl - proto[n][0]) / REBALANCE_LUMA_SCALE
+                    if nonrigid_map.get(cur) or nonrigid_map.get(n):
+                        asp_part = 0.0
+                    else:
+                        asp_part = abs(le - math.log(max(proto[n][1], 1e-6))) / REBALANCE_ASPECT_SCALE
+                    ds[n] = luma_part + asp_part
                 others = sorted((n for n in names if n != cur), key=lambda n: ds[n])
                 if not others:
                     continue
