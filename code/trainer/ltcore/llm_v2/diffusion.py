@@ -18,6 +18,7 @@ from .globalmerge import _merge_entries
 from .kindmerge import (
     _aspects_compatible,
     _box_aspect,
+    _func_group,
     _obs_emb,
     _primary_shape,
     is_nonrigid_form,
@@ -89,9 +90,16 @@ def _entries_compatible(a, b):
     sb = any(w in tb for w in _SINGLE_WORDS) and not any(w in tb for w in _BUNDLE_WORDS)
     if (ba and sb) or (sa and bb):
         return False
+    # 接头是结构部件差异：一侧带接头另一侧不带（无论单根/成束/未注明）都不得合并
     ka = any(w in ta for w in _CONNECTOR_WORDS)
     kb = any(w in tb for w in _CONNECTOR_WORDS)
-    if ka != kb and (sa or sb or "无接头" in ta or "无接头" in tb):
+    if ka != kb:
+        return False
+    fa = _func_group({"function": a.get("function"), "structure": a.get("structure"),
+                      "form": a.get("form")})
+    fb = _func_group({"function": b.get("function"), "structure": b.get("structure"),
+                      "form": b.get("form")})
+    if fa != "unknown" and fb != "unknown" and fa != fb:
         return False
     return True
 

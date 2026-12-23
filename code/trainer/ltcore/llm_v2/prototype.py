@@ -17,8 +17,8 @@ from .recheck import _apply_member_changes
 
 PROTO_MIN_MEMBERS = 2       # 建类原型所需的最少带外观特征成员框数
 PROTO_ROUNDS = 2            # 改类后重算原型的最大迭代轮数
-PROTO_MATCH_SIM = 0.82      # 高置信改类的最低余弦相似度
-PROTO_MATCH_MARGIN = 0.06   # 最佳与次佳类原型的最小差距
+PROTO_MATCH_SIM = 0.85      # 高置信改类的最低余弦相似度（收紧，避免原型污染连锁改错）
+PROTO_MATCH_MARGIN = 0.10   # 最佳与次佳类原型的最小差距（收紧）
 PROTO_FLAG_SIM = 0.78       # 归属不明转复核的最低最佳相似度
 PROTO_FLAG_DELTA = 0.10     # 与当前类原型至少相差该值才转复核
 PROTO_OUTLIER_SIM = 0.50    # 与所属类原型相似度低于该值视为外观离群

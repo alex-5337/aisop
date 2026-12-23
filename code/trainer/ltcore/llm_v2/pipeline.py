@@ -13,8 +13,12 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 from pathlib import Path
+
+import numpy as np
 
 from ..config import (
     MAX_WORKERS,
@@ -24,7 +28,12 @@ from ..config import (
     is_valid_new_kind,
     normalize_track_cfg,
 )
-from .prompts import build_detect_prompt, build_miss_prompt
+from .prompts import (
+    build_detect_prompt,
+    build_miss_prompt,
+    KIND_MERGE_PROMPT,
+    CLASS_MERGE_PROMPT,
+)
 from .geometry import _safe_rel, _run_pool
 from .dictionary import (
     _definition_of,
@@ -32,7 +41,12 @@ from .dictionary import (
     normalize_kind,
     build_hierarchy,
 )
-from .kindmerge import summarize_meta
+from .kindmerge import (
+    MAX_KIND_CANDIDATES,
+    build_candidates,
+    reduce_candidates,
+    summarize_meta,
+)
 from ._shared import (
     MAX_MERGE_IMAGES,
     _append_unique,
@@ -77,6 +91,35 @@ from .writeback import (
 MIN_CLASS_BOXES = 8
 MIN_CLASS_FRAMES = 5
 GLOBAL_SAMPLES_PER_CLASS = 3
+
+
+def _obs_sig_part(o):
+    """观测框的确定性签名片段：属性 + 框 + 感知哈希 + 实例归属（外观向量由方向数决定，单独入签）。"""
+    h = o.get("hash")
+    if h is not None:
+        try:
+            h = int.from_bytes(np.packbits(np.asarray(h, dtype=bool)).tobytes(), "big")
+        except Exception:
+            h = str(h)
+    return [o.get("id"), o.get("meta"),
+            [round(float(v), 4) for v in (o.get("box") or [])], h, o.get("inst_id")]
+
+
+def _kind_merge_sig(kind, bucket, ref_names, auto_add, cfg, rotations):
+    payload = {"kind": kind, "auto_add": bool(auto_add), "ref": list(ref_names),
+               "model": cfg.get("model"), "rot": int(rotations),
+               "prompt": KIND_MERGE_PROMPT,
+               "obs": [_obs_sig_part(o) for o in bucket]}
+    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                  default=str).encode("utf-8")).hexdigest()
+
+
+def _global_merge_sig(group_entries, cfg):
+    payload = {"model": cfg.get("model"), "prompt": CLASS_MERGE_PROMPT,
+               "classes": [[e.get("name"), sorted(e.get("members") or [])]
+                           for e in group_entries]}
+    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                  default=str).encode("utf-8")).hexdigest()
 
 
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
@@ -132,10 +175,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     _load_obs_hashes(valid_obs, project_root, img_cache, w, cancel, on_log, progress)
     if cancel.is_set():
         raise _Cancelled()
+    emb_rotations = normalize_track_cfg(cfg.get("track_cfg"))["emb_rotations"]
     load_obs_embeddings(valid_obs, project_root, img_cache, on_log=on_log,
                         progress=progress, cancel=cancel,
-                        rotations=normalize_track_cfg(cfg.get("track_cfg"))["emb_rotations"],
-                        workers=w)
+                        rotations=emb_rotations, workers=w)
     if cancel.is_set():
         raise _Cancelled()
     # 跨帧实例关联只用于多视图聚合与最终一致性校正，不作为 kind/命名特征
@@ -165,17 +208,54 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         on_log("按品类分桶：%d 个品类，开始桶内候选聚类与多图合并…" % len(buckets))
 
     kind_results = {}
+    kind_cache_hits = []
     if buckets:
         def _kind_job(kind):
-            return kind_bucket_job(
-                kind, buckets[kind], cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
+            bucket = buckets[kind]
+            if auto_add:
+                ref_names = [n for n in existing_names
+                             if normalize_kind((existing_meta.get(n) or {}).get("kind", ""),
+                                               n, kind_list) == kind]
+            else:
+                ref_names = list(existing_names)
+            sig = _kind_merge_sig(kind, bucket, ref_names, auto_add, cfg, emb_rotations)
+            if cache is not None and pid:
+                try:
+                    hit = cache.inv_cache_get(pid, "v2kind:" + kind, sig)
+                except Exception:
+                    hit = None
+                if (hit is not None and isinstance(hit[2], dict)
+                        and isinstance(hit[2].get("parsed"), list)):
+                    try:
+                        cands = build_candidates(bucket)
+                        cands = reduce_candidates(cands, obs_by_id, max_n=MAX_KIND_CANDIDATES)
+                        mixed = {int(k): v for k, v in (hit[2].get("mixed") or {}).items()}
+                        kind_cache_hits.append(kind)
+                        return {"cands": cands, "parsed": hit[2]["parsed"], "mixed": mixed,
+                                "error": "", "retry_mode": "cache", "cand_error": ""}
+                    except Exception:
+                        pass
+            r = kind_bucket_job(
+                kind, bucket, cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
                 img_cache=img_cache, project_root=project_root,
                 existing_names=existing_names, existing_desc=existing_desc,
                 existing_meta=existing_meta, auto_add=auto_add, kind_list=kind_list)
+            if (cache is not None and pid and isinstance(r, dict)
+                    and not r.get("error") and r.get("parsed")):
+                try:
+                    cache.inv_cache_put(pid, "v2kind:" + kind, sig, [], {},
+                                        {"parsed": r["parsed"],
+                                         "mixed": {str(k): v for k, v in (r.get("mixed") or {}).items()}})
+                except Exception:
+                    pass
+            return r
         kind_results = _run_pool(list(buckets.keys()), _kind_job, w, cancel,
                                  progress, on_log, 5, "按品类合并")
         if cancel.is_set():
             raise _Cancelled()
+        if on_log and kind_cache_hits:
+            on_log("按品类合并复用缓存：%d/%d 个品类（输入未变，不再重问大模型）"
+                   % (len(kind_cache_hits), len(buckets)))
 
     used_names = set()
     all_entries = []

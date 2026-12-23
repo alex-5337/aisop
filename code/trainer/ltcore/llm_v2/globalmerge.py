@@ -109,6 +109,10 @@ def _merge_strong_duplicate_entries(entries, obs_by_id, on_log=None):
                 if (sa["mat"] != "unknown" and sb["mat"] != "unknown"
                         and sa["mat"] != sb["mat"]):
                     continue
+                # 本质冲突否决：功能/形态/单根成束不同的两类即使框重合、图片相近也不得吞并
+                # （如线缆搭在主机上导致中位框重合，旧逻辑会把线缆并进主机）
+                if _class_essence_conflict([a, b], obs_by_id):
+                    continue
                 if not _aspects_compatible(_box_aspect(sa["box"]),
                                            _box_aspect(sb["box"])):
                     continue
@@ -163,6 +167,7 @@ def _class_essence_conflict(entries, obs_by_id):
     """
     shapes = set()
     aspect_bins = set()
+    fgs = set()
     singles, bundles = 0, 0
     for e in entries:
         cs = _class_summary(e, obs_by_id)
@@ -170,6 +175,9 @@ def _class_essence_conflict(entries, obs_by_id):
         s = cs.get("shape") or "unknown"
         if s != "unknown" and not nonrigid:
             shapes.add(s)
+        fg = cs.get("fg") or "unknown"
+        if fg != "unknown":
+            fgs.add(fg)
         box = cs.get("box") if cs else None
         if not (box and any(float(v) > 0 for v in box[2:4])):
             box = e.get("box")
@@ -189,6 +197,8 @@ def _class_essence_conflict(entries, obs_by_id):
     if len(shapes) >= 2:
         return True
     if len(aspect_bins) >= 2:
+        return True
+    if len(fgs) >= 2:
         return True
     if singles and bundles:
         return True
