@@ -1,15 +1,15 @@
 """品类内合并：图片特征提取、样例图配额、混入样例拆分与桶内候选定类。"""
 from __future__ import annotations
 
-import re
-
 from ..config import ONTOLOGY_FIELDS
 from ..llm import _ahash, _crop_sharpness
 from .geometry import _run_pool
 from .imaging import _obs_crop_im
 from .dictionary import _definition_of
-from .kindmerge import _material_cat, _primary_shape, _hash_dist_safe, summarize_meta
-from ._shared import MAX_MERGE_IMAGES, _match_class_name
+from .kindmerge import _hash_dist_safe, summarize_meta
+from .classnorm import (essence_conflict, match_bucket_entry, match_existing_name,
+                        suggest_existing_names)
+from ._shared import MAX_MERGE_IMAGES, _append_unique, _match_class_name
 
 KIND_SAMPLES_PER_GROUP = 3
 
@@ -55,74 +55,6 @@ def _load_obs_hashes(obs_list, project_root, img_cache, w, cancel, on_log, progr
             o["cluma"] = r[2] if len(r) >= 3 else None
         else:
             o["hash"], o["sharp"], o["cluma"] = None, 0.0, None
-
-
-_SHAPE_CN = {"strip": "长条", "flat": "扁平", "block": "块状", "crumple": "团状",
-             "curved": "弧形", "ring": "环形", "bag": "袋状"}
-_MAT_CN = {"纸": "纸质", "塑料": "塑料", "金属": "金属", "泡沫": "泡沫",
-           "玻璃": "玻璃", "布": "布质"}
-
-
-def _fallback_class_name(cand, kind, used_names):
-    sig = cand.get("sig") or ("unknown", "unknown", "unknown")
-    mat, shape = sig[0], sig[1]
-    parts = []
-    if mat in _MAT_CN:
-        parts.append(_MAT_CN[mat])
-    if shape in _SHAPE_CN:
-        parts.append(_SHAPE_CN[shape])
-    parts.append(str(kind))
-    name = "".join(parts)
-    if len(name) < 2:
-        name = "通用" + str(kind)
-    if len(name) > 10:
-        name = name[:10]
-    base = name
-    i = 2
-    while name in used_names:
-        suf = str(i)
-        name = base[:10 - len(suf)] + suf
-        i += 1
-    return name
-
-
-def _bg(text):
-    s = re.sub(r"\W+", "", str(text or ""))
-    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else set()
-
-
-def _cand_class_score(cand, ent):
-    sig = cand.get("sig") or ("unknown", "unknown", "unknown")
-    meta = ent.get("meta") or {}
-    score = 0.0
-    if sig[0] != "unknown" and _material_cat(meta) == sig[0]:
-        score += 3.0
-    if sig[1] != "unknown" and _primary_shape(meta.get("form", "")) == sig[1]:
-        score += 3.0
-    cand_text = " ".join(v for vals in (cand.get("meta_summary") or {}).values() for v in vals)
-    cl_text = " ".join([ent.get("name", ""), ent.get("desc", "")]
-                       + [str(v) for v in meta.values()])
-    a, b = _bg(cand_text), _bg(cl_text)
-    if a and b:
-        score += 5.0 * len(a & b) / float(len(a | b))
-    return score
-
-
-def _closest_existing_name(cand, existing_names, existing_meta):
-    if not existing_names:
-        return ""
-    if len(existing_names) == 1:
-        return existing_names[0]
-    cand_text = " ".join(v for vals in (cand.get("meta_summary") or {}).values() for v in vals)
-    a = _bg(cand_text) | set((cand.get("sig") or ()))
-    best, best_score = existing_names[0], -1.0
-    for n in existing_names:
-        mt = (existing_meta or {}).get(n) or {}
-        b = _bg(n) | _bg(" ".join(str(v) for v in mt.values()))
-        score = len(a & b) / float(len(a | b)) if a and b else 0.0
-        if score > best_score:
-            best_score, best = score, n
-    return best
 
 
 def _allocate_sample_limits(cands, total=MAX_MERGE_IMAGES, max_each=KIND_SAMPLES_PER_GROUP):
@@ -183,6 +115,63 @@ def _split_mixed_candidate(cand, flag, obs_by_id):
     return keep_ids, removed
 
 
+def _review_unmatched_candidates(cands, idxs, obs_by_id, auto_add, existing_names,
+                                 existing_meta, existing_desc):
+    """未归类候选组：不建兜底类、不强行并类，逐框写入复核原因（通用机制）。"""
+    for idx in idxs:
+        cand = cands[idx]
+        if auto_add:
+            reason = "候选组未获模型归类，未自动建类，待人工确认"
+        else:
+            sugs = suggest_existing_names(cand, existing_names, existing_meta, existing_desc)
+            reason = ("闭集未匹配已有类别（最相近：%s），未自动归类，待人工确认"
+                      % "、".join(sugs)) if sugs else \
+                "闭集未匹配已有类别，未自动归类，待人工确认"
+        for oid in cand.get("members") or []:
+            o = obs_by_id.get(oid)
+            if o is not None:
+                o.setdefault("review", []).append(reason)
+
+
+def _reuse_existing_names(entries, existing_names, existing_desc, existing_meta):
+    """自动新增模式：新类与既有词典证据充分一致时复用既有规范名，同名条目合并。"""
+    ex = set(str(x) for x in (existing_names or []))
+    by_name = {}
+    out = []
+    for ent in entries:
+        name = ent["name"]
+        if name not in ex:
+            matched = match_existing_name(name, ent.get("meta") or {}, ent.get("desc") or "",
+                                          existing_names, existing_meta, existing_desc)
+            if matched:
+                _append_unique(ent.setdefault("aliases", []), [name])
+                ent["name"] = matched
+                for k, v in ((existing_meta or {}).get(matched) or {}).items():
+                    if v and not (ent.get("meta") or {}).get(k):
+                        ent.setdefault("meta", {})[k] = v
+                if not ent.get("desc"):
+                    ent["desc"] = (existing_desc or {}).get(matched, "") or ""
+                name = matched
+        target = by_name.get(name)
+        if target is not None:
+            target["members"] = sorted(set(target.get("members") or [])
+                                       | set(ent.get("members") or []))
+            target["cand_idxs"] = set(target.get("cand_idxs") or set()) | set(
+                ent.get("cand_idxs") or set())
+            target["cand_members"] = list(target.get("cand_members") or []) + list(
+                ent.get("cand_members") or [])
+            _append_unique(target.setdefault("aliases", []), ent.get("aliases") or [])
+            if not target.get("desc") and ent.get("desc"):
+                target["desc"] = ent["desc"]
+            for k, v in (ent.get("meta") or {}).items():
+                if v and not (target.get("meta") or {}).get(k):
+                    target.setdefault("meta", {})[k] = v
+            continue
+        by_name[name] = ent
+        out.append(ent)
+    entries[:] = out
+
+
 def _finalize_kind_classes(kind, cands, parsed, obs_by_id, existing_names,
                            existing_desc, existing_meta, auto_add, used_names):
     n = len(cands)
@@ -208,13 +197,12 @@ def _finalize_kind_classes(kind, cands, parsed, obs_by_id, existing_names,
         exm = dict((existing_meta or {}).get(name) or {})
         return _new_entry(name, (existing_desc or {}).get(name) or "", exm)
 
-    def _fallback_entry(idx):
-        cand = cands[idx]
-        name = _fallback_class_name(cand, kind, used_names)
-        ent = _new_entry(name, "", {}, fallback=True)
-        ent["cand_idxs"].add(idx)
-        assign[idx] = ent
-        return ent
+    def _closed_candidate_ok(idx, name, ent):
+        """闭集：候选组与目标既有类本质属性（材质/形态大类）冲突时不硬归。"""
+        em = dict((existing_meta or {}).get(name) or {})
+        if not em:
+            em = dict(ent.get("meta") or {})
+        return not essence_conflict(cands[idx].get("sig"), em)
 
     for cl in parsed:
         name = _match_class_name(cl.get("name"), kind, auto_add, existing_names)
@@ -246,48 +234,30 @@ def _finalize_kind_classes(kind, cands, parsed, obs_by_id, existing_names,
         for gi in cl.get("groups") or []:
             idx = gi - 1
             if 0 <= idx < n and assign[idx] is None:
+                if not auto_add and not _closed_candidate_ok(idx, name, ent):
+                    continue
                 assign[idx] = ent
                 ent["cand_idxs"].add(idx)
 
     # 没有任何候选组的类别删掉，避免空类抢走未分组候选
     entries = [e for e in entries if e["cand_idxs"]]
     by_name = {e["name"]: e for e in entries}
-    # 未分组候选：闭集模式归到最相近已有类；自动新增模式按属性签名分组回退，
-    # 绝不把所有未归类候选塌缩进第一个 fallback 类，也不强行并入属性不兼容的已有类。
-    if not auto_add and existing_names:
-        for idx in range(n):
-            if assign[idx] is not None:
-                continue
-            name = _closest_existing_name(cands[idx], existing_names, existing_meta)
-            ent = _existing_entry(name)
-            ent["cand_idxs"].add(idx)
-            assign[idx] = ent
-    else:
-        sig_groups = {}
-        for idx in range(n):
-            if assign[idx] is not None:
-                continue
-            sig = tuple(cands[idx].get("sig") or ("unknown", "unknown", "unknown"))
-            sig_groups.setdefault(sig, []).append(idx)
-        for sig, idxs in sig_groups.items():
-            ent = None
-            cand0 = cands[idxs[0]]
-            sig_mat = sig[0] if len(sig) > 0 else "unknown"
-            sig_shape = sig[1] if len(sig) > 1 else "unknown"
-            for e in entries:
-                meta = e.get("meta") or {}
-                mat_ok = (sig_mat == "unknown" or _material_cat(meta) == sig_mat)
-                shape_ok = (sig_shape == "unknown"
-                            or _primary_shape(meta.get("form", "")) == sig_shape)
-                if mat_ok and shape_ok and _cand_class_score(cand0, e) >= 6.0:
-                    ent = e
-                    break
-            if ent is None:
-                ent = _new_entry(_fallback_class_name(cand0, kind, used_names),
-                                 "", {}, fallback=True)
-            for idx in idxs:
-                assign[idx] = ent
-                ent["cand_idxs"].add(idx)
+    # 未归类候选：闭集不强行并入最相近类；自动新增只允许并入同桶本质一致的已建类别，
+    # 不新建属性兜底类；剩余候选逐框写入复核原因（含最相近类建议），由人工确认。
+    unmatched = [idx for idx in range(n) if assign[idx] is None]
+    if auto_add and unmatched:
+        still = []
+        for idx in unmatched:
+            target = match_bucket_entry(cands[idx], entries)
+            if target is not None:
+                assign[idx] = target
+                target["cand_idxs"].add(idx)
+            else:
+                still.append(idx)
+        unmatched = still
+    if unmatched:
+        _review_unmatched_candidates(cands, unmatched, obs_by_id, auto_add,
+                                     existing_names, existing_meta, existing_desc)
 
     for ent in entries:
         idxs = sorted(ent["cand_idxs"])
@@ -312,4 +282,6 @@ def _finalize_kind_classes(kind, cands, parsed, obs_by_id, existing_names,
         ent["meta"] = meta
         if not ent["desc"]:
             ent["desc"] = _definition_of("", meta)
+    if auto_add and existing_names:
+        _reuse_existing_names(entries, existing_names, existing_desc, existing_meta)
     return [e for e in entries if e.get("members")]

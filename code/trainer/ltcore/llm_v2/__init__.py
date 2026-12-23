@@ -99,26 +99,36 @@ def _is_content_audit_error(err):
     return "data_inspection_failed" in s or "inappropriate content" in s
 
 
-def _ask_json(cfg, prompt, images, timeout=120, temperature=None):
-    """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮）。"""
+def _degrade_msgs(prompt, images, level):
+    """按审核重试级别组装多图消息：逐级缩小分辨率，末次转灰度；文本与图片数不变。"""
+    max_side = 1280 if level <= 0 else (768 if level == 1 else 512)
+    grayscale = level >= 2
     content = []
     for im in images:
-        url, _ = image_data_url(im, max_side=1280)
+        src = im.convert("L").convert("RGB") if grayscale else im
+        url, _ = image_data_url(src, max_side=max_side)
         content.append({"type": "image_url", "image_url": {"url": url}})
     content.append({"type": "text", "text": prompt})
-    msgs = [{"role": "system", "content": V2_SYSTEM},
+    return [{"role": "system", "content": V2_SYSTEM},
             {"role": "user", "content": content}]
+
+
+def _ask_json(cfg, prompt, images, timeout=120, temperature=None):
+    """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮，审核重试逐级降级图片）。"""
     last_err = None
     parse_attempts = 0
     audit_retries = 0
+    extra = []
+    msgs = _degrade_msgs(prompt, images, 0)
     while parse_attempts < 3:
         try:
             text = llm_chat(cfg, msgs, timeout=timeout, temperature=temperature)
         except Exception as e:
-            # 云服务图片内容审核偶发误判：等待后原样再次提交，不能一次 400 就当失败。
+            # 云服务图片内容审核偶发误判：重试并逐级降级图片（缩小 → 灰度），避免一次 400 就失败。
             if _is_content_audit_error(e) and audit_retries < 2:
                 audit_retries += 1
                 time.sleep(1.5 * audit_retries)
+                msgs = _degrade_msgs(prompt, images, audit_retries) + extra
                 continue
             if _is_content_audit_error(e):
                 raise RuntimeError("内容审核连续拒绝（已重试 %d 次）：%s"
@@ -131,11 +141,12 @@ def _ask_json(cfg, prompt, images, timeout=120, temperature=None):
             parse_attempts += 1
             if parse_attempts >= 3:
                 break
-            msgs = msgs + [
+            extra = extra + [
                 {"role": "assistant", "content": str(text)[:4000]},
                 {"role": "user", "content": "上一条回复不是合法 JSON（%s）。请完整重发同一问题的答案，"
                                             "只输出合法 JSON，不要 Markdown、不要解释。" % str(e)[:120]},
             ]
+            msgs = _degrade_msgs(prompt, images, audit_retries) + extra
     raise last_err
 
 

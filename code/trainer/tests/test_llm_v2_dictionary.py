@@ -108,6 +108,25 @@ class TestAskJsonRetry(unittest.TestCase):
         self.assertEqual(out, {"ok": True})
         self.assertEqual(calls[0], calls[1])
 
+    def test_content_audit_retry_degrades_images(self):
+        calls = []
+        err = RuntimeError('HTTP 400 {"error":{"code":"data_inspection_failed"}}')
+        def chat(cfg, msgs, timeout=120, temperature=None):
+            calls.append(msgs)
+            if len(calls) < 3:
+                raise err
+            return '{"ok": true}'
+        img = Image.new("RGB", (1600, 1600), (200, 120, 100))
+        with mock.patch.object(llm_v2, "llm_chat", side_effect=chat), \
+                mock.patch.object(llm_v2.time, "sleep", return_value=None):
+            out = llm_v2._ask_json({"model": "fake"}, "x", [img])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(calls), 3)
+        urls = [m[1]["content"][0]["image_url"]["url"] for m in calls]
+        self.assertNotEqual(urls[0], urls[1])  # 第一次重试：缩小分辨率
+        self.assertNotEqual(urls[1], urls[2])  # 第二次重试：再缩小并转灰度
+        self.assertEqual(calls[2][1]["content"][-1]["text"], "x")
+
     def test_content_audit_gives_up_after_retries(self):
         err = RuntimeError('HTTP 400 {"error":{"code":"data_inspection_failed"}}')
         with mock.patch.object(llm_v2, "llm_chat", side_effect=err) as chat, \

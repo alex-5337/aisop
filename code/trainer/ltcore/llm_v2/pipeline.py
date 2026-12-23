@@ -512,9 +512,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 on_log("品类「%s」候选聚类失败，按整桶回退：%s" % (kind, r["cand_error"]))
             if not parsed and r.get("error"):
                 if on_log:
-                    on_log("品类「%s」合并调用失败，按属性组回退：%s" % (kind, r["error"]))
+                    on_log("品类「%s」合并调用失败，未归类候选转复核：%s" % (kind, r["error"]))
             elif not parsed and on_log:
-                on_log("品类「%s」返回空结果，按属性组回退" % kind)
+                on_log("品类「%s」返回空结果，未归类候选转复核" % kind)
             mixed = r.get("mixed") or {}
             if mixed:
                 for gi, flag in mixed.items():
@@ -541,8 +541,6 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         entries = _finalize_kind_classes(
             kind, cands, parsed, obs_by_id, existing_names, existing_desc,
             existing_meta, auto_add, used_names)
-        if on_log and any(e.get("fallback") for e in entries):
-            on_log("品类「%s」部分候选组未获模型归类，已按属性组命名" % kind)
         all_entries.extend(entries)
 
     # ---------------- 阶段三：归并回写与复核 ----------------

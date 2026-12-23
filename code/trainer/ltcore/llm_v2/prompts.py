@@ -236,8 +236,10 @@ KIND_MERGE_PROMPT = (
     "以及揉皱牛皮纸袋是不同类别，严禁仅凭同为棕色牛皮纸、都有胶带而互相混入；必须逐张看样例图轮廓并参考框长宽比判定。"
     "线缆品类内：多股缠绕的线束、无接头单根细线、带插头/接头或标签短线的线缆（扁平排线/带插头短线等）"
     "结构与形态明显不同，必须分别建类，不得合并成一个笼统的「线缆」类。\n"
-    "2. 每个候选组主体必须且只能归入一个类别（groups 列出组编号）；每个类别至少包含一个组；"
-    "不要输出没有分到组的类别。\n"
+    "2. 每个候选组主体必须归入一个类别（groups 列出组编号）；每个类别至少包含一个组；"
+    "不要输出没有分到组的类别。仅当某组样例完全无法判断，或材质等本质属性与所有可归类别"
+    "明显不符时，不要强行归类：把组编号写入 unmatched（系统转人工复核）；"
+    "仅朝向、角度、长宽比例、遮挡不同仍属同一类别，不要放入 unmatched。\n"
     "3. 若某组样例图中明显混入不属于该组主体的其他物体（例如白色支架的组里出现深色塑料件、"
     "或纸包里出现其他物件），不要因此把整个组命名成混合类：主体仍按 groups 归类，"
     "并把异常样例写入 mixed_groups（group=组编号，outliers=该组样例图内的 1-based 序号，reason 简述）。"
@@ -254,7 +256,8 @@ KIND_MERGE_PROMPT = (
     "只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"desc\":\"...\","
     "\"meta\":{\"kind\":\"{kind}\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
     "\"groups\":[1,2],\"aliases\":[\"别名\"]}],"
-    "\"mixed_groups\":[{\"group\":1,\"outliers\":[2],\"reason\":\"异常样例说明\"}]}"
+    "\"mixed_groups\":[{\"group\":1,\"outliers\":[2],\"reason\":\"异常样例说明\"}],"
+    "\"unmatched\":[组编号]}"
 )
 
 
@@ -270,12 +273,18 @@ def build_kind_merge_prompt(kind, candidate_lines, existing_names=None,
             d = str(desc.get(n, "") or "").strip().replace("\n", " ")[:120]
             listing.append("- " + n + ("：" + d if d else ""))
         if auto_add:
-            extra = ("\n本项目已有类别（仅作命名参考，可按本质规则合并/改名/忽略）：\n"
+            extra = ("\n本项目已有类别（命名锚定：候选组的本质属性/形态/结构与下列某已有类别一致时，"
+                     "name 必须原样复用该已有规范名，不得另起近义名；确属新类别才可新建，"
+                     "并把旧称写入 aliases）：\n"
                      + "\n".join(listing) + "\n")
         else:
             extra = ("\n本项目只允许使用以下已有类别：name 必须逐字取自以下清单，"
                      "可把多个候选组归入同一已有类别，不得新增类别名：\n"
-                     + "\n".join(listing) + "\n")
+                     + "\n".join(listing) + "\n"
+                     "只有当某候选组的本质属性（尤其是材质大类）与以上所有已有类别明显不符，"
+                     "或样例完全无法判断时才把该组编号写入 unmatched（系统转人工复核），"
+                     "不要因朝向、角度、长宽比例、遮挡不同就放入 unmatched；"
+                     "其余候选组仍必须归入已有类别（此条优先于规则 2 的必须归类）。\n")
     else:
         extra = ""
     return (KIND_MERGE_PROMPT.replace("{nr}", str(len(candidate_lines)))

@@ -195,11 +195,13 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             k = _kind(prompt)
             if k == "detect":
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high",
-                                     "meta": {"kind": "盒"}}]}
+                                     "meta": {"kind": "盒", "material": "硬塑料",
+                                              "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
             if k == "kindmerge":
                 self.assertIn("只允许使用以下已有类别", prompt)
+                self.assertIn("unmatched", prompt)
                 return {"classes": [{"name": "乱造名", "desc": "",
                                      "meta": {"kind": "盒"},
                                      "groups": self._groups_all(images), "aliases": []}]}
@@ -209,10 +211,101 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                               project_root=self.root, auto_add=False, workers=2,
                               existing_classes=["测试蓝盒"],
                               existing_desc={"测试蓝盒": "已有定义"},
-                              existing_meta={"测试蓝盒": {"kind": "盒"}})
+                              existing_meta={"测试蓝盒": {"kind": "盒", "material": "硬塑料",
+                                                          "form": "方形"}})
         self.assertEqual(res["names"], ["测试蓝盒"])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
+        self.assertEqual(res["stats"]["unresolved"], 2)
+        reasons = [r for item in res["review"] for r in item["reasons"]]
+        self.assertTrue(any("闭集未匹配已有类别" in r for r in reasons))
+        self.assertTrue(any("测试蓝盒" in r for r in reasons))
+
+    def test_closed_set_matching_candidate_assigned(self):
+        frames = self._make_seq(2, sub="vid_closed_ok")
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "配件", "material": "塑料",
+                                              "form": "块状"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                return {"classes": [{"name": "块状连接配件", "desc": "",
+                                     "meta": {"kind": "配件"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=False, workers=2,
+                              existing_classes=["块状连接配件"],
+                              existing_desc={"块状连接配件": "黑色塑料块状配件"},
+                              existing_meta={"块状连接配件": {"kind": "配件", "material": "塑料",
+                                                          "form": "块状"}})
+        self.assertEqual(res["names"], ["块状连接配件"])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 2)
-        self.assertTrue(all(b[0] == "测试蓝盒" for v in res["frames"].values() for b in v))
+        self.assertEqual(res["stats"]["unresolved"], 0)
+        self.assertFalse(res["review"])
+
+    def test_closed_set_essence_conflict_goes_review_not_forced(self):
+        frames = self._make_seq(2, sub="vid_closed_conflict")
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "配件", "material": "金属",
+                                              "form": "扁平板状"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                return {"classes": [{"name": "块状连接配件", "desc": "",
+                                     "meta": {"kind": "配件"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=False, workers=2,
+                              existing_classes=["块状连接配件"],
+                              existing_desc={"块状连接配件": "黑色塑料块状配件"},
+                              existing_meta={"块状连接配件": {"kind": "配件", "material": "塑料",
+                                                          "form": "块状"}})
+        self.assertEqual(res["names"], ["块状连接配件"])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
+        self.assertEqual(res["stats"]["unresolved"], 2)
+        reasons = [r for item in res["review"] for r in item["reasons"]]
+        self.assertTrue(any("闭集未匹配已有类别" in r and "块状连接配件" in r for r in reasons))
+
+    def test_auto_add_reuses_existing_canonical_name(self):
+        frames = self._make_seq(8, sub="vid_reuse")
+        existing_meta = {"纸包": {"kind": "袋", "material": "牛皮纸",
+                                 "form": "长条状或不规则团状", "structure": "胶带封口/缠绕",
+                                 "function": "缓冲保护内部物品"}}
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "袋", "material": "牛皮纸",
+                                              "form": "不规则团状", "structure": "胶带封口",
+                                              "function": "包装保护"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "kindmerge":
+                self.assertIn("命名锚定", prompt)
+                return {"classes": [{"name": "异形纸包", "desc": "牛皮纸包裹",
+                                     "meta": {"kind": "袋", "material": "牛皮纸",
+                                              "form": "不规则团状", "structure": "胶带封口",
+                                              "function": "包装保护"},
+                                     "groups": self._groups_all(images), "aliases": []}]}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2,
+                              existing_classes=["纸包"],
+                              existing_desc={"纸包": "用牛皮纸或包装纸包裹的包装物"},
+                              existing_meta=existing_meta)
+        self.assertEqual(res["names"], ["纸包"])
+        self.assertEqual(res["aliases"].get("异形纸包"), "纸包")
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
 
     def test_same_frame_same_kind_duplicates_deduped(self):
         frames = self._make_seq(8, sub="vid_dup")
@@ -269,7 +362,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         for done, total in snaps:
             self.assertLessEqual(done, max(1, total), (done, total))
 
-    def test_kind_merge_failure_keeps_signature_groups(self):
+    def test_kind_merge_failure_sends_boxes_to_review(self):
         frames = self._make_seq(8, sub="vid_fallback2")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -288,8 +381,11 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        self.assertEqual(len(res["names"]), 2)
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 16)
+        self.assertEqual(res["names"], [])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
+        self.assertEqual(res["stats"]["unresolved"], 16)
+        reasons = [r for item in res["review"] for r in item["reasons"]]
+        self.assertTrue(any("未获模型归类" in r for r in reasons))
 
     def test_kind_merge_audit_failure_retries_rep_only(self):
         frames = self._make_seq(8, sub="vid_audit")
@@ -393,7 +489,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertIn(k - 1, by_name["缓冲包"]["members"])
         self.assertNotIn(k - 1, by_name["扁平矩形纸包"]["members"])
 
-    def test_kind_merge_failure_falls_back_by_attribute_group(self):
+    def test_kind_merge_failure_routes_boxes_to_review(self):
         frames = self._make_seq(8, sub="vid_mergefail")
         logs = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
@@ -411,12 +507,12 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2,
                               on_log=logs.append)
-        self.assertEqual(len(res["names"]), 1)
-        name = res["names"][0]
-        self.assertIn("盒", name)
-        self.assertEqual(res["meta"][name]["kind"], "盒")
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
+        self.assertEqual(res["names"], [])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
+        self.assertEqual(res["stats"]["unresolved"], 8)
         self.assertTrue(any("合并调用失败" in m for m in logs))
+        reasons = [r for item in res["review"] for r in item["reasons"]]
+        self.assertTrue(any("未获模型归类" in r for r in reasons))
 
     def test_global_merge_merges_cross_kind_duplicate_classes(self):
         frames = self._make_seq(5, sub="vid_gmerge")
