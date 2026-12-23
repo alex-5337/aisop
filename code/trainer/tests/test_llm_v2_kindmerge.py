@@ -48,7 +48,7 @@ class TestKindMergeHelpers(unittest.TestCase):
         self.assertEqual(sorted(len(c) for c in clusters), [1, 2])
 
     def test_strong_duplicate_merge_keeps_larger_target_when_second(self):
-        from ltcore.llm_v2 import pipeline as pl
+        from ltcore.llm_v2 import globalmerge as gm
         h = np.ones(256, dtype=bool)
         obs_by_id = {}
         for i in range(1, 7):
@@ -62,7 +62,7 @@ class TestKindMergeHelpers(unittest.TestCase):
         large = {"name": "散热鳍片铝板", "desc": "", "meta": {"kind": "片", "material": "铝合金",
                                                              "form": "密集平行条纹板状"}, "aliases": [],
                  "members": [3, 4, 5, 6], "cand_members": [[3, 4, 5, 6]], "fallback": False}
-        out = pl._merge_strong_duplicate_entries([small, large], obs_by_id)
+        out = gm._merge_strong_duplicate_entries([small, large], obs_by_id)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["name"], "散热鳍片铝板")
         self.assertEqual(sorted(out[0]["members"]), [1, 2, 3, 4, 5, 6])
@@ -92,20 +92,20 @@ class TestKindMergeHelpers(unittest.TestCase):
         issues = llm_v2.validate_ontology(
             ["包装"], {}, {"包装": {"kind": "包", "material": "牛皮纸"}}, kinds=["包"])
         self.assertTrue(any("过于宽泛" in i for x in issues for i in x["issues"]))
-        from ltcore.llm_v2 import pipeline as pl
-        self.assertTrue(pl._class_essence_conflict([
+        from ltcore.llm_v2 import globalmerge as gm
+        self.assertTrue(gm._class_essence_conflict([
             {"name": "长条纸包", "meta": {"form": "长条圆柱状"}},
             {"name": "扁平纸包", "meta": {"form": "扁平矩形"}},
         ], {}))
-        self.assertTrue(pl._class_essence_conflict([
+        self.assertTrue(gm._class_essence_conflict([
             {"name": "单根线缆", "meta": {"form": "细长线", "structure": "单根"}},
             {"name": "多股线缆束", "meta": {"form": "线束", "structure": "多股缠绕成束"}},
         ], {}))
-        self.assertFalse(pl._class_essence_conflict([
+        self.assertFalse(gm._class_essence_conflict([
             {"name": "长条纸包", "meta": {"form": "长条圆柱状"}},
             {"name": "长圆纸包", "meta": {"form": "长条状"}},
         ], {}))
-        self.assertTrue(pl._class_essence_conflict([
+        self.assertTrue(gm._class_essence_conflict([
             {"name": "长条纸包", "box": [0, 0, .1, .4], "meta": {"form": "纸包"}},
             {"name": "扁平纸包", "box": [0, 0, .25, .5], "meta": {"form": "纸包"}},
         ], {}))

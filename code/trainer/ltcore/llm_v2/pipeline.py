@@ -6,8 +6,9 @@
 2. 轨迹多视图命名：跨帧实例关联（几何连续性+旋转鲁棒外观特征）画出全部轨迹（含单帧），
    每条轨迹先按外观纯度拆分串号视图，再采样跨帧差异最大的多张裁剪图一次喂给大模型，
    量身定制类名/本质属性/品类；命名只依据该轨迹自身的视图与属性；
-3. 归并回写与复核：轨迹间同名/近名归并、跨类全局归并、强制 kind、生成参考图与展示分组、
-   写回标签、整理复核队列。
+3. 归并回写与复核：轨迹间同名/近名归并、跨类全局归并（含强重复吸收）、扩散聚类、
+   一致性校正（框级外观 → 易混类 LLM 复判 → 跨帧实例）、强制 kind、
+   生成参考图与展示分组、写回标签、整理复核队列。
 
 本模块不依赖 Tk、不直接写数据库；数据库缓存的读写通过传入的 cache 对象完成。
 """
@@ -39,9 +40,7 @@ from .dictionary import (
 )
 from .kindmerge import summarize_meta
 from ._shared import (
-    MAX_MERGE_IMAGES,
     _append_unique,
-    _class_name_key,
     _Cancelled,
     _NeverCancel,
 )
@@ -60,18 +59,10 @@ from .trackname import (
     review_track,
     track_entry,
 )
-from .globalmerge import (
-    _apply_global_merge,
-    _class_essence_conflict,
-    _class_merge_job,
-    _global_merge_groups,
-    _merge_entries,
-    _merge_strong_duplicate_entries,
-)
+from .globalmerge import _merge_same_name, global_merge
 from .diffusion import diffusion_merge
-from .recheck import _rebalance_visual_outliers, _refine_confusable_classes
-from .entity import _correct_instance_consistency, link_instances
-from .prototype import _prototype_reassign_classes
+from .consistency import run_consistency
+from .entity import link_instances
 from .visemb import load_obs_embeddings
 from .writeback import (
     _build_tracks_and_review,
@@ -81,7 +72,6 @@ from .writeback import (
 
 MIN_CLASS_BOXES = 8
 MIN_CLASS_FRAMES = 5
-GLOBAL_SAMPLES_PER_CLASS = 3
 
 
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
@@ -223,61 +213,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                          "done": 0, "total": 3})
 
     # 同名/近名（去掉“型”等变体）跨品类归并
-    merged = []
-    by_key = {}
-    for ent in all_entries:
-        key = _class_name_key(ent["name"])
-        if key in by_key:
-            _merge_entries(by_key[key], ent)
-        else:
-            by_key[key] = ent
-            merged.append(ent)
+    merged = _merge_same_name(all_entries)
 
-    # 跨品类/跨视角全局归并：修复同物因 kind 或视角不同被拆成多类
+    # 跨品类/跨视角全局归并（LLM 分组 + 高置信强重复吸收）：
+    # 修复同物因 kind 或视角不同被拆成多类
     global_merge_groups = 0
-    if auto_add and len(merged) > 1:
-        groups = _global_merge_groups(merged, obs_by_id)
-        global_merge_groups = len(groups)
-        if groups:
-            before_global = len(merged)
-            if progress is not None:
-                progress.update({"stage": "writeback",
-                                 "label": "归并回写与复核 · 跨品类归并",
-                                 "done": 0, "total": max(1, len(groups))})
-
-            def _global_job(gi):
-                g = groups[gi]
-                samples_per = max(1, min(GLOBAL_SAMPLES_PER_CLASS,
-                                         MAX_MERGE_IMAGES // max(1, len(g))))
-                return _class_merge_job(cfg, g, merged, obs_by_id, samples_per,
-                                        img_cache, project_root, ask_json)
-
-            gres = _run_pool(list(range(len(groups))), _global_job, w, cancel,
-                             progress, on_log, 5, "跨品类归并")
-            if cancel.is_set():
-                raise _Cancelled()
-            merged = _apply_global_merge(
-                merged, gres, groups, obs_by_id, kind_list, kinds_new, on_log)
-            # 归并后可能产生同名类，再按规范名归并一次
-            merged2 = []
-            by_key = {}
-            for ent in merged:
-                key = _class_name_key(ent["name"])
-                if key in by_key:
-                    _merge_entries(by_key[key], ent)
-                else:
-                    by_key[key] = ent
-                    merged2.append(ent)
-            merged = merged2
-            if on_log:
-                on_log("跨品类归并：%d 组候选，%d 类 → %d 类" % (
-                    len(groups), before_global, len(merged)))
-            if progress is not None:
-                progress.update({"stage": "writeback", "label": "归并回写与复核",
-                                 "done": 0, "total": 3})
-
-    if auto_add and len(merged) > 1:
-        merged = _merge_strong_duplicate_entries(merged, obs_by_id, on_log)
+    if auto_add:
+        merged, global_merge_groups = global_merge(
+            cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
+            project_root, ask_json, w, cancel, progress, on_log)
 
     diffusion_merged, diffusion_tracks = 0, 0
     if auto_add and merged:
@@ -360,44 +304,14 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if on_log:
                 on_log("多物体大框过滤：丢弃 %d 个框" % len(dropped_multi))
 
-    proto_reassigned, proto_reviewed = 0, 0
+    # 一致性校正统一入口：框级外观一致性 → 易混类 LLM 复判 → 跨帧实例一致性
+    cons = {}
     if final_entries:
-        try:
-            final_entries, proto_reassigned, proto_reviewed = _prototype_reassign_classes(
-                final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log)
-        except Exception as ex:
-            if on_log:
-                on_log("视觉原型重分配跳过：%s" % str(ex)[:120])
-
-    recheck_moved, recheck_reviewed = 0, 0
-    recheck_rebalanced = 0
-    if auto_add and final_entries:
-        try:
-            final_entries, recheck_moved, recheck_reviewed = _refine_confusable_classes(
-                cfg, final_entries, obs_by_id, project_root, img_cache, ask_json,
-                on_log=on_log, w=w, cancel=cancel, progress=progress)
-        except Exception as ex:
-            if on_log:
-                on_log("样例图逐框复核跳过：%s" % str(ex)[:120])
-        if progress is not None:
-            progress.update({"label": "归并回写与复核", "done": 0, "total": 3})
-        try:
-            final_entries, recheck_rebalanced = _rebalance_visual_outliers(
-                final_entries, obs_by_id, on_log=on_log)
-        except Exception as ex:
-            if on_log:
-                on_log("视觉一致性校正跳过：%s" % str(ex)[:120])
-
-    entity_reassigned, entity_reviewed = 0, 0
-    if final_entries:
-        try:
-            final_entries, entity_reassigned, entity_reviewed = _correct_instance_consistency(
-                final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log,
-                project_root=project_root, img_cache=img_cache,
-                embed_fn=lambda o: o.get("emb"), instances=obs_instances)
-        except Exception as ex:
-            if on_log:
-                on_log("跨帧实例一致性校正跳过：%s" % str(ex)[:120])
+        final_entries, cons = run_consistency(
+            cfg, final_entries, obs_by_id, project_root=project_root,
+            img_cache=img_cache, ask_json=ask_json, auto_add=auto_add,
+            w=w, cancel=cancel, progress=progress, on_log=on_log,
+            instances=obs_instances)
 
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
@@ -539,15 +453,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "global_merge_groups": global_merge_groups,
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
-        "proto_reassigned": proto_reassigned,
-        "proto_reviewed": proto_reviewed,
+        "proto_reassigned": cons.get("proto_reassigned", 0),
+        "proto_reviewed": cons.get("proto_reviewed", 0),
         "diffusion_merged": diffusion_merged,
         "diffusion_tracks": diffusion_tracks,
-        "recheck_reassigned": recheck_moved,
-        "recheck_reviewed": recheck_reviewed,
-        "recheck_rebalanced": recheck_rebalanced,
-        "entity_reassigned": entity_reassigned,
-        "entity_reviewed": entity_reviewed,
+        "recheck_reassigned": cons.get("recheck_reassigned", 0),
+        "recheck_reviewed": cons.get("recheck_reviewed", 0),
+        "recheck_rebalanced": cons.get("recheck_rebalanced", 0),
+        "entity_reassigned": cons.get("entity_reassigned", 0),
+        "entity_reviewed": cons.get("entity_reviewed", 0),
         "multi_object_dropped": len(dropped_multi),
     }
     if progress is not None:

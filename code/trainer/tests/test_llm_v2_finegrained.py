@@ -14,7 +14,7 @@ if str(_TRAINER) not in sys.path:
 
 from ltcore import llm_v2  # noqa: E402
 from ltcore.llm_v2 import (  # noqa: E402
-    annotate_v2, diffusion, entity, globalmerge, prototype, recheck,
+    annotate_v2, consistency, diffusion, entity, globalmerge,
 )
 from v2_fixtures import BOX_A, BOX_B, _kind, _make_image, _patch_llm  # noqa: E402
 
@@ -263,7 +263,7 @@ class TestVetoPaths(unittest.TestCase):
             {"name": "带Y标识弧形支架", "members": [3, 4], "meta": {}}]
         obs = {1: {"emb": [0, 1]}, 2: {"emb": [1, 0]},
                3: {"emb": [0, 1]}, 4: {"emb": [0, 1]}}
-        out, moved, flagged = prototype._prototype_reassign_classes(entries, obs)
+        out, moved, flagged, _reb = consistency._appearance_consistency(entries, obs)
         self.assertEqual(moved, 0)
         self.assertEqual(flagged, 1)
         # 不得并入 Y 类；离群框转人工复核（既有复核语义）
@@ -280,12 +280,12 @@ class TestVetoPaths(unittest.TestCase):
         obs = {1: {"box": box, "cluma": 200}, 2: {"box": box, "cluma": 100},
                5: {"box": box, "cluma": 100}, 3: {"box": box, "cluma": 200},
                4: {"box": box, "cluma": 200}}
-        _out, moved = recheck._rebalance_visual_outliers(entries, obs)
+        _out, _moved, _flag, moved = consistency._appearance_consistency(entries, obs)
         self.assertEqual(moved, 0)
         # 对照：无内容差异的同类离群场景应正常移动
         entries2 = [dict(e, name=n)
                     for e, n in zip(entries, ["弧形支架", "弧形支撑配件"])]
-        _out2, moved2 = recheck._rebalance_visual_outliers(entries2, obs)
+        _out2, _moved2, _flag2, moved2 = consistency._appearance_consistency(entries2, obs)
         self.assertEqual(moved2, 1)
 
 

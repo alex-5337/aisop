@@ -8,6 +8,7 @@ from PIL import Image
 
 from ..config import ONTOLOGY_FIELDS, is_invalid_kind, is_valid_new_kind
 from ..llm import _iou
+from .geometry import _run_pool
 from .prompts import build_class_merge_prompt
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import (_definition_of, normalize_kind, fine_grained_conflict,
@@ -27,7 +28,10 @@ from .kindmerge import (
     is_nonrigid_form,
 )
 from ._shared import (
+    MAX_MERGE_IMAGES,
     _append_unique,
+    _Cancelled,
+    _class_name_key,
     _entry_samples,
     _image_range_label,
     _match_class_name,
@@ -38,6 +42,7 @@ from ._shared import (
 GLOBAL_IMG_DIST = 45
 GLOBAL_BOX_IOU = 0.35
 MAX_GLOBAL_MERGE_GROUP = 12
+GLOBAL_SAMPLES_PER_CLASS = 3
 
 
 def _inherit_fine_grained(target, other):
@@ -489,3 +494,58 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
             new_entries = [merged[j] for j in group]
         out.extend(new_entries)
     return out
+
+
+def _merge_same_name(entries):
+    """同名/近名（去掉“型”等变体）跨品类归并。"""
+    out, by_key = [], {}
+    for ent in entries:
+        key = _class_name_key(ent["name"])
+        if key in by_key:
+            _merge_entries(by_key[key], ent)
+        else:
+            by_key[key] = ent
+            out.append(ent)
+    return out
+
+
+def global_merge(cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
+                 project_root, ask_json, w, cancel, progress=None, on_log=None):
+    """跨品类全局归并统一入口：LLM 分组归并 + 同名整理 + 高置信强重复吸收。
+
+    返回 (归并后条目, 候选组数)。
+    """
+    if len(merged) < 2:
+        return merged, 0
+    groups = _global_merge_groups(merged, obs_by_id)
+    if groups:
+        before = len(merged)
+        if progress is not None:
+            progress.update({"stage": "writeback",
+                             "label": "归并回写与复核 · 跨品类归并",
+                             "done": 0, "total": max(1, len(groups))})
+
+        def _job(gi):
+            g = groups[gi]
+            samples_per = max(1, min(GLOBAL_SAMPLES_PER_CLASS,
+                                     MAX_MERGE_IMAGES // max(1, len(g))))
+            return _class_merge_job(cfg, g, merged, obs_by_id, samples_per,
+                                    img_cache, project_root, ask_json)
+
+        gres = _run_pool(list(range(len(groups))), _job, w, cancel,
+                         progress, on_log, 5, "跨品类归并")
+        if cancel.is_set():
+            raise _Cancelled()
+        merged = _apply_global_merge(
+            merged, gres, groups, obs_by_id, kind_list, kinds_new, on_log)
+        # 归并后可能产生同名类，再按规范名归并一次
+        merged = _merge_same_name(merged)
+        if on_log:
+            on_log("跨品类归并：%d 组候选，%d 类 → %d 类"
+                   % (len(groups), before, len(merged)))
+        if progress is not None:
+            progress.update({"stage": "writeback", "label": "归并回写与复核",
+                             "done": 0, "total": 3})
+    if len(merged) > 1:
+        merged = _merge_strong_duplicate_entries(merged, obs_by_id, on_log)
+    return merged, len(groups)

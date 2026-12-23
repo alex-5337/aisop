@@ -199,39 +199,6 @@ def test_refine_confusable_groups_run_in_parallel(self):
 
 
 class TestRebalanceVisualOutliers(unittest.TestCase):
-    def test_rebalance_visual_outliers_moves_visual_mismatch(self):
-        def o(i, frame, x, asp, cl):
-            return {"id": i, "frame": frame, "box": [x, 0.0, 0.2 * asp, 0.2], "cluma": cl,
-                    "meta": {"material": "牛皮纸"}}
-        obs_by_id = {}
-        ids = {}
-        k = 1
-        for name, n, x, asp, cl in (("缓冲包", 5, .12, .50, 60), ("长条纸包", 5, .30, .29, 115),
-                                    ("扁平矩形纸包", 5, .55, .47, 160)):
-            ids[name] = []
-            for j in range(n):
-                obs_by_id[k] = o(k, f"f{name}{j}", x, asp, cl + (j % 2) * 4)
-                ids[name].append(k); k += 1
-        # 深色揉皱袋框被误分进亮色扁平纸包
-        obs_by_id[k] = o(k, "fX", .12, .50, 56)
-        ids["扁平矩形纸包"].append(k); k += 1
-        entries = [
-            {"name": "缓冲包", "desc": "", "members": ids["缓冲包"],
-             "meta": {"kind": "袋", "material": "牛皮纸", "form": "不规则团状", "function": "缓冲"},
-             "cand_members": [ids["缓冲包"]]},
-            {"name": "长条纸包", "desc": "", "members": ids["长条纸包"],
-             "meta": {"kind": "包", "material": "牛皮纸", "form": "长条圆柱状", "function": "包装"},
-             "cand_members": [ids["长条纸包"]]},
-            {"name": "扁平矩形纸包", "desc": "", "members": ids["扁平矩形纸包"],
-             "meta": {"kind": "包", "material": "牛皮纸", "form": "扁平矩形", "function": "包装"},
-             "cand_members": [ids["扁平矩形纸包"]]},
-        ]
-        out, moved = rc._rebalance_visual_outliers(entries, obs_by_id)
-        self.assertEqual(moved, 1)
-        by_name = {e["name"]: e for e in out}
-        self.assertIn(k - 1, by_name["缓冲包"]["members"])
-        self.assertNotIn(k - 1, by_name["扁平矩形纸包"]["members"])
-
     def test_confusable_groups_skip_unrelated_kinds(self):
         obs_by_id = {i: {"meta": {"material": "硬塑料"}} for i in range(1, 5)}
         entries = [

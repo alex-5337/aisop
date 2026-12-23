@@ -1,11 +1,10 @@
-"""通用易混类复判：同材质/同用途的多个外观相近类别间逐框重判，并按视觉原型校正离群框。
+"""通用易混类复判：同材质/同用途的多个外观相近类别间逐框重判。
 
 不依赖任何场景专用词：易混类组由类别本质属性（材质大类 + 品类/用途）自动圈定，
 提示词中动态列出实际类别名与示例图，因此类别改名或换场景后机制仍然成立。
 """
 from __future__ import annotations
 
-import math
 from collections import Counter, defaultdict
 from PIL import Image
 
@@ -33,11 +32,6 @@ RECHECK_BATCH_SIZE = 8
 RECHECK_MAX_CLASSES = 6
 RECHECK_ASPECT_RATIO_MAX = 1.45
 RECHECK_LUMA_DIFF_MAX = 45.0
-REBALANCE_LUMA_SCALE = 60.0
-REBALANCE_ASPECT_SCALE = 0.35
-REBALANCE_MOVE_FAR = 1.35
-REBALANCE_MOVE_NEAR = 0.9
-REBALANCE_MOVE_RATIO = 2.0
 
 
 def _class_brief(entry):
@@ -366,69 +360,3 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
         on_log("样例图逐框复核：改类 %d 框，转复核 %d 框，保留原类 %d 框"
                % (total_moves, total_reviews, total_failed))
     return new_entries, total_moves, total_reviews
-
-
-def _rebalance_visual_outliers(entries, obs_by_id, on_log=None):
-    """易混类视觉一致性校正：按各类中心亮度+旋转不变长短边比原型，把明显离群的框归回更接近的类。
-
-    只处理差距悬殊的明显离群框；非刚性/不规则类忽略长短边比，避免旋转/揉皱造成误移。
-    """
-    groups = _confusable_groups(entries, obs_by_id)
-    if not groups:
-        return entries, 0
-    total_moved = 0
-    for group in groups:
-        proto = {}
-        nonrigid_map = {}
-        meta_of = {e["name"]: e.get("meta") or {} for e in group}
-        for e in group:
-            nonrigid_map[e["name"]] = _entry_nonrigid(e)
-            ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
-            cs = sorted(float(m["cluma"]) for m in ms if m.get("cluma") is not None)
-            aps = sorted(_aspect_elongation(_box_aspect(m.get("box") or [0, 0, 1, 1]))
-                         for m in ms)
-            if cs and aps:
-                proto[e["name"]] = (cs[len(cs) // 2], aps[len(aps) // 2])
-        if len(proto) < 2:
-            continue
-        names = list(proto)
-        moves = []
-        for e in group:
-            cur = e["name"]
-            if cur not in proto:
-                continue
-            for oid in e.get("members") or []:
-                o = obs_by_id.get(oid)
-                if o is None or o.get("cluma") is None:
-                    continue
-                cl = float(o["cluma"])
-                le = math.log(max(_aspect_elongation(
-                    _box_aspect(o.get("box") or [0, 0, 1, 1])), 1e-6))
-                ds = {}
-                for n in names:
-                    luma_part = abs(cl - proto[n][0]) / REBALANCE_LUMA_SCALE
-                    if nonrigid_map.get(cur) or nonrigid_map.get(n):
-                        asp_part = 0.0
-                    else:
-                        asp_part = abs(le - math.log(max(proto[n][1], 1e-6))) / REBALANCE_ASPECT_SCALE
-                    ds[n] = luma_part + asp_part
-                others = sorted((n for n in names if n != cur), key=lambda n: ds[n])
-                if not others:
-                    continue
-                best = others[0]
-                if (ds[cur] > REBALANCE_MOVE_FAR and ds[best] < REBALANCE_MOVE_NEAR
-                        and ds[best] * REBALANCE_MOVE_RATIO < ds[cur]
-                        and not fine_grained_conflict(cur, meta_of.get(cur),
-                                                      best, meta_of.get(best))):
-                    moves.append((oid, cur, best))
-        if not moves:
-            continue
-        moved_out, moved_in = defaultdict(set), defaultdict(set)
-        for oid, a, b in moves:
-            moved_out[a].add(oid)
-            moved_in[b].add(oid)
-        _apply_member_changes(entries, moved_out, moved_in)
-        total_moved += len(moves)
-    if on_log and total_moved:
-        on_log("视觉一致性校正：移动 %d 框" % total_moved)
-    return [e for e in entries if e.get("members")], total_moved
