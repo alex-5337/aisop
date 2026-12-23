@@ -362,7 +362,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if final_entries:
         try:
             final_entries, entity_reassigned, entity_reviewed = _correct_instance_consistency(
-                final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log)
+                final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log,
+                project_root=project_root, img_cache=img_cache)
         except Exception as ex:
             if on_log:
                 on_log("跨帧实例一致性校正跳过：%s" % str(ex)[:120])

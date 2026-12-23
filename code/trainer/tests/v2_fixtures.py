@@ -15,6 +15,7 @@ if str(_TRAINER) not in sys.path:
     sys.path.insert(0, str(_TRAINER))
 
 from ltcore import llm_v2  # noqa: E402
+from ltcore.llm import tracking as _tracking  # noqa: E402
 
 
 BOX_A = [0.10, 0.10, 0.20, 0.20]
@@ -38,7 +39,8 @@ def _patch_llm(fake):
     def no_focus(*a, **k):
         return {"name": "", "desc": "", "meta": {}, "label": {"text": ""}, "zooms": 0}
     with mock.patch.multiple(llm_v2, _ask_json=fake, llm_chat=bad_chat), \
-            mock.patch.object(llm_v2._llm, "_focus_one", no_focus):
+            mock.patch.object(llm_v2._llm, "_focus_one", no_focus), \
+            mock.patch.object(_tracking, "_reid_session", lambda: None):
         yield
 
 
