@@ -187,6 +187,16 @@ def _class_essence_conflict(entries, obs_by_id):
 
     非刚性/不规则类（揉皱纸、软包装等）取消形态与长宽比硬门控，只保留单根/多股冲突。
     """
+    # 3D视角不变性：同承载内容/同手性且同材质大类时，视为同一物料的不同面，
+    # 视角/旋转造成的形态/长宽比差异不否决（治一物多名）；不同内容仍走下方否决。
+    hands = {handedness_of(e.get("name"), e.get("meta")) for e in entries}
+    labels = {label_content_of(e.get("name"), e.get("meta")) for e in entries}
+    same_mark = ((len(labels) == 1 and "" not in labels)
+                 or (len(hands) == 1 and "" not in hands))
+    if same_mark:
+        mats = {_material_cat(e.get("meta")) for e in entries}
+        if len(mats) == 1 and "unknown" not in mats:
+            return False
     shapes = set()
     aspect_bins = set()
     fgs = set()

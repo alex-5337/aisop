@@ -87,6 +87,17 @@ class TestMergeVeto(unittest.TestCase):
         b = self._entry("带U标识弧形支架")
         self.assertFalse(globalmerge._class_essence_conflict([a, b], {}))
 
+    def test_same_content_same_material_view_invariant(self):
+        # 同承载内容+同材质：视角/旋转形态差异不否决（治一物多名）
+        a = self._entry("带U标识弧形支架")
+        b = {"name": "带U标识塑料配件", "desc": "", "members": [],
+             "meta": {"kind": "支架", "material": "硬塑料",
+                      "form": "扁平板状", "structure": "表面带U标识"}}
+        self.assertFalse(globalmerge._class_essence_conflict([a, b], {}))
+        # 不同内容即使同材质仍否决
+        c = dict(b, name="带Y标识塑料配件", structure="表面带Y标识")
+        self.assertTrue(globalmerge._class_essence_conflict([a, c], {}))
+
     def test_merge_inherits_content_blocks_launder(self):
         # 有内容→无内容 合并后中间类必须携带内容，阻断再并入另一内容的 launder
         plain = {"name": "块状连接配件", "meta": {}, "members": [1, 2]}
