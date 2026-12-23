@@ -61,7 +61,7 @@ from .globalmerge import (
     _merge_entries,
     _merge_strong_duplicate_entries,
 )
-from .paper import _rebalance_paper_outliers, _refine_paper_packaging
+from .recheck import _rebalance_visual_outliers, _refine_confusable_classes
 from .writeback import (
     _build_tracks_and_review,
     _drop_multi_object_boxes,
@@ -336,22 +336,22 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if on_log:
                 on_log("多物体大框过滤：丢弃 %d 个框" % len(dropped_multi))
 
-    paper_moved, paper_reviewed = 0, 0
-    paper_rebalanced = 0
+    recheck_moved, recheck_reviewed = 0, 0
+    recheck_rebalanced = 0
     if auto_add and final_entries:
         try:
-            final_entries, paper_moved, paper_reviewed = _refine_paper_packaging(
+            final_entries, recheck_moved, recheck_reviewed = _refine_confusable_classes(
                 cfg, final_entries, obs_by_id, project_root, img_cache, ask_json,
                 on_log=on_log, w=w, cancel=cancel, progress=progress)
         except Exception as ex:
             if on_log:
-                on_log("样例图逐框归位跳过：%s" % str(ex)[:120])
+                on_log("样例图逐框复核跳过：%s" % str(ex)[:120])
         try:
-            final_entries, paper_rebalanced = _rebalance_paper_outliers(
+            final_entries, recheck_rebalanced = _rebalance_visual_outliers(
                 final_entries, obs_by_id, on_log=on_log)
         except Exception as ex:
             if on_log:
-                on_log("纸包视觉一致性校正跳过：%s" % str(ex)[:120])
+                on_log("视觉一致性校正跳过：%s" % str(ex)[:120])
 
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
@@ -493,9 +493,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
         "mixed_reviewed": mixed_reviewed,
-        "paper_reassigned": paper_moved,
-        "paper_reviewed": paper_reviewed,
-        "paper_rebalanced": paper_rebalanced,
+        "recheck_reassigned": recheck_moved,
+        "recheck_reviewed": recheck_reviewed,
+        "recheck_rebalanced": recheck_rebalanced,
         "multi_object_dropped": len(dropped_multi),
     }
     if progress is not None:

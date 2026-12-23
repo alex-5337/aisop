@@ -53,6 +53,8 @@ def _kind(prompt):
         return "kindmerge"
     if "候选物料类" in prompt:
         return "classmerge"
+    if "易混类别" in prompt:
+        return "recheck"
     if "待检查帧" in prompt and "参考中的同一个物体" in prompt:
         return "gap"
     if "候选类别名" in prompt:

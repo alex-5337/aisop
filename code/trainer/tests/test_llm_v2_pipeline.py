@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-r"""llm_v2 端到端流水线测试：annotate_v2 全流程与纸包归位、复核兜底、取消等行为。"""
+r"""llm_v2 端到端流水线测试：annotate_v2 全流程、复核兜底、取消等行为。"""
 from __future__ import annotations
 
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-import numpy as np
 
 _TRAINER = Path(__file__).resolve().parent.parent  # code/trainer
 if str(_TRAINER) not in sys.path:
@@ -414,80 +412,6 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], ["测试蓝盒"])
         self.assertTrue(any(n == 1 for n in calls))
         self.assertTrue(any("审核失败" in m for m in logs))
-
-    def test_refine_paper_packaging_moves_box_by_sample_assignment(self):
-        from ltcore.llm_v2 import pipeline as pl
-        h = np.ones(256, dtype=bool)
-        def obs(i, frame, form):
-            return {"id": i, "frame": frame, "box": [0.1, 0.1, .15, .3],
-                    "confidence": "high", "sharp": 1.0, "hash": h,
-                    "meta": {"kind": "包", "material": "牛皮纸", "form": form,
-                             "structure": "", "function": "包装"}}
-        obs_by_id = {
-            1: obs(1, "f1", "扁平矩形"), 2: obs(2, "f2", "扁平矩形"),
-            3: obs(3, "f3", "长条圆柱状"), 4: obs(4, "f4", "长条圆柱状"),
-            5: obs(5, "f5", "揉皱的片状"),
-        }
-        entries = [
-            {"name": "扁平包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
-                                                    "form": "扁平矩形", "function": "包装"},
-             "members": [1, 2], "cand_members": [[1, 2]]},
-            {"name": "长条包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
-                                                    "form": "长条圆柱状", "function": "包装"},
-             "members": [3, 4], "cand_members": [[3, 4]]},
-            {"name": "揉皱包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
-                                                    "form": "揉皱的片状", "function": "包装"},
-             "members": [5], "cand_members": [[5]]},
-        ]
-        def fake(cfg, prompt, images, timeout=120, temperature=None):
-            return {"assignments": [{"id": 1, "class": "长条包"},
-                                    {"id": 2, "class": "扁平包"},
-                                    {"id": 3, "class": "长条包"},
-                                    {"id": 4, "class": "长条包"},
-                                    {"id": 5, "class": "扁平包"}]}
-        new_entries, moved, reviewed = pl._refine_paper_packaging(
-            {}, entries, obs_by_id, None, {}, fake, on_log=None, w=1,
-            cancel=__import__("threading").Event())
-        by_name = {e["name"]: e for e in new_entries}
-        self.assertEqual(moved, 2)
-        self.assertEqual(reviewed, 0)
-        self.assertEqual(by_name["扁平包"]["members"], [2, 5])
-        self.assertEqual(sorted(by_name["长条包"]["members"]), [1, 3, 4])
-        self.assertNotIn("揉皱包", by_name)  # 移空的纸包类必须删除，不能残留 0 框类名
-
-    def test_rebalance_paper_outliers_moves_visual_mismatch(self):
-        from ltcore.llm_v2 import pipeline as pl
-        def o(i, frame, x, asp, cl):
-            return {"id": i, "frame": frame, "box": [x, 0.0, 0.2 * asp, 0.2], "cluma": cl,
-                    "meta": {"material": "牛皮纸"}}
-        obs_by_id = {}
-        ids = {}
-        k = 1
-        for name, n, x, asp, cl in (("缓冲包", 5, .12, .50, 60), ("长条纸包", 5, .30, .29, 115),
-                                    ("扁平矩形纸包", 5, .55, .47, 160)):
-            ids[name] = []
-            for j in range(n):
-                obs_by_id[k] = o(k, f"f{name}{j}", x, asp, cl + (j % 2) * 4)
-                ids[name].append(k); k += 1
-        # 深色揉皱袋框被误分进亮色扁平纸包
-        obs_by_id[k] = o(k, "fX", .12, .50, 56)
-        ids["扁平矩形纸包"].append(k); k += 1
-        entries = [
-            {"name": "缓冲包", "desc": "", "members": ids["缓冲包"],
-             "meta": {"kind": "袋", "material": "牛皮纸", "form": "不规则团状", "function": "缓冲"},
-             "cand_members": [ids["缓冲包"]]},
-            {"name": "长条纸包", "desc": "", "members": ids["长条纸包"],
-             "meta": {"kind": "包", "material": "牛皮纸", "form": "长条圆柱状", "function": "包装"},
-             "cand_members": [ids["长条纸包"]]},
-            {"name": "扁平矩形纸包", "desc": "", "members": ids["扁平矩形纸包"],
-             "meta": {"kind": "包", "material": "牛皮纸", "form": "扁平矩形", "function": "包装"},
-             "cand_members": [ids["扁平矩形纸包"]]},
-        ]
-        out, moved = pl._rebalance_paper_outliers(entries, obs_by_id)
-        self.assertEqual(moved, 1)
-        by_name = {e["name"]: e for e in out}
-        self.assertIn(k - 1, by_name["缓冲包"]["members"])
-        self.assertNotIn(k - 1, by_name["扁平矩形纸包"]["members"])
 
     def test_kind_merge_failure_routes_boxes_to_review(self):
         frames = self._make_seq(8, sub="vid_mergefail")
