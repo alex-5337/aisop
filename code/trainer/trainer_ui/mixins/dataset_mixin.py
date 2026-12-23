@@ -50,6 +50,16 @@ class DatasetMixin:
         key = str(p)
         self._annot_cache[key] = bool(boxes)
         self._label_boxes_cache[key] = [list(b) for b in boxes]
+        self._sample_cache = None
+        self._ref_sig = None
+
+    def _invalidate_label_caches(self):
+        """物料/标注结构变化后清空派生缓存：避免旧类别索引或旧示例图继续显示。"""
+        self._label_boxes_cache.clear()
+        self._annot_cache.clear()
+        self._img_pos = {}
+        self._sample_cache = None
+        self._ref_sig = None
 
     def _img_index(self, p):
         """图片路径 → 列表下标（带字典缓存，避免上千张图反复线性查找）。"""
@@ -142,9 +152,7 @@ class DatasetMixin:
         self.image_dir = None
         self.dataset_root = None
         self.images = []
-        self._annot_cache.clear()
-        self._label_boxes_cache.clear()
-        self._img_pos = {}
+        self._invalidate_label_caches()
         self.classes = []
         self.material_descs = {}
         self.material_metas = {}
@@ -220,9 +228,7 @@ class DatasetMixin:
             self.material_metas = {}
         self.sel_class = 0
         self.cur = -1
-        self._annot_cache.clear()
-        self._label_boxes_cache.clear()
-        self._img_pos = {}
+        self._invalidate_label_caches()
         self.boxes = []
         self.verify_boxes = []
         # 自动加载当前项目最近训练导出的 ONNX（重启/换项目无需手动选模型）

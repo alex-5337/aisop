@@ -104,6 +104,11 @@ class TestLabelTrainerV2Integration(unittest.TestCase):
         app.log = mock.Mock()
         app.images = []
         app.cur = -1
+        app._annot_cache = {}
+        app._label_boxes_cache = {}
+        app._img_pos = {}
+        app._sample_cache = None
+        app._ref_sig = None
         app._img_display_name = lambda p: p.name
         app._label_path = lambda p: td / (p.stem + ".txt")
         target = td / "a.png"
@@ -123,6 +128,51 @@ class TestLabelTrainerV2Integration(unittest.TestCase):
         self.assertFalse((td / "b.txt").exists())  # 非 target 不写
         app._persist_v2_result.assert_called_once_with(res)
         app.save_classes.assert_called_once_with(silent=True)
+
+    def test_apply_v2_batch_result_remaps_old_labels_and_keeps_missing_classes(self):
+        tmp = tempfile.TemporaryDirectory(prefix="ltv2b_")
+        self.addCleanup(tmp.cleanup)
+        td = Path(tmp.name)
+        app = self._app()
+        app.ai_manifest = None
+        app._refresh_manifest_label = mock.Mock()
+        app.classes = ["猫", "鸟"]
+        app.material_descs = {"猫": "猫", "鸟": "鸟"}
+        app.material_metas = {}
+        app.sel_class = -1
+        app.dataset_root = td
+        app.project_root = td / "abcd1234"
+        app.project_store = FakeStore()
+        app.llm_cfg = {"model": "fake"}
+        app._persist_v2_result = mock.Mock()
+        app.save_classes = mock.Mock()
+        app._refresh_counts = mock.Mock()
+        app._refresh_classes = mock.Mock()
+        app._refresh_list = mock.Mock()
+        app._refresh_status = mock.Mock()
+        app.log = mock.Mock()
+        app._annot_cache = {}
+        app._label_boxes_cache = {}
+        app._img_pos = {}
+        app._sample_cache = None
+        app._ref_sig = None
+        app.cur = -1
+        app._img_display_name = lambda p: p.name
+        app._label_path = lambda p: td / (p.stem + ".txt")
+        old_img = td / "old.png"
+        new_img = td / "new.png"
+        app.images = [old_img, new_img]
+        (td / "old.txt").write_text("0 0.1 0.1 0.2 0.2\n1 0.5 0.5 0.2 0.2\n", "utf-8")
+        res = {"v2": True, "names": ["猫"], "desc": {"猫": "猫"}, "meta": {},
+               "aliases": {}, "frames": {"new.png": [["猫", 0.3, 0.3, 0.2, 0.2]]},
+               "tracks": [], "review": [], "stats": {"classes": 1}}
+        lt.App._apply_v2_batch_result(app, res, [new_img], 1.0)
+        # 既有物料「鸟」保留在原顺序；旧帧「猫」索引随新顺序映射，不丢框
+        self.assertEqual(app.classes, ["猫", "鸟"])
+        got_old = read_label_file(td / "old.txt")
+        self.assertEqual([b[0] for b in got_old], [0, 1])
+        got_new = read_label_file(td / "new.txt")
+        self.assertEqual(got_new[0][0], 0)
 
     def test_v2_routing_for_batch_and_single(self):
         app = self._app()

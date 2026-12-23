@@ -14,11 +14,13 @@ if str(_TRAINER) not in sys.path:
     sys.path.insert(0, str(_TRAINER))
 
 import label_trainer as lt  # noqa: E402
+from trainer_ui.mixins.dataset_mixin import DatasetMixin  # noqa: E402
 from trainer_ui.mixins.material_tree_mixin import MaterialTreeMixin  # noqa: E402
 
 
 class _FakeApp:
     reorder_classes = MaterialTreeMixin.reorder_classes
+    _invalidate_label_caches = DatasetMixin._invalidate_label_caches
 
     def __init__(self, root):
         self.project_root = root
@@ -34,6 +36,8 @@ class _FakeApp:
         self.sel_class = 0
         self.sel_box = -1
         self._label_boxes_cache = {str(self.images[0]): [[0, 0.1, 0.1, 0.2, 0.2]]}
+        self._annot_cache = {str(self.images[0]): True}
+        self._img_pos = {}
         self._sample_cache = {"_key": ("旧",)}
         self._ref_sig = ("旧",)
         self.events = []

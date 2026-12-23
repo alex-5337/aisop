@@ -262,12 +262,7 @@ class MaterialTreeMixin:
             self.sel_class = max(0, min(self.sel_class, n - 1))
         self.sel_box = -1
         # 标签文件已按新顺序重写，必须清掉旧的标注缓存与示例缓存，否则界面仍用旧索引查框会错位
-        try:
-            self._label_boxes_cache.clear()
-        except Exception:
-            pass
-        self._sample_cache = None
-        self._ref_sig = None
+        self._invalidate_label_caches()
         self.save_classes(silent=True)
         if self.project_root is not None:
             self._load_manifest()

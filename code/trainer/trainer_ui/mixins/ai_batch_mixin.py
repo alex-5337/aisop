@@ -371,9 +371,27 @@ class AiBatchMixin:
 
     def _apply_v2_batch_result(self, res, targets, elapsed):
         """把 v2 批量结果同步到 UI 并写入 targets 的 YOLO 标签。"""
+        old_names = list(self.classes)
+        old_manifest = self.ai_manifest if isinstance(self.ai_manifest, dict) else {}
+        new_names = [n for n in (res.get("names") or []) if n]
+        # 批量只写未标注子集：保留既有物料与顺序，避免旧标注索引在替换清单后错位/丢类
+        missing = [n for n in old_names if n not in new_names]
+        if missing:
+            new_names.extend(missing)
+            res["names"] = new_names
+            descs = dict(res.get("desc") or {})
+            metas = dict(res.get("meta") or {})
+            refs = dict(res.get("refs") or {})
+            old_refs = old_manifest.get("refs") or {}
+            for n in missing:
+                descs.setdefault(n, self.material_descs.get(n, ""))
+                if self.material_metas.get(n):
+                    metas.setdefault(n, dict(self.material_metas.get(n) or {}))
+                if n not in refs and old_refs.get(n):
+                    refs[n] = old_refs[n]
+            res["desc"], res["meta"], res["refs"] = descs, metas, refs
         self.ai_manifest = res
         self._refresh_manifest_label()
-        new_names = [n for n in (res.get("names") or []) if n]
         descs = res.get("desc") or {}
         metas = res.get("meta") or {}
         self.classes = list(new_names)
@@ -399,6 +417,7 @@ class AiBatchMixin:
         idx = {n: i for i, n in enumerate(self.classes)}
         frames = res.get("frames") or {}
         n_written = 0
+        target_set = set(str(p) for p in targets)
         for p in targets:
             rel = self._img_display_name(p)
             raw = frames.get(rel) or []
@@ -417,6 +436,31 @@ class AiBatchMixin:
             write_label_file(self._label_path(p), boxes)
             self._set_label_cache(p, boxes)
             n_written += 1
+        # 非 target 帧的既有标注按物料名映射到新清单索引（仅物料顺序变化时需改写）
+        if old_names and old_names != new_names:
+            for p in self.images:
+                if str(p) in target_set:
+                    continue
+                lp = self._label_path(p)
+                if not lp.exists():
+                    continue
+                lines, changed = [], False
+                for ln in lp.read_text("utf-8").splitlines():
+                    f = ln.split()
+                    if len(f) < 5:
+                        continue
+                    c = int(float(f[0]))
+                    nm = old_names[c] if 0 <= c < len(old_names) else None
+                    nc = idx.get(nm)
+                    if nc is None:
+                        continue
+                    if nc != c:
+                        changed = True
+                        f[0] = str(nc)
+                    lines.append(" ".join(f))
+                if changed:
+                    lp.write_text("".join(k + "\n" for k in lines), "utf-8")
+        self._invalidate_label_caches()
         self._refresh_counts()
         self._refresh_classes()
         self._refresh_list()

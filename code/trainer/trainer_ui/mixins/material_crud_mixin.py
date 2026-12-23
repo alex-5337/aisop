@@ -461,13 +461,12 @@ class MaterialCrudMixin:
         self.counts = [0] * len(self.classes)
         if 0 <= self.cur < len(self.images):
             self.boxes = [[new_index.get(b[0], 0), *b[1:]] for b in self.boxes]
+        if hasattr(self, "_undo"):
+            self._undo = [[[new_index.get(b[0], 0), *b[1:]] for b in snap]
+                          for snap in self._undo]
         self.sel_class = max(0, min(self.sel_class, len(self.classes) - 1))
         self.sel_box = -1
-        self._refresh_counts()
-        self._refresh_classes()
-        self._refresh_list()
-        self._redraw()
-        self._refresh_status()
+        self._invalidate_label_caches()
         self.save_classes(silent=True)
         self._prune_unused_kinds()
         if self.project_root is not None:
@@ -477,10 +476,15 @@ class MaterialCrudMixin:
                     self.project_store.add_material_aliases(
                         pid, {n: target for n in source_names})
                 self._purge_material_artifacts(source_names)
-                self._load_manifest()  # 别名/物料变更后刷新基准视图
             except Exception as e:
                 self.log(f"别名登记失败：{e}")
+        if self.project_root is not None:
+            self._load_manifest()  # 别名/物料变更后刷新基准视图
+        self._refresh_counts()
         self._refresh_classes()
+        self._refresh_list()
+        self._redraw()
+        self._refresh_status()
         self.log(f"已合并物料：{'、'.join(source_names)} → {target}"
                  f"（改写标注框 {changed_boxes} 个）")
 
@@ -521,17 +525,21 @@ class MaterialCrudMixin:
         for n in names:
             self.material_descs.pop(n, None)
             self.material_metas.pop(n, None)
+        if hasattr(self, "_undo"):
+            self._undo = [[[new_index[b[0]], *b[1:]] for b in snap if b[0] in new_index]
+                          for snap in self._undo]
         self.sel_class = max(0, min(self.sel_class, len(self.classes) - 1))
         self.sel_box = -1
+        self._invalidate_label_caches()
+        self.save_classes(silent=True)
+        self._prune_unused_kinds()
+        if self.project_root is not None:
+            self._purge_material_artifacts(names)
+        if self.project_root is not None:
+            self._load_manifest()  # 统一物料清单变更后刷新基准视图
         self._refresh_counts()
         self._refresh_classes()
         self._refresh_list()
         self._redraw()
         self._refresh_status()
-        self.save_classes(silent=True)
-        self._prune_unused_kinds()
-        if self.project_root is not None:
-            self._purge_material_artifacts(names)
-            self._load_manifest()  # 统一物料清单变更后刷新基准视图
-        self._refresh_classes()
         self.log(f"已删除物料「{'、'.join(names)}」及其标注")
