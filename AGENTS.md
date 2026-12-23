@@ -162,12 +162,13 @@ Get-ChildItem code\trainer -Recurse -Filter *.py |
 
 | 原文件 | 拆前行数 | 状态 | 产物模块（拆后行数） |
 | --- | --- | --- | --- |
-| `ltcore/llm_v2/pipeline.py` | 2238 | 已拆清 | `pipeline.py`(993，仅编排)、`detect.py`(137)、`kindbucket.py`(315)、`globalmerge.py`(390)、`paper.py`(301)、`writeback.py`(41)、`_shared.py`(107)；共用工具追加至 `geometry.py`/`imaging.py` |
+| `ltcore/llm_v2/pipeline.py` | 2238 | 已拆清 | `pipeline.py`(539，仅编排)、`confirm.py`(218)、`bucketjob.py`(171)、`detect.py`(137)、`kindbucket.py`(287)、`globalmerge.py`(422)、`recheck.py`(357，替代 paper.py)、`entity.py`(148)、`writeback.py`(170)、`_shared.py`(116)；共用工具追加至 `geometry.py`/`imaging.py` |
 | `trainer_ui/mixins/ai_mixin.py` | 1501 | 已拆清 | `ai_mixin.py`(13，组合类)、`ai_settings_mixin.py`(352)、`ai_manifest_mixin.py`(284)、`ai_batch_mixin.py`(435)、`ai_review_mixin.py`(543) |
 | `trainer_ui/mixins/material_mixin.py` | 1049 | 已拆清 | `material_mixin.py`(12，组合类)、`material_tree_mixin.py`(274)、`material_crud_mixin.py`(537)、`material_io_mixin.py`(298) |
 | `tests/test_llm_v2.py` | 1402 | 已拆清 | `test_llm_v2_pipeline.py`(539)、`test_llm_v2_detect.py`(260)、`test_llm_v2_ontology.py`(180)、`test_llm_v2_kindmerge.py`(173)、`test_llm_v2_postprocess.py`(153)、`test_llm_v2_dictionary.py`(121)、共享夹具 `v2_fixtures.py`(66) |
 
-备注：`pipeline.py` 993 行中编排函数本体约 890 行，纯移动约束下不可再拆；
-后续若需向其新增逻辑，先按第 2 节预警规则把编排函数按阶段抽为子函数再新增。
+备注：`pipeline.py` 已于 2026-12-23 第二轮按阶段抽离辅助逻辑降至 539 行（编排函数保留在
+`pipeline.py`，`confirm.py`/`bucketjob.py`/`recheck.py`/`entity.py` 承担阶段职责）；
+后续若需向其新增逻辑，仍须按第 2 节预警规则保持单文件 < 800 行。
 
 拆分完成后必须更新本台账（状态改「已拆清」并记录产物模块），台账不清零不销项。
