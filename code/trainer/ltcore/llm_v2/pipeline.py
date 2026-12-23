@@ -221,7 +221,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if auto_add:
         merged, global_merge_groups = global_merge(
             cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
-            project_root, ask_json, w, cancel, progress, on_log)
+            project_root, ask_json, w, cancel, progress, on_log,
+            cache=cache, pid=pid)
 
     diffusion_merged, diffusion_tracks = 0, 0
     if auto_add and merged:
@@ -311,7 +312,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             cfg, final_entries, obs_by_id, project_root=project_root,
             img_cache=img_cache, ask_json=ask_json, auto_add=auto_add,
             w=w, cancel=cancel, progress=progress, on_log=on_log,
-            instances=obs_instances)
+            instances=obs_instances, cache=cache, pid=pid)
 
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)

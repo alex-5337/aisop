@@ -5,10 +5,12 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter, defaultdict
 from PIL import Image
 
-from .prompts import build_recheck_box_prompt
+from .prompts import RECHECK_BOX_PROMPT, build_recheck_box_prompt
 from .geometry import _run_pool
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import fine_grained_conflict
@@ -25,6 +27,7 @@ from ._shared import (
     _entry_samples,
     _image_range_label,
     _median_box,
+    _obs_sig_part,
     _rep_obs_of,
 )
 
@@ -202,12 +205,27 @@ def _apply_member_changes(entries, moved_out, moved_in):
         e["cand_members"] = newc
 
 
+def _recheck_box_sig(cfg, plan, oid, old_name, o):
+    """单框复判的确定性签名：模型 + 提示词 + 类样例 + 该框自身。
+
+    按框而非按批次入签：每框判定只依赖类样例与该框，与同批其他框无关，
+    批次重组不会使缓存失效。
+    """
+    payload = {"model": cfg.get("model"), "prompt": RECHECK_BOX_PROMPT,
+               "classes": plan["class_lines"], "class_sig": plan["class_sig"],
+               "box": [oid, old_name, _obs_sig_part(o)]}
+    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                  default=str).encode("utf-8")).hexdigest()
+
+
 def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache, ask_json,
-                               on_log=None, w=8, cancel=None, progress=None):
+                               on_log=None, w=8, cancel=None, progress=None,
+                               cache=None, pid=None):
     """样例图逐框复核：易混类组按类别示例图逐框重判，改类或转复核。
 
     各易混组由类别连通分量划分、互不相交，组间无依赖：把所有组的批次合并成一份
     任务一次性并发提交（并发度 w），完成后按组回放改类/复核结果。
+    输入未变的批次复用缓存结果，不再重问大模型以省 token。
     """
     groups = _confusable_groups(entries, obs_by_id)
     if not groups:
@@ -217,6 +235,7 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
     for group in groups:
         base_imgs = []
         class_lines = []
+        class_sig = []
         name_map = {}
         class_geom = {}
         for e in group:
@@ -232,6 +251,7 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
             if not samples:
                 rep = _rep_obs_of(e, obs_by_id)
                 samples = [rep] if rep else []
+            class_sig.extend([_obs_sig_part(s) for s in samples])
             imgs = []
             for s in samples:
                 im = _obs_crop_im(s, img_cache, project_root)
@@ -257,7 +277,8 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
                    for i in range(0, len(tasks), RECHECK_BATCH_SIZE)]
         gi = len(plans)
         plans.append({"base_imgs": base_imgs, "class_lines": class_lines,
-                      "name_map": name_map, "class_geom": class_geom, "batches": batches})
+                      "class_sig": class_sig, "name_map": name_map,
+                      "class_geom": class_geom, "batches": batches})
         for bi in range(len(batches)):
             jobs.append((gi, bi))
     if not jobs:
@@ -270,23 +291,52 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
         gi, bi = job
         plan = plans[gi]
         batch = plan["batches"][bi]
+        result = {}
+        todo = []   # (原批次序号k, oid, old_name, o, sig, key)
+        for k, (oid, old_name, o) in enumerate(batch, 1):
+            if cache is not None and pid:
+                sig = _recheck_box_sig(cfg, plan, oid, old_name, o)
+                key = "v2recheck_box:%d" % oid
+                try:
+                    hit = cache.inv_cache_get(pid, key, sig)
+                except Exception:
+                    hit = None
+                if hit is not None and isinstance(hit[2], dict) and hit[2].get("cls"):
+                    result[k] = hit[2]["cls"]
+                    continue
+                todo.append((k, oid, old_name, o, sig, key))
+            else:
+                todo.append((k, oid, old_name, o, None, None))
+        if not todo:
+            return result
         test_lines = []
         imgs = list(plan["base_imgs"])
         cur = len(imgs) + 1
-        for k, (oid, old_name, o) in enumerate(batch, 1):
+        for j, (_k, _oid, old_name, o, _sig, _key) in enumerate(todo, 1):
             im = _obs_crop_im(o, img_cache, project_root)
             imgs.append(_prep_llm_crop(im) if im is not None
                         else Image.new("RGB", (64, 64), (128, 128, 128)))
             asp = _box_aspect(o.get("box") or [0, 0, 1, 1])
             test_lines.append("- 待判定 %d：原类别=%s；外框长短边比=%.2f；样例图=%s" % (
-                k, old_name, _aspect_elongation(asp), _image_range_label(cur, 1)))
+                j, old_name, _aspect_elongation(asp), _image_range_label(cur, 1)))
             cur += 1
-        prompt = build_recheck_box_prompt(plan["class_lines"], test_lines, len(batch))
+        prompt = build_recheck_box_prompt(plan["class_lines"], test_lines, len(todo))
         try:
             obj = ask_json(cfg, prompt, imgs)
-            return _parse_box_assignments(obj, len(batch))
+            parsed = _parse_box_assignments(obj, len(todo))
         except Exception:
-            return None
+            return result or None
+        for j, (k, oid, _old_name, _o, sig, key) in enumerate(todo, 1):
+            cls = parsed.get(j)
+            if not cls:
+                continue
+            result[k] = cls
+            if cache is not None and pid:
+                try:
+                    cache.inv_cache_put(pid, key, sig, [], {}, {"cls": cls})
+                except Exception:
+                    pass
+        return result
 
     res = _run_pool(jobs, _job, max(1, int(w)), cancel, progress, on_log, 10,
                     "易混类逐框复核")

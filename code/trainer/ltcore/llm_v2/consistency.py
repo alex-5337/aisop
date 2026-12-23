@@ -173,17 +173,17 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                         else:
                             asp_part = abs(le - math.log(max(proto[n][1], 1e-6))) / REBALANCE_ASPECT_SCALE
                         ds[n] = luma_part + asp_part
+                    luma_susp = ds[cur] > REBALANCE_MOVE_FAR
                     others = sorted((n for n in gnames if n != cur), key=lambda n: ds[n])
-                    if not others:
-                        continue
-                    best = others[0]
-                    if (ds[cur] > REBALANCE_MOVE_FAR and ds[best] < REBALANCE_MOVE_NEAR
-                            and ds[best] * REBALANCE_MOVE_RATIO < ds[cur]
-                            and not fine_grained_conflict(cur, meta_of.get(cur),
-                                                          best, meta_of.get(best))):
-                        reb_out[cur].add(oid)
-                        reb_in[best].add(oid)
-                        round_reb += 1
+                    if others:
+                        best = others[0]
+                        if (luma_susp and ds[best] < REBALANCE_MOVE_NEAR
+                                and ds[best] * REBALANCE_MOVE_RATIO < ds[cur]
+                                and not fine_grained_conflict(cur, meta_of.get(cur),
+                                                              best, meta_of.get(best))):
+                            reb_out[cur].add(oid)
+                            reb_in[best].add(oid)
+                            round_reb += 1
         if not (round_moved or round_flagged or round_outlier or round_reb):
             break
         all_out, all_in = defaultdict(set), defaultdict(set)
@@ -212,10 +212,11 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
 
 def run_consistency(cfg, entries, obs_by_id, project_root=None, img_cache=None,
                     ask_json=None, auto_add=True, w=8, cancel=None, progress=None,
-                    on_log=None, instances=None):
+                    on_log=None, instances=None, cache=None, pid=None):
     """阶段三一致性统一入口：框级外观一致性 → 易混类 LLM 复判 → 跨帧实例一致性。
 
     返回 (entries, 统计字典)；统计键与旧版分段 pass 保持一致，便于评测对比。
+    易混类复判与全局归并一样复用缓存，输入不变时不再重问大模型以省 token。
     """
     stats = {"proto_reassigned": 0, "proto_reviewed": 0,
              "recheck_reassigned": 0, "recheck_reviewed": 0, "recheck_rebalanced": 0,
@@ -234,7 +235,8 @@ def run_consistency(cfg, entries, obs_by_id, project_root=None, img_cache=None,
         try:
             entries, moved, reviewed = _refine_confusable_classes(
                 cfg, entries, obs_by_id, project_root, img_cache, ask_json,
-                on_log=on_log, w=w, cancel=cancel, progress=progress)
+                on_log=on_log, w=w, cancel=cancel, progress=progress,
+                cache=cache, pid=pid)
             stats["recheck_reassigned"] = moved
             stats["recheck_reviewed"] = reviewed
         except Exception as ex:

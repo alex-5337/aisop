@@ -1,6 +1,8 @@
 """跨品类归并：同名/近名合并、全局重复分组、强重复类归并与归并结果落地。"""
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import defaultdict
 
 import numpy as np
@@ -9,7 +11,7 @@ from PIL import Image
 from ..config import ONTOLOGY_FIELDS, is_invalid_kind, is_valid_new_kind
 from ..llm import _iou
 from .geometry import _run_pool
-from .prompts import build_class_merge_prompt
+from .prompts import CLASS_MERGE_PROMPT, build_class_merge_prompt
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import (_definition_of, normalize_kind, fine_grained_conflict,
                          handedness_of, label_content_of)
@@ -36,6 +38,7 @@ from ._shared import (
     _image_range_label,
     _match_class_name,
     _median_box,
+    _obs_sig_part,
     _rep_obs_of,
 )
 
@@ -326,9 +329,38 @@ def _class_prompt_line(idx, entry, obs_by_id):
         idx, entry.get("name", ""), "；".join(bits), len(members), frames_n, aliases)
 
 
+def _class_merge_sig(cfg, group, merged, obs_by_id, samples_per):
+    """全局归并单组调用的确定性签名：模型 + 提示词 + 各类属性/成员/样例图。"""
+    parts = []
+    for idx in group:
+        ent = merged[idx]
+        samples = _entry_samples(ent, obs_by_id, samples_per)
+        parts.append({"name": ent.get("name"), "meta": ent.get("meta"),
+                      "aliases": ent.get("aliases"), "members": ent.get("members"),
+                      "samples": [_obs_sig_part(s) for s in samples]})
+    payload = {"model": cfg.get("model"), "prompt": CLASS_MERGE_PROMPT,
+               "samples_per": samples_per, "classes": parts}
+    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                  default=str).encode("utf-8")).hexdigest()
+
+
 def _class_merge_job(cfg, group, merged, obs_by_id, samples_per, img_cache,
-                     project_root, ask_json):
-    """跨品类归并单组调用：汇总各类样例图与说明，交给模型判断哪些类同物。"""
+                     project_root, ask_json, cache=None, pid=None):
+    """跨品类归并单组调用：汇总各类样例图与说明，交给模型判断哪些类同物。
+
+    输入未变时复用缓存结果，不再重问大模型（省 token 并稳定命名）。
+    """
+    sig = key = None
+    if cache is not None and pid:
+        sig = _class_merge_sig(cfg, group, merged, obs_by_id, samples_per)
+        all_ids = [i for idx in group for i in (merged[idx].get("members") or [])]
+        key = "v2gmerge:%d" % (min(all_ids) if all_ids else 0)
+        try:
+            hit = cache.inv_cache_get(pid, key, sig)
+        except Exception:
+            hit = None
+        if hit is not None and isinstance(hit[2], dict) and isinstance(hit[2].get("obj"), dict):
+            return hit[2]["obj"]
     sample_lists = []
     lines = []
     img_no = 1
@@ -350,7 +382,13 @@ def _class_merge_job(cfg, group, merged, obs_by_id, samples_per, img_cache,
             im = _obs_crop_im(s, img_cache, project_root)
             imgs.append(_prep_llm_crop(im) if im is not None
                         else Image.new("RGB", (64, 64), (128, 128, 128)))
-    return ask_json(cfg, prompt, imgs)
+    obj = ask_json(cfg, prompt, imgs)
+    if cache is not None and pid and isinstance(obj, dict):
+        try:
+            cache.inv_cache_put(pid, key, sig, [], {}, {"obj": obj})
+        except Exception:
+            pass
+    return obj
 
 
 def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
@@ -510,7 +548,8 @@ def _merge_same_name(entries):
 
 
 def global_merge(cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
-                 project_root, ask_json, w, cancel, progress=None, on_log=None):
+                 project_root, ask_json, w, cancel, progress=None, on_log=None,
+                 cache=None, pid=None):
     """跨品类全局归并统一入口：LLM 分组归并 + 同名整理 + 高置信强重复吸收。
 
     返回 (归并后条目, 候选组数)。
@@ -530,7 +569,8 @@ def global_merge(cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
             samples_per = max(1, min(GLOBAL_SAMPLES_PER_CLASS,
                                      MAX_MERGE_IMAGES // max(1, len(g))))
             return _class_merge_job(cfg, g, merged, obs_by_id, samples_per,
-                                    img_cache, project_root, ask_json)
+                                    img_cache, project_root, ask_json,
+                                    cache=cache, pid=pid)
 
         gres = _run_pool(list(range(len(groups))), _job, w, cancel,
                          progress, on_log, 5, "跨品类归并")
