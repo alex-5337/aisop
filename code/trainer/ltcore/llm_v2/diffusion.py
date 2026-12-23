@@ -14,6 +14,7 @@ from collections import defaultdict
 import numpy as np
 
 from .geometry import _area
+from .dictionary import fine_grained_conflict
 from .globalmerge import _merge_entries
 from .kindmerge import (
     _aspects_compatible,
@@ -70,6 +71,9 @@ def _entry_nonrigid(info):
 
 def _entries_compatible(a, b):
     """跨类软兼容：材质大类无交集才否决（混合/不确定材质不硬否决），形态/单多股/接头冲突否决。"""
+    if fine_grained_conflict(a.get("name"), {"structure": a.get("structure")},
+                             b.get("name"), {"structure": b.get("structure")}):
+        return False
     ca = material_cats(a.get("material"), a.get("name"))
     cb = material_cats(b.get("material"), b.get("name"))
     if ca and cb and not (ca & cb):

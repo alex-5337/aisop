@@ -10,7 +10,8 @@ from ..config import ONTOLOGY_FIELDS, is_invalid_kind, is_valid_new_kind
 from ..llm import _iou
 from .prompts import build_class_merge_prompt
 from .imaging import _obs_crop_im, _prep_llm_crop
-from .dictionary import _definition_of, normalize_kind
+from .dictionary import (_definition_of, normalize_kind, fine_grained_conflict,
+                         handedness_of, label_content_of)
 from .kindmerge import (
     EMB_MATCH_MIN,
     parse_kind_classes,
@@ -39,11 +40,31 @@ GLOBAL_BOX_IOU = 0.35
 MAX_GLOBAL_MERGE_GROUP = 12
 
 
+def _inherit_fine_grained(target, other):
+    """无内容类与有内容类合并时继承有内容一侧的类名/结构。
+
+    防止「有内容→无内容→另一内容」的 launder 式跨内容合并：中间类必须 carrying 内容，
+    后续否决才能识别。
+    """
+    tc = (handedness_of(target.get("name"), target.get("meta")),
+          label_content_of(target.get("name"), target.get("meta")))
+    oc = (handedness_of(other.get("name"), other.get("meta")),
+          label_content_of(other.get("name"), other.get("meta")))
+    if tc == ("", "") and oc != ("", ""):
+        old = target["name"]
+        target["name"] = other["name"]
+        other["name"] = old
+        om = other.get("meta") or {}
+        if om.get("structure"):
+            target.setdefault("meta", {})["structure"] = om["structure"]
+
+
 def _merge_entries(target, other):
     if len(other.get("name", "")) < len(target.get("name", "")):
         old_target_name = target["name"]
         target["name"] = other["name"]
         other["name"] = old_target_name
+    _inherit_fine_grained(target, other)
     old_name = other.get("name")
     if old_name and old_name != target["name"]:
         if old_name not in target.setdefault("aliases", []):
@@ -72,6 +93,7 @@ def _merge_entries(target, other):
 
 def _absorb_entry(target, other):
     """把 other 并入 target，保留 target 的规范名与主要元数据。"""
+    _inherit_fine_grained(target, other)
     old_name = str(other.get("name") or "").strip()
     if old_name and old_name != target.get("name"):
         if old_name not in target.setdefault("aliases", []):
@@ -202,6 +224,12 @@ def _class_essence_conflict(entries, obs_by_id):
         return True
     if singles and bundles:
         return True
+    # 手性/标签内容否决：镜像件、不同承载内容（含有无之别）即使材质用途相同也不得合并
+    for i in range(len(entries)):
+        for j in range(i + 1, len(entries)):
+            if fine_grained_conflict(entries[i].get("name"), entries[i].get("meta"),
+                                     entries[j].get("name"), entries[j].get("meta")):
+                return True
     return False
 
 

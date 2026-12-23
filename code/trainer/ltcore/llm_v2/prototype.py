@@ -12,6 +12,7 @@ from collections import defaultdict
 
 import numpy as np
 
+from .dictionary import fine_grained_conflict
 from .kindmerge import _obs_emb, _unit_vec
 from .recheck import _apply_member_changes
 
@@ -54,6 +55,7 @@ def _prototype_reassign_classes(entries, obs_by_id, rounds=PROTO_ROUNDS,
         protos = _class_prototypes(entries, obs_by_id)
         if len(protos) < 2:
             break
+        meta_of = {e["name"]: e.get("meta") or {} for e in entries}
         names = list(protos)
         idx_of = {n: i for i, n in enumerate(names)}
         mat = np.stack([protos[n]["vec"] for n in names], axis=0)
@@ -84,6 +86,14 @@ def _prototype_reassign_classes(entries, obs_by_id, rounds=PROTO_ROUNDS,
                     margin = best_sim - second_sim
                     gap = best_sim - cur_sim
                     if best_sim >= PROTO_MATCH_SIM and margin >= PROTO_MATCH_MARGIN:
+                        if fine_grained_conflict(cur, meta_of.get(cur),
+                                                 best, meta_of.get(best)):
+                            # 手性/标识内容不同：不得改类，转人工复核
+                            flagged_out[cur].add(oid)
+                            o.setdefault("review", []).append(
+                                "手性/标签内容与目标类不同，待人工确认")
+                            round_flagged += 1
+                            continue
                         moves_out[cur].add(oid)
                         moves_in[best].add(oid)
                         round_moved += 1

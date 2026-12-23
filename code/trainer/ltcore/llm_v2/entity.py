@@ -18,6 +18,7 @@ from collections import Counter, defaultdict
 
 import numpy as np
 
+from .dictionary import fine_grained_conflict
 from .geometry import _area, _geom_score, _hungarian_pairs, _predict_box
 from .imaging import _obs_crop_im
 from .kindmerge import _box_aspect, _hash_dist_safe
@@ -341,7 +342,9 @@ def _correct_instance_consistency(entries, obs_by_id, drop_empty=True, on_log=No
     （与候选多视图聚合复用同一份实例关联结果，避免重复计算）。
     """
     cls_of = {}
+    meta_of = {}
     for e in entries:
+        meta_of[e["name"]] = e.get("meta") or {}
         for oid in e.get("members") or []:
             cls_of[oid] = e["name"]
     if not cls_of:
@@ -367,6 +370,16 @@ def _correct_instance_consistency(entries, obs_by_id, drop_empty=True, on_log=No
         if share >= ENTITY_DOMINANT_SHARE and dom_n >= 2:
             for oid, c in assigned:
                 if c != dominant:
+                    if fine_grained_conflict(c, meta_of.get(c),
+                                             dominant, meta_of.get(dominant)):
+                        # 手性/标识内容与主导类不同：不并入，转人工复核
+                        moved_out[c].add(oid)
+                        o = obs_by_id.get(oid)
+                        if o is not None:
+                            o.setdefault("review", []).append(
+                                "同实例但手性/标签内容与主导类不同，待人工确认")
+                        reviewed += 1
+                        continue
                     moved_out[c].add(oid)
                     moved_in[dominant].add(oid)
                     reassigned += 1

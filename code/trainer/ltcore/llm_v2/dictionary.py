@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import re
+
 from ..config import (
     KIND_GENERIC_WORDS,
     KIND_INVALID_WORDS,
@@ -46,6 +48,56 @@ ONTOLOGY_LABEL_CONTENT_WORDS = ("叉号", "对勾", "箭头", "字母", "文字"
 GENERIC_CLASS_NAMES = ("包装", "支架", "配件", "零件", "部件", "组件", "器件", "物品", "物料", "物体")
 
 
+def handedness_of(name, meta=None):
+    """手性件左右判别：返回 'left'/'right'/''。左右镜像不可重合的不对称件须分为两类。"""
+    blob = str(name or "") + " " + str((meta or {}).get("structure") or "")
+    left = any(w in blob for w in ("左向", "左手", "左件", "左型", "左侧"))
+    right = any(w in blob for w in ("右向", "右手", "右件", "右型", "右侧"))
+    if not left and not right and any(w in blob for w in ("手性", "镜像")):
+        left = "左" in blob
+        right = "右" in blob
+    if left and not right:
+        return "left"
+    if right and not left:
+        return "right"
+    return ""
+
+
+def label_content_of(name, meta=None):
+    """标签/标识承载内容归一：标签/贴纸/标牌及表面带不同字母/数字/二维码/条码
+    标记的物料须分为不同物料；无承载内容返回 ''。
+    """
+    n = str(name or "")
+    blob = n + " " + str((meta or {}).get("structure") or "")
+    for t in ("二维码", "条码", "叉号", "对勾", "箭头", "图案"):
+        if t in blob:
+            return t
+    m = re.search(r"([A-Za-z0-9]+)(?:字母|数字)?(?:标识|标签|贴纸|标牌|标)", blob)
+    if m:
+        return m.group(1).upper()
+    for t in ("字母", "数字", "文字"):
+        if t in blob:
+            return t
+    if any(t in n for t in ("标签", "贴纸", "标牌")):
+        return "标签"
+    return ""
+
+
+def fine_grained_conflict(name_a, meta_a, name_b, meta_b):
+    """细粒度物料归并/改类否决：双方均已判定且手性/标签内容不同即 True。
+
+    镜像件与不同内容标记必须始终是两个物料；未判定一侧可并入已判定类
+    （同一物体部分视图看不到标记），保覆盖率。
+    """
+    ha = handedness_of(name_a, meta_a)
+    hb = handedness_of(name_b, meta_b)
+    if ha and hb and ha != hb:
+        return True
+    la = label_content_of(name_a, meta_a)
+    lb = label_content_of(name_b, meta_b)
+    return bool(la and lb and la != lb)
+
+
 def validate_ontology(names, desc, meta, baseline=(), kinds=None):
     """程序化本体校验（仅新增类；基线类为用户/历史认可，不重复挑刺）。
 
@@ -61,12 +113,15 @@ def validate_ontology(names, desc, meta, baseline=(), kinds=None):
         issues = []
         if not 2 <= len(n) <= 10:
             issues.append("名称长度不在2~10字")
+        mt = meta.get(n) or {}
         hit = [w for w in ONTOLOGY_ACCIDENTAL_WORDS if w in n]
+        if handedness_of(n, mt):
+            # 手性件的左/右是本质区分特征，不算偶然方位词
+            hit = [w for w in hit if w not in ("左", "右")]
         if hit:
             issues.append("名称含偶然属性词：" + "/".join(hit))
         if n in GENERIC_CLASS_NAMES:
             issues.append("名称过于宽泛，缺少本质区分特征")
-        mt = meta.get(n) or {}
         blob = n + str(desc.get(n, "") or "") + str(mt.get("structure", "") or "")
         if "标签" in n and any(t in blob for t in ("标签", "贴纸", "标牌")):
             if not any(t in n for t in ONTOLOGY_LABEL_CONTENT_WORDS):
@@ -156,6 +211,9 @@ __all__ = [
     "_candidate_line",
     "ONTOLOGY_ACCIDENTAL_WORDS",
     "ONTOLOGY_LABEL_CONTENT_WORDS",
+    "handedness_of",
+    "label_content_of",
+    "fine_grained_conflict",
     "KIND_INVALID_WORDS",
     "KIND_GENERIC_WORDS",
     "is_invalid_kind",

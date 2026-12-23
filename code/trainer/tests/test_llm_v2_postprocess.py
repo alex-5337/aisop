@@ -25,12 +25,14 @@ class TestPostprocessV2(unittest.TestCase):
         self.assertEqual(kept[0]["box"], [0.1, 0.1, 0.2, 0.2])
 
     def test_canonical_class_name_and_compound(self):
-        self.assertEqual(llm_v2.canonical_class_name("带U标识弧形支架"), "弧形支架")
-        self.assertEqual(llm_v2.canonical_class_name("带T标识弧形支架"), "弧形支架")
+        # 标识/标签承载内容是本质区分特征，保留；颜色/缠绕修饰仍剥离
+        self.assertEqual(llm_v2.canonical_class_name("带U标识弧形支架"), "带U标识弧形支架")
+        self.assertEqual(llm_v2.canonical_class_name("带T标识弧形支架"), "带T标识弧形支架")
         self.assertEqual(llm_v2.canonical_class_name("黑色塑料支架"), "塑料支架")
-        self.assertEqual(llm_v2.canonical_class_name("带R标塑料支架"), "塑料支架")
-        self.assertEqual(llm_v2.canonical_class_name("带二维码标签线缆"), "线缆")
-        self.assertEqual(llm_v2.canonical_class_name("二维码线缆"), "线缆")
+        self.assertEqual(llm_v2.canonical_class_name("带R标塑料支架"), "带R标塑料支架")
+        self.assertEqual(llm_v2.canonical_class_name("黑色带U标识弧形支架"), "带U标识弧形支架")
+        self.assertEqual(llm_v2.canonical_class_name("带二维码标签线缆"), "带二维码标签线缆")
+        self.assertEqual(llm_v2.canonical_class_name("U字母标签"), "U字母标签")
         self.assertEqual(llm_v2.canonical_class_name("胶带捆扎长条纸包"), "长条纸包")
         self.assertEqual(llm_v2.canonical_class_name("牛皮纸胶带封口包装"), "牛皮纸包装")
         self.assertTrue(llm_v2.is_compound_class_name("胶带封装箱内物品"))
@@ -100,16 +102,20 @@ class TestPostprocessV2(unittest.TestCase):
                 {"track_id": 3, "class": "黑色塑料支架", "views": [], "review": [],
                  "members": [{"frame": "f0.jpg", "box": [.3, .1, .2, .2], "confidence": "high"}]},
                 {"track_id": 4, "class": "胶带封装箱内物品", "views": [], "review": [],
-                 "members": [{"frame": "f0.jpg", "box": [.7, .1, .2, .2], "confidence": "high"}]}],
+                 "members": [{"frame": "f0.jpg", "box": [.7, .1, .2, .2], "confidence": "high"}]},
+                {"track_id": 5, "class": "带R标塑料支架", "views": [], "review": [],
+                 "members": [{"frame": "f0.jpg", "box": [.7, .5, .2, .2], "confidence": "high"}]}],
             "review": [], "stats": {}}
         out = llm_v2.postprocess_v2_result(res)
-        self.assertEqual(out["names"], ["弧形支架", "塑料支架"])
+        # 不同标识内容（U/T/R）是本质区分特征，不再并入无标识同名类
+        self.assertEqual(out["names"], ["带U标识弧形支架", "带T标识弧形支架",
+                                        "塑料支架", "带R标塑料支架"])
         self.assertNotIn("零框杂物", out["names"])
         self.assertNotIn("胶带封装箱内物品", out["names"])
-        self.assertEqual(len(out["frames"]["f0.jpg"]), 3)
+        self.assertEqual(len(out["frames"]["f0.jpg"]), 4)
         self.assertEqual(out["stats"]["unresolved"], 1)
         self.assertIn("深色塑料支架", out["desc"]["塑料支架"])
-        self.assertTrue(out["desc"]["弧形支架"])
+        self.assertTrue(out["desc"]["带U标识弧形支架"])
         self.assertEqual(out["stats"]["dropped_compound_tracks"], 1)
 
     def test_lexicon_can_merge_existing_class_by_alias(self):

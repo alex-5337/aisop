@@ -34,9 +34,6 @@ MAX_VIEWS_KEEP = 3
 _ACCIDENTAL_COLORS = ("红", "橙", "黄", "绿", "青", "蓝", "紫", "白", "黑", "灰", "棕", "褐", "粉")
 _PACK_MODIFIERS = ("胶带封装", "胶带封口", "胶带捆扎", "胶带缠绕", "胶带封合",
                    "牛皮纸胶带", "牛皮纸包装", "牛皮纸", "条纹")
-_MARKER_RE = re.compile(r"带[A-Za-z0-9](?:型)?(?:标识|标)")
-_LETTER_LABEL_RE = re.compile(r"(?:带)?字母标识")
-_QR_PREFIX_RE = re.compile(r"^(?:带)?二维码(?:标签)?")
 _COMPOUND_RE = re.compile(r"(?:内物品|内含物|内部物品|箱内物品|组合场景)")
 
 
@@ -132,17 +129,15 @@ def split_tracks_on_jumps(tracks, area_ratio=SPLIT_AREA_RATIO,
 
 
 def canonical_class_name(name):
-    """规范类名：去掉颜色、印刷字母、二维码/标签前缀、胶带/牛皮纸等缠绕修饰。"""
+    """规范类名：只剥离颜色、胶带/牛皮纸等缠绕修饰等偶然词。
+
+    标签/标识承载内容（字母/数字/二维码/条码，含物料表面「带U标识」类标记）
+    与左向/右向手性词是本质区分特征，原样保留，不得剥离。
+    """
     n = str(name or "").strip()
     if not n:
         return n
     orig = n
-    n = _MARKER_RE.sub("", n)
-    n = _LETTER_LABEL_RE.sub("", n)
-    n = n.replace("带二维码标签", "").replace("带标签", "")
-    m = _QR_PREFIX_RE.match(n)
-    if m and len(n) - m.end() >= 2:
-        n = n[m.end():]
     for c in _ACCIDENTAL_COLORS:
         if n.startswith(c) and len(n) > len(c) + 1:
             idx = len(c) + (1 if n[len(c):len(c) + 1] == "色" else 0)

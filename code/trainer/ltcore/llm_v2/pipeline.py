@@ -34,6 +34,8 @@ from .dictionary import (
     validate_ontology,
     normalize_kind,
     build_hierarchy,
+    handedness_of,
+    label_content_of,
 )
 from .kindmerge import summarize_meta
 from ._shared import (
@@ -313,7 +315,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if n_boxes == 0:
                 continue
             n_frames = len({o.get("frame") for o in ms})
-            if n_boxes < MIN_CLASS_BOXES or n_frames < MIN_CLASS_FRAMES:
+            # 标签内容/手性件是客户要求的细粒度物料，稀有也自动建类，不走小样本复核
+            fine_grained = bool(label_content_of(e["name"], e.get("meta"))) or bool(
+                handedness_of(e["name"], e.get("meta")))
+            if not fine_grained and (n_boxes < MIN_CLASS_BOXES or n_frames < MIN_CLASS_FRAMES):
                 tiny_classes.append((e["name"], n_boxes, n_frames))
                 tiny_boxes += n_boxes
                 reason = ("小样本类「%s」（%d框/%d帧）未自动建类，需人工确认"

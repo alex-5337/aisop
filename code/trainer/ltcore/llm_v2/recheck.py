@@ -12,6 +12,7 @@ from PIL import Image
 from .prompts import build_recheck_box_prompt
 from .geometry import _run_pool
 from .imaging import _obs_crop_im, _prep_llm_crop
+from .dictionary import fine_grained_conflict
 from .kindmerge import (
     _material_cat,
     _func_group,
@@ -325,13 +326,18 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
                     failed += 1
                     continue
                 if te["name"] != old_name:
+                    old_e = name_map.get(old_name) or name_map.get(
+                        "__canon__" + _class_name_key(old_name))
+                    if old_e is not None and fine_grained_conflict(
+                            old_name, old_e.get("meta"), te["name"], te.get("meta")):
+                        # 手性/标识内容不同：不得改类，转复核
+                        reviews.append((oid, old_name))
+                        continue
                     # 形态/亮度硬校验：长短边比按旋转不变口径比较；非刚性/不规则类
                     # （如异形纸包揉皱/旋转后轮廓变化）取消长宽比门控，避免正确改类被拦下。
                     ga = class_geom.get(te["name"]) or (None, None)
                     oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
                     oc = o.get("cluma")
-                    old_e = name_map.get(old_name) or name_map.get(
-                        "__canon__" + _class_name_key(old_name))
                     skip_aspect = _entry_nonrigid(te) or (
                         old_e is not None and _entry_nonrigid(old_e))
                     if ga[0] is not None and not skip_aspect and not _aspects_compatible(
@@ -374,6 +380,7 @@ def _rebalance_visual_outliers(entries, obs_by_id, on_log=None):
     for group in groups:
         proto = {}
         nonrigid_map = {}
+        meta_of = {e["name"]: e.get("meta") or {} for e in group}
         for e in group:
             nonrigid_map[e["name"]] = _entry_nonrigid(e)
             ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
@@ -410,7 +417,9 @@ def _rebalance_visual_outliers(entries, obs_by_id, on_log=None):
                     continue
                 best = others[0]
                 if (ds[cur] > REBALANCE_MOVE_FAR and ds[best] < REBALANCE_MOVE_NEAR
-                        and ds[best] * REBALANCE_MOVE_RATIO < ds[cur]):
+                        and ds[best] * REBALANCE_MOVE_RATIO < ds[cur]
+                        and not fine_grained_conflict(cur, meta_of.get(cur),
+                                                      best, meta_of.get(best))):
                     moves.append((oid, cur, best))
         if not moves:
             continue
