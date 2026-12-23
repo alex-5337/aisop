@@ -59,6 +59,8 @@ def _kind(prompt):
         return "classmerge"
     if "易混类别" in prompt:
         return "recheck"
+    if prompt.startswith("你是物料归类裁决员"):
+        return "tinyresolve"
     if "待检查帧" in prompt and "参考中的同一个物体" in prompt:
         return "gap"
     if "候选类别名" in prompt:

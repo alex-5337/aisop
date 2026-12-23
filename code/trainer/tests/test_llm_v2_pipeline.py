@@ -465,7 +465,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["stats"]["unresolved"], 0)
         self.assertEqual(res["aliases"].get("长条连接件"), "弧形支架")
 
-    def test_tiny_class_goes_review_instead_of_labeled(self):
+    def test_tiny_class_drop_goes_review(self):
         frames = self._make_seq(1, sub="vid_tiny")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -477,6 +477,8 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "trackname":
                 return {"usable": True, "name": "单件盒", "desc": "",
                         "meta": {"kind": "盒"}, "aliases": []}
+            if k == "tinyresolve":
+                return {"action": "drop", "reason": "单件无法确认"}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -488,6 +490,28 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["stats"]["unresolved"], 1)
         item = [r for r in res["review"] if r.get("kind") == "track"][0]
         self.assertTrue(any("小样本类" in x for x in item["reasons"]))
+
+    def test_tiny_class_keep_gets_labeled(self):
+        frames = self._make_seq(1, sub="vid_tinykeep")
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
+                                     "meta": {"kind": "盒"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "trackname":
+                return {"usable": True, "name": "单件盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
+            if k == "tinyresolve":
+                return {"action": "keep"}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        self.assertEqual(res["names"], ["单件盒"])
+        self.assertEqual(res["stats"]["tiny_reviewed"], 0)
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 1)
 
     def test_drop_multi_object_boxes_helper(self):
         entries = [

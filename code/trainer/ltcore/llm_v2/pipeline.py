@@ -35,8 +35,6 @@ from .dictionary import (
     validate_ontology,
     normalize_kind,
     build_hierarchy,
-    handedness_of,
-    label_content_of,
 )
 from .kindmerge import summarize_meta
 from ._shared import (
@@ -61,6 +59,7 @@ from .trackname import (
 )
 from .globalmerge import _merge_same_name, global_merge
 from .diffusion import diffusion_merge
+from .tinyresolve import resolve_tiny_classes
 from .consistency import run_consistency
 from .entity import link_instances
 from .visemb import load_obs_embeddings
@@ -250,37 +249,14 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         final_entries = sorted(
             merged, key=lambda e: (min(e["members"]) if e.get("members") else 10 ** 9,
                                    e["name"]))
-        # 长尾碎片治理：样本过少的类不自动建类，转入复核
-        tiny_classes = []
-        tiny_boxes = 0
-        kept = []
-        for e in final_entries:
-            ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
-            n_boxes = len(ms)
-            if n_boxes == 0:
-                continue
-            n_frames = len({o.get("frame") for o in ms})
-            # 标签内容/手性件是客户要求的细粒度物料，稀有也自动建类，不走小样本复核
-            fine_grained = bool(label_content_of(e["name"], e.get("meta"))) or bool(
-                handedness_of(e["name"], e.get("meta")))
-            if not fine_grained and (n_boxes < MIN_CLASS_BOXES or n_frames < MIN_CLASS_FRAMES):
-                tiny_classes.append((e["name"], n_boxes, n_frames))
-                tiny_boxes += n_boxes
-                reason = ("小样本类「%s」（%d框/%d帧）未自动建类，需人工确认"
-                          % (e["name"], n_boxes, n_frames))
-                tiny_entries.append({
-                    "name": e["name"], "members": list(e.get("members") or []),
-                    "reason": reason,
-                })
-                for o in ms:
-                    o["review_handled"] = True
-            else:
-                kept.append(e)
-        final_entries = kept
+        # 长尾碎片治理：小样本类经 LLM 裁决（并入大类/保留稀有/剔除假类），仅假类留复核
+        final_entries, dropped_tiny, tiny_boxes, n_tiny_drop = resolve_tiny_classes(
+            cfg, final_entries, obs_by_id, img_cache, project_root, ask_json,
+            MIN_CLASS_BOXES, MIN_CLASS_FRAMES, w, cancel, progress, on_log,
+            cache=cache, pid=pid)
+        tiny_entries.extend(dropped_tiny)
+        tiny_classes = dropped_tiny
         tiny_unresolved = tiny_boxes
-        if tiny_classes and on_log:
-            on_log("小样本类转复核：%d 类/%d 框（低于 %d 框或 %d 帧）"
-                   % (len(tiny_classes), tiny_boxes, MIN_CLASS_BOXES, MIN_CLASS_FRAMES))
 
     # 多物体大框过滤（框内包含 ≥2 个不同类的独立框）
     dropped_multi = set()

@@ -376,10 +376,33 @@ def build_recheck_box_prompt(class_lines, test_lines, n_tests):
             .replace("{n_tests}", str(int(n_tests))))
 
 
+TINY_RESOLVE_PROMPT = """你是物料归类裁决员。下面给出一个【样本很少的候选类】的名称、描述与最多4张样例裁剪图，
+以及当前已确认的【大类清单】（名称+描述）。请裁决该候选类：
+
+- merge：它与某个大类是【同一物料】（仅名称写法/视角/旋转/揉皱差异），给出该大类名称 target；
+- keep：它是【独立真实物料】，与所有大类都不同（尤其承载不同标识/字母数字/手性/单多股/接头结构），应保留建类；
+- drop：样例实为【背景/纸箱/操作员手臂衣物/显示器局部/他物】或严重模糊无法确认，不是独立物料，应剔除。
+
+判断 merge 必须样例与目标大类本质一致；拿不准是否同一物料时优先 keep（保留稀有真类），不要误并。
+只输出合法 JSON：{"action":"merge|keep|drop","target":"大类名（merge时必填，否则空）","reason":"一句话"}
+
+候选类：{tiny_line}
+样例图：{img_label}
+大类清单：
+{big_lines}"""
+
+
+def build_tiny_resolve_prompt(tiny_line, big_lines, img_count):
+    return (TINY_RESOLVE_PROMPT.replace("{tiny_line}", tiny_line)
+            .replace("{big_lines}", "\n".join(big_lines))
+            .replace("{img_label}", "第1~%d张" % max(1, img_count)))
+
+
 def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
                       TRACK_NAME_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
+                      TINY_RESOLVE_PROMPT,
                       DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
                       CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
                       str((cfg or {}).get("model", ""))])
