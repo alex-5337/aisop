@@ -1,24 +1,20 @@
-"""大模型标注流程 v2 新主线（品类先行合并）。
+"""大模型标注流程 v2 新主线（轨迹优先命名）。
 
-流程（4 个阶段）：
+流程（3 个阶段）：
 1. 找框与品类确认：每帧找框（框 + 本质属性 + 裁剪）→ 过滤场景大框 → kind 强制校验
    （空 / “其他/未知/未分类”等触发定向 AI 修复，仍无效记复核不写标签）→ 修复结果回写缓存、同帧同品类去重；
-2. 按品类合并成规范类别：按 kind 分桶，桶内用第一轮每个框自身的属性 + 裁剪图感知哈希聚类候选组，
-   再把候选摘要与代表图交给大模型合并/拆分命名；每个品类一个任务内完成「聚类 → 多图调用 → 解析」；
-3. 归并回写与复核：同名/近名跨品类归并、强制 kind、生成参考图与展示分组、写回标签、整理复核队列。
-轨迹仅按最终类别把框整理成界面可浏览的分组，不参与任何命名/归类判断；
-跨帧实例关联（几何连续性+外观特征）仅用于同一性取证与最终类别一致性校正，不参与 kind/命名判断。
+2. 轨迹多视图命名：跨帧实例关联（几何连续性+旋转鲁棒外观特征）画出全部轨迹（含单帧），
+   每条轨迹先按外观纯度拆分串号视图，再采样跨帧差异最大的多张裁剪图一次喂给大模型，
+   量身定制类名/本质属性/品类；命名只依据该轨迹自身的视图与属性；
+3. 归并回写与复核：轨迹间同名/近名归并、跨类全局归并、强制 kind、生成参考图与展示分组、
+   写回标签、整理复核队列。
 
 本模块不依赖 Tk、不直接写数据库；数据库缓存的读写通过传入的 cache 对象完成。
 """
 from __future__ import annotations
 
-import hashlib
-import json
 from collections import defaultdict
 from pathlib import Path
-
-import numpy as np
 
 from ..config import (
     MAX_WORKERS,
@@ -31,8 +27,6 @@ from ..config import (
 from .prompts import (
     build_detect_prompt,
     build_miss_prompt,
-    KIND_MERGE_PROMPT,
-    CLASS_MERGE_PROMPT,
 )
 from .geometry import _safe_rel, _run_pool
 from .dictionary import (
@@ -41,17 +35,11 @@ from .dictionary import (
     normalize_kind,
     build_hierarchy,
 )
-from .kindmerge import (
-    MAX_KIND_CANDIDATES,
-    build_candidates,
-    reduce_candidates,
-    summarize_meta,
-)
+from .kindmerge import summarize_meta
 from ._shared import (
     MAX_MERGE_IMAGES,
     _append_unique,
     _class_name_key,
-    _rep_obs_of,
     _Cancelled,
     _NeverCancel,
 )
@@ -63,11 +51,12 @@ from .confirm import (
     repair_kinds,
     writeback_repaired_kinds,
 )
-from .bucketjob import kind_bucket_job
-from .kindbucket import (
-    _finalize_kind_classes,
-    _load_obs_hashes,
-    _split_mixed_candidate,
+from .kindbucket import _load_obs_hashes, _reuse_existing_names
+from .trackname import (
+    build_track_units,
+    name_track_job,
+    review_track,
+    track_entry,
 )
 from .globalmerge import (
     _apply_global_merge,
@@ -91,35 +80,6 @@ from .writeback import (
 MIN_CLASS_BOXES = 8
 MIN_CLASS_FRAMES = 5
 GLOBAL_SAMPLES_PER_CLASS = 3
-
-
-def _obs_sig_part(o):
-    """观测框的确定性签名片段：属性 + 框 + 感知哈希 + 实例归属（外观向量由方向数决定，单独入签）。"""
-    h = o.get("hash")
-    if h is not None:
-        try:
-            h = int.from_bytes(np.packbits(np.asarray(h, dtype=bool)).tobytes(), "big")
-        except Exception:
-            h = str(h)
-    return [o.get("id"), o.get("meta"),
-            [round(float(v), 4) for v in (o.get("box") or [])], h, o.get("inst_id")]
-
-
-def _kind_merge_sig(kind, bucket, ref_names, auto_add, cfg, rotations):
-    payload = {"kind": kind, "auto_add": bool(auto_add), "ref": list(ref_names),
-               "model": cfg.get("model"), "rot": int(rotations),
-               "prompt": KIND_MERGE_PROMPT,
-               "obs": [_obs_sig_part(o) for o in bucket]}
-    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                                  default=str).encode("utf-8")).hexdigest()
-
-
-def _global_merge_sig(group_entries, cfg):
-    payload = {"model": cfg.get("model"), "prompt": CLASS_MERGE_PROMPT,
-               "classes": [[e.get("name"), sorted(e.get("members") or [])]
-                           for e in group_entries]}
-    return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
-                                  default=str).encode("utf-8")).hexdigest()
 
 
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
@@ -197,123 +157,63 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if o is not None:
                 o["inst_id"] = ii
 
-    # ---------------- 阶段二：按品类分桶 → 桶内候选聚类 → 多图合并 → 解析 ----------------
+    # ---------------- 阶段二：轨迹多视图命名 ----------------
     buckets = defaultdict(list)
     for o in valid_obs:
         buckets[o["kind"]].append(o)
+    units, track_splits = build_track_units(valid_obs, obs_instances, obs_by_id, on_log)
     if progress is not None:
-        progress.update({"stage": "merge", "label": "按品类合并 · 合并命名",
-                         "done": 0, "total": max(1, len(buckets))})
+        progress.update({"stage": "merge", "label": "轨迹命名 · 多视图定名",
+                         "done": 0, "total": max(1, len(units))})
     if on_log:
-        on_log("按品类分桶：%d 个品类，开始桶内候选聚类与多图合并…" % len(buckets))
+        on_log("轨迹优先命名：%d 条轨迹（跨帧实例 %d，纯度拆分 %d），开始多视图定名…"
+               % (len(units), len(obs_instances), track_splits))
 
-    kind_results = {}
-    kind_cache_hits = []
-    if buckets:
-        def _kind_job(kind):
-            bucket = buckets[kind]
-            if auto_add:
-                ref_names = [n for n in existing_names
-                             if normalize_kind((existing_meta.get(n) or {}).get("kind", ""),
-                                               n, kind_list) == kind]
-            else:
-                ref_names = list(existing_names)
-            sig = _kind_merge_sig(kind, bucket, ref_names, auto_add, cfg, emb_rotations)
-            if cache is not None and pid:
-                try:
-                    hit = cache.inv_cache_get(pid, "v2kind:" + kind, sig)
-                except Exception:
-                    hit = None
-                if (hit is not None and isinstance(hit[2], dict)
-                        and isinstance(hit[2].get("parsed"), list)):
-                    try:
-                        cands = build_candidates(bucket)
-                        cands = reduce_candidates(cands, obs_by_id, max_n=MAX_KIND_CANDIDATES)
-                        mixed = {int(k): v for k, v in (hit[2].get("mixed") or {}).items()}
-                        kind_cache_hits.append(kind)
-                        return {"cands": cands, "parsed": hit[2]["parsed"], "mixed": mixed,
-                                "error": "", "retry_mode": "cache", "cand_error": ""}
-                    except Exception:
-                        pass
-            r = kind_bucket_job(
-                kind, bucket, cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
+    track_results = {}
+    if units:
+        def _track_job(ti):
+            return name_track_job(
+                units[ti], cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
                 img_cache=img_cache, project_root=project_root,
                 existing_names=existing_names, existing_desc=existing_desc,
-                existing_meta=existing_meta, auto_add=auto_add, kind_list=kind_list)
-            if (cache is not None and pid and isinstance(r, dict)
-                    and not r.get("error") and r.get("parsed")):
-                try:
-                    cache.inv_cache_put(pid, "v2kind:" + kind, sig, [], {},
-                                        {"parsed": r["parsed"],
-                                         "mixed": {str(k): v for k, v in (r.get("mixed") or {}).items()}})
-                except Exception:
-                    pass
-            return r
-        kind_results = _run_pool(list(buckets.keys()), _kind_job, w, cancel,
-                                 progress, on_log, 5, "按品类合并")
+                existing_meta=existing_meta, auto_add=auto_add, kind_list=kind_list,
+                cache=cache, pid=pid, rotations=emb_rotations)
+        track_results = _run_pool(list(range(len(units))), _track_job, w, cancel,
+                                  progress, on_log, 5, "轨迹命名")
         if cancel.is_set():
             raise _Cancelled()
-        if on_log and kind_cache_hits:
-            on_log("按品类合并复用缓存：%d/%d 个品类（输入未变，不再重问大模型）"
-                   % (len(kind_cache_hits), len(buckets)))
+        cache_hits = sum(1 for r in track_results.values()
+                         if isinstance(r, dict) and r.get("retry_mode") == "cache")
+        if on_log and cache_hits:
+            on_log("轨迹命名复用缓存：%d/%d 条轨迹（输入未变，不再重问大模型）"
+                   % (cache_hits, len(units)))
 
-    used_names = set()
     all_entries = []
-    total_cands = 0
-    mixed_reviewed = 0
-    for kind in buckets:
-        r = kind_results.get(kind)
+    for ti, ids in enumerate(units):
+        r = track_results.get(ti)
         if isinstance(r, Exception):
             if on_log:
-                on_log("品类「%s」合并任务异常，按整桶回退：%s" % (kind, str(r)[:160]))
-            bucket = buckets[kind]
-            cands = [{"members": [o["id"] for o in bucket], "rep": bucket[0],
-                      "sig": ("unknown", "unknown", "unknown"), "count": len(bucket),
-                      "hash": bucket[0].get("hash"),
-                      "meta_summary": summarize_meta(bucket), "aspect": 1.0}]
-            parsed = []
+                on_log("轨迹命名任务异常，整条轨迹转复核：%s" % str(r)[:160])
+            review_track(ids, obs_by_id, "轨迹命名任务异常，未获模型归类，待人工确认")
+            continue
+        r = r or {}
+        if r.get("retry_mode") == "rep_only" and on_log:
+            on_log("轨迹命名多图调用审核失败，已按代表图重试")
+        parsed = r.get("parsed")
+        if parsed is None:
+            if on_log:
+                on_log("轨迹命名调用失败，未归类转复核：%s" % (r.get("error") or "返回空结果"))
+            review_track(ids, obs_by_id, "轨迹命名调用失败，未获模型归类，待人工确认")
+            continue
+        ent, reason = track_entry(parsed, ids, obs_by_id, r.get("dom_kind") or "",
+                                  auto_add, existing_names, existing_desc,
+                                  existing_meta, kind_list)
+        if ent is None:
+            review_track(ids, obs_by_id, reason)
         else:
-            r = r or {}
-            cands = r.get("cands") or []
-            parsed = r.get("parsed") or []
-            if r.get("retry_mode") and on_log:
-                mode = {"rep_only": "代表图重试", "chunks": "候选分批重试",
-                        "chunks_failed": "分批重试仍失败"}.get(r.get("retry_mode"), r.get("retry_mode"))
-                on_log("品类「%s」合并调用审核失败，已按%s处理" % (kind, mode))
-            if r.get("cand_error") and on_log:
-                on_log("品类「%s」候选聚类失败，按整桶回退：%s" % (kind, r["cand_error"]))
-            if not parsed and r.get("error"):
-                if on_log:
-                    on_log("品类「%s」合并调用失败，未归类候选转复核：%s" % (kind, r["error"]))
-            elif not parsed and on_log:
-                on_log("品类「%s」返回空结果，未归类候选转复核" % kind)
-            mixed = r.get("mixed") or {}
-            if mixed:
-                for gi, flag in mixed.items():
-                    if not isinstance(gi, int) or not (0 <= gi < len(cands)):
-                        continue
-                    keep_ids, out_ids = _split_mixed_candidate(cands[gi], flag, obs_by_id)
-                    if not out_ids:
-                        continue
-                    cands[gi]["members"] = keep_ids
-                    cands[gi]["count"] = len(keep_ids)
-                    rep_id = (cands[gi].get("rep") or {}).get("id")
-                    if rep_id not in keep_ids:
-                        cands[gi]["rep"] = _rep_obs_of({"members": keep_ids}, obs_by_id)
-                    for oid in out_ids:
-                        o = obs_by_id.get(oid)
-                        if o is not None:
-                            o["review"].append(
-                                "样例图显示与候选组主体不一致，已从品类「%s」剔出待确认" % kind)
-                    mixed_reviewed += len(out_ids)
-                    if on_log:
-                        on_log("品类「%s」候选组 %d 样例混入其他物体，剔除 %d 框转复核"
-                               % (kind, gi + 1, len(out_ids)))
-        total_cands += len(cands)
-        entries = _finalize_kind_classes(
-            kind, cands, parsed, obs_by_id, existing_names, existing_desc,
-            existing_meta, auto_add, used_names)
-        all_entries.extend(entries)
+            all_entries.append(ent)
+    if auto_add and existing_names and all_entries:
+        _reuse_existing_names(all_entries, existing_names, existing_desc, existing_meta)
 
     # ---------------- 阶段三：归并回写与复核 ----------------
     if progress is not None:
@@ -572,7 +472,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         if (o.get("kind") and not o.get("class") and not o.get("suppressed")
                 and not o.get("review")):
             # 理论上不会发生；兜底避免静默丢框
-            o["review"].append("按品类合并后未归类")
+            o["review"].append("轨迹命名后未归类")
             o["class"] = None
 
     onto_issues = validate_ontology(final_names, desc_out, meta_out,
@@ -626,14 +526,14 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "repaired_failed": repaired_fail,
         "dropped_duplicate_boxes": dropped_dups,
         "kind_groups": len(buckets),
-        "candidates": total_cands,
+        "candidates": len(units),
+        "track_splits": track_splits,
         "boxes": len(obs),
         "assigned_boxes": assigned_boxes,
         "kinds_new": len(final_kinds_new),
         "global_merge_groups": global_merge_groups,
         "tiny_reviewed": len(tiny_classes) if auto_add else 0,
         "tiny_boxes": tiny_boxes if auto_add else 0,
-        "mixed_reviewed": mixed_reviewed,
         "proto_reassigned": proto_reassigned,
         "proto_reviewed": proto_reviewed,
         "diffusion_merged": diffusion_merged,
@@ -648,8 +548,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": 1, "total": 1})
     if on_log:
-        on_log("品类合并完成：%d 箱 → %d 类（品类 %d，候选组 %d，修复品类 %d，未定 %d，复核 %d）" % (
-            assigned_boxes, len(final_names), len(buckets), total_cands,
+        on_log("轨迹命名完成：%d 箱 → %d 类（轨迹 %d，品类 %d，修复品类 %d，未定 %d，复核 %d）" % (
+            assigned_boxes, len(final_names), len(units), len(buckets),
             repaired_ok, unresolved, len(review)))
     return {
         "names": final_names,

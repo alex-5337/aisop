@@ -1,12 +1,26 @@
 """跨阶段共用的类条目工具：命名匹配、代表框与样例图挑选、中位框与去重追加。"""
 from __future__ import annotations
 
+import numpy as np
+
 from ..config import is_invalid_kind
 from .geometry import _area
 from .kindmerge import _hash_dist_safe
 from .postprocess import canonical_class_name, is_compound_class_name
 
 MAX_MERGE_IMAGES = 16
+
+
+def _obs_sig_part(o):
+    """观测框的确定性签名片段：属性 + 框 + 感知哈希 + 实例归属（外观向量由方向数决定，单独入签）。"""
+    h = o.get("hash")
+    if h is not None:
+        try:
+            h = int.from_bytes(np.packbits(np.asarray(h, dtype=bool)).tobytes(), "big")
+        except Exception:
+            h = str(h)
+    return [o.get("id"), o.get("meta"),
+            [round(float(v), 4) for v in (o.get("box") or [])], h, o.get("inst_id")]
 
 
 def _match_class_name(raw, kind, auto_add, existing_names):

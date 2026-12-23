@@ -273,14 +273,13 @@ class TestRecheckEndToEnd(unittest.TestCase):
                               "function": "包装"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [
-                    {"name": "扁平包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
-                                                            "form": "扁平矩形", "function": "包装"},
-                     "groups": [1], "aliases": []},
-                    {"name": "长条包", "desc": "", "meta": {"kind": "包", "material": "牛皮纸",
-                                                            "form": "长条圆柱状", "function": "包装"},
-                     "groups": [2], "aliases": []}]}
+            if k == "trackname":
+                is_flat = "扁平矩形" in prompt
+                return {"usable": True,
+                        "name": "扁平包" if is_flat else "长条包", "desc": "",
+                        "meta": {"kind": "包", "material": "牛皮纸",
+                                 "form": "扁平矩形" if is_flat else "长条圆柱状",
+                                 "function": "包装"}, "aliases": []}
             if k == "recheck":
                 # 空结果：全部框保留原类别，覆盖复判调用链而不改类
                 return {"assignments": []}

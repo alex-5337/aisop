@@ -121,11 +121,9 @@ class TestVisEmb(unittest.TestCase):
                                               "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试盒", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": list(range(1, len(images) + 1)),
-                                     "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             return {}
 
         seen = {}

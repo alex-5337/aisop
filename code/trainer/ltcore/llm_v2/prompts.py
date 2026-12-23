@@ -236,53 +236,41 @@ def build_kind_repair_prompt(kinds, items_meta=None):
             .replace("{items}", "\n".join(lines)))
 
 
-# 同一品类内：按属性 + 图片把候选组归并/划分为规范物料类别
-KIND_MERGE_PROMPT = (
-    "下面是同一品类「{kind}」的 {nr} 个候选实例组，共提供 {img_nr} 张裁剪图；"
-    "每组候选由属性与图片聚类得到，并附样本数、属性摘要及该组样例图编号（每组最多 3 张不同样例图）：\n"
-    "{candidates}\n{extra}"
-    "【裁剪样例图是主要判断依据，属性文字仅辅助】必须逐张查看每组的全部样例图，"
-    "再结合本质属性（material/form/structure/function）把候选组合并/划分为本项目的规范物料类别。\n"
+# 轨迹优先命名：同一物理实例的跨帧多视图集合量身定制类名与本质属性
+TRACK_NAME_PROMPT = (
+    "下面 {nr} 张裁剪图是同一物理实例在不同帧的视图（视频中同一物体随时间移动、转动、"
+    "被遮挡的不同样子），请为这个物体量身定制一个规范类别名与本质属性。\n"
+    "{track_line}\n{extra}"
+    "先判断主体是不是标注目标：独立存在的实体物料（产品/零部件/工具/电子设备/线缆/日用品，"
+    "以及纸包包裹、纸板/折叠纸板、泡沫/珍珠棉/衬垫、护角、塑料袋、纸袋等包装辅材）。"
+    "只有主体是人体/身体部位、衣物鞋帽等穿戴物、门窗/桌面/墙面等固定结构、家具设施、"
+    "灯光/阴影/反光，或全部视图严重模糊看不清时，才 usable 填 false、name 留空。\n"
     "规则：\n"
-    "1. 同一类看本质属性一致且外观轮廓一致；颜色、画面位置、数量、姿态、旋转角度、遮挡、光照、"
-    "表面胶带缠绕方式、印刷字母/数字/二维码/标签文字、可拆卸配件等偶然或附属差异不能作为拆分依据；"
-    "旋转、翻转、揉皱、挤压、摆放朝向不改变类别，同一物体即使因旋转或揉皱导致外框长短边比变化"
-    "（含长宽比互为倒数）也属同一类，严禁据此拆类。"
-    "长宽比/形态比例规则只适用于轮廓稳定的刚性定形物（如同一品类下长条硬质件与扁平硬板可分别建类）；"
-    "对非刚性/不规则形态（揉皱软质包装、软袋、异形包装物、团状包裹等），应依据材质、表面纹理、结构与用途判断，"
-    "不得按外框长宽比拆类或并类，也不能仅凭材质相同或都有胶带缠绕而互相混入。"
-    "同一品类内单根/单条、成束/多股缠绕、带接头或附属件等结构明显不同的，必须分别建类，"
-    "不得合并成一个笼统的品类类。\n"
-    "2. 每个候选组主体必须归入一个类别（groups 列出组编号）；每个类别至少包含一个组；"
-    "不要输出没有分到组的类别。仅当某组样例完全无法判断，或材质等本质属性与所有可归类别"
-    "明显不符时，不要强行归类：把组编号写入 unmatched（系统转人工复核）；"
-    "仅朝向、角度、旋转、揉皱、遮挡或由其引起的框比例变化仍属同一类别，不要放入 unmatched。\n"
-    "3. 若某组样例图中明显混入不属于该组主体的其他物体（例如某类主体的组里出现明显不同类的物体），"
-    "不要因此把整个组命名成混合类：主体仍按 groups 归类，"
-    "并把异常样例写入 mixed_groups（group=组编号，outliers=该组样例图内的 1-based 序号，reason 简述）。"
-    "若一组内多张样例明显不是同一物体，也可把非主体样例写入 outliers；不确定时宁可写入 mixed_groups 交人工确认。\n"
-    "4. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词/类别词]，保留品类词；"
-    "不得含颜色词、方位/大小词、字母/数字标识、二维码/标签文字、胶带缠绕等偶发词；"
-    "不得用“物料”“物体”“物品”等空词，也不得只写“包装”“支架”“配件”“零件”等宽泛裸名，"
-    "不得直接用品类词本身当类名（如「线缆」「包」「袋」「板」），"
-    "名称必须带本质区分特征；不得生成“……内物品”“……组合”“……场景”等多物体复合类名；"
+    "1.【视图是主要判断依据，属性文字仅辅助】必须逐张看完全部视图再下结论：视角远近、旋转、"
+    "摆放朝向、遮挡、揉皱挤压、光照、画面位置差异不改变类别；按跨视图稳定的本质属性"
+    "（品类、材质、形态、结构、用途）命名，外框长短边比会随旋转变化，不得据此判断。\n"
+    "2. 规范名 name 2~10 字，格式为[本质区分特征]+[品类词]；不得含颜色/方位/大小/字母数字标识/"
+    "二维码/标签文字/胶带缠绕等偶发词；不得用“物料”“物体”“物品”等空词，也不得只写“包装”“支架”"
+    "“配件”“零件”等宽泛裸名，不得直接用品类词本身当类名（如「线缆」「包」「袋」「板」）；"
+    "不得生成“……内物品”“……组合”“……场景”等多物体复合类名；"
     "标签/贴纸类必须按承载内容命名（叉号标签、字母标签、文字标签、数字标签、条码标签、二维码标签、图案标签等）。\n"
-    "5. 每个类别给出 desc（一句话补充）、meta（必须填全 kind/material/form/structure/function，"
-    "其中 kind 必须是「{kind}」）、aliases（只列该类别真实同义叫法，不得把品类词或其他物料名当别名）。\n"
-    "6. 不要新增没有候选组支撑的类别；同一类别尽量沿用本项目已有规范名。\n"
-    "只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"desc\":\"...\","
-    "\"meta\":{\"kind\":\"{kind}\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
-    "\"groups\":[1,2],\"aliases\":[\"别名\"]}],"
-    "\"mixed_groups\":[{\"group\":1,\"outliers\":[2],\"reason\":\"异常样例说明\"}],"
-    "\"unmatched\":[组编号]}"
+    "3. 同一材质/形态/结构/用途的同类物品必须同名：与已有类别本质一致时原样复用其规范名，"
+    "不得按观察角度、局部配件或画面差异另起近义名。\n"
+    "4. meta 填全 kind/material/form/structure/function（各≤20字，看不清留空不猜）；"
+    "kind 必须从品类词表选最贴切的一个：{vocab}；词表都不属于时给出 2~4 字具体中文新品类词，"
+    "绝不能留空，绝不能写“其他”“未知”“未分类”“物料”“物体”。\n"
+    "5. 若个别视图明显混入其他物体（轨迹串号），按多数视图的主体命名，并在 desc 里说明。\n"
+    "6. aliases 只列该类别真实同义叫法，不得把品类词或其他物料名当别名；desc 一句话补充本质定义。\n"
+    "只输出 JSON：{\"usable\":true,\"name\":\"规范名\",\"desc\":\"...\","
+    "\"meta\":{\"kind\":\"\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
+    "\"aliases\":[\"别名\"],\"reason\":\"判断依据\"}"
 )
 
 
-def build_kind_merge_prompt(kind, candidate_lines, existing_names=None,
-                            existing_desc=None, auto_add=True, img_count=None):
-    cands = "\n".join(candidate_lines)
-    img_n = int(img_count) if img_count else len(candidate_lines)
+def build_track_name_prompt(n_views, track_line, existing_names=None,
+                            existing_desc=None, auto_add=True, kinds=None):
     names = [str(x).strip() for x in (existing_names or []) if str(x).strip()]
+    extra = ""
     if names:
         desc = existing_desc or {}
         listing = []
@@ -290,24 +278,19 @@ def build_kind_merge_prompt(kind, candidate_lines, existing_names=None,
             d = str(desc.get(n, "") or "").strip().replace("\n", " ")[:120]
             listing.append("- " + n + ("：" + d if d else ""))
         if auto_add:
-            extra = ("\n本项目已有类别（命名锚定：候选组的本质属性/形态/结构与下列某已有类别一致时，"
+            extra = ("\n本项目已有类别（命名锚定：该物体的本质属性/形态/结构与下列某已有类别一致时，"
                      "name 必须原样复用该已有规范名，不得另起近义名；确属新类别才可新建，"
-                     "并把旧称写入 aliases）：\n"
-                     + "\n".join(listing) + "\n")
+                     "并把旧称写入 aliases）：\n" + "\n".join(listing) + "\n")
         else:
-            extra = ("\n本项目只允许使用以下已有类别：name 必须逐字取自以下清单，"
-                     "可把多个候选组归入同一已有类别，不得新增类别名：\n"
+            extra = ("\n本项目只允许使用以下已有类别：name 必须逐字取自以下清单，不得新增类别名：\n"
                      + "\n".join(listing) + "\n"
-                     "只有当某候选组的本质属性（尤其是材质大类）与以上所有已有类别明显不符，"
-                     "或样例完全无法判断时才把该组编号写入 unmatched（系统转人工复核），"
-                     "不要因朝向、角度、旋转、揉皱、框长宽比例或遮挡不同就放入 unmatched；"
-                     "其余候选组仍必须归入已有类别（此条优先于规则 2 的必须归类）。\n")
-    else:
-        extra = ""
-    return (KIND_MERGE_PROMPT.replace("{nr}", str(len(candidate_lines)))
-            .replace("{img_nr}", str(img_n))
-            .replace("{kind}", str(kind)).replace("{candidates}", cands)
-            .replace("{extra}", extra))
+                     "若该物体与以上所有已有类别的本质属性（尤其材质大类）明显不符，"
+                     "或视图完全无法判断，name 留空并在 reason 说明（系统转人工复核）；"
+                     "不要因朝向、角度、旋转、揉皱或遮挡不同就留空。\n")
+    return (TRACK_NAME_PROMPT.replace("{nr}", str(int(n_views)))
+            .replace("{track_line}", str(track_line))
+            .replace("{extra}", extra)
+            .replace("{vocab}", "、".join(effective_kind_vocab(kinds))))
 
 
 # 跨品类/跨视角的全局类归并：把同一实物的多个候选类合并（也允许保留拆分）
@@ -324,7 +307,9 @@ CLASS_MERGE_PROMPT = (
     "必须全部样例图都显示同一形态和结构；轮廓稳定的刚性定形物形态明显不同的必须保持不同类别"
     "（如细长硬条与扁平硬板、单根与带接头/多股成束件、显示设备与机箱），即使位置接近或同属同一大类；"
     "但旋转、翻转、揉皱、挤压导致的外框长短边比变化（含长宽比互为倒数）不得作为拆类依据；"
-    "非刚性/不规则形态（揉皱软质包装、软袋、异形包装物、团状包裹）不得按外框长宽比拆类或并类；拿不准就保留拆分。\n"
+    "非刚性/不规则形态（揉皱软质包装、软袋、异形包装物、团状包裹）不得按外框长宽比拆类或并类；拿不准就保留拆分。"
+    "轮廓稳定的定形包装物按形态区分：扁平矩形纸包与长条圆柱状纸包属不同形态，必须保持不同类别，"
+    "不得因同为牛皮纸材质/胶带封口而合并；只有真正揉皱成团、无固定轮廓的包裹才按材质/纹理/用途判断。\n"
     "3. 每个候选类必须且只能归入一个最终类别（sources 列出类编号）；每个最终类别至少含一个来源类；"
     "可合并多个来源类，也可单个来源类保留或改名；不要输出没有来源类的类别。\n"
     "4. 若某候选类的多张样例图显示它自身就混有两类明显不同的物体，必须保持该类独立、不要与其它类合并，"
@@ -374,7 +359,7 @@ def build_recheck_box_prompt(class_lines, test_lines, n_tests):
 def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
-                      KIND_MERGE_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
+                      TRACK_NAME_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
                       DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
                       CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
                       str((cfg or {}).get("model", ""))])

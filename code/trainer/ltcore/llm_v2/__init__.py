@@ -1,8 +1,8 @@
-"""大模型标注流程 v2（第一轮找框属性+切图 · 品类先行合并 方案）。
+"""大模型标注流程 v2（第一轮找框属性+切图 · 轨迹优先命名 方案）。
 
 主线：每帧找框（框 + 本质属性 + 裁剪）→ kind 强制校验与定向 AI 修复
-→ 按品类分桶 → 品类内按本质属性 + 图片聚类候选组 → 每品类多图合并/命名
-→ 把类别写回每个框。轨迹不参与命名或归类判断；界面兼容的 tracks 仅为最终类别的展示分组。
+→ 跨帧实例关联画出全部轨迹（含单帧）→ 每条轨迹多视图集合喂大模型量身定制类名/属性/品类
+→ 轨迹间同名归并、跨类全局归并 → 把类别写回每个框。
 
 本模块不依赖 Tk，也不直接写数据库；由界面层批量标注入口（trainer_ui/mixins/ai_mixin.py）调用并负责落库。
 """
@@ -34,9 +34,9 @@ from .prompts import (
     CLASS_CONFIRM_PROMPT,
     GAP_CHECK_PROMPT,
     KIND_REPAIR_PROMPT,
-    KIND_MERGE_PROMPT,
+    TRACK_NAME_PROMPT,
     build_kind_repair_prompt,
-    build_kind_merge_prompt,
+    build_track_name_prompt,
     pipeline_signature_v2,
 )
 from .geometry import (
@@ -337,10 +337,10 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
                 existing_classes=None, existing_desc=None, existing_meta=None,
                 auto_add=True, workers=None, cancel=None, on_log=None,
                 cache=None, pid=None, progress=None, kinds=None, scope_note=None):
-    """执行大模型标注流程 v2（品类先行合并主线），返回 manifest。
+    """执行大模型标注流程 v2（轨迹优先命名主线），返回 manifest。
 
-    每帧第一轮找框（框 + 本质属性 + 裁剪）→ kind 必填/无效修复 → 按品类分桶
-    → 品类内按属性 + 图片合并成规范类别 → 写回每个框。轨迹不参与命名与归类判断。
+    每帧第一轮找框（框 + 本质属性 + 裁剪）→ kind 必填/无效修复 → 跨帧实例轨迹
+    → 每条轨迹多视图集合定名/属性/品类 → 归并写回每个框。
     scope_note 为项目级标注范围说明，注入找框与补漏提示词以圈定目标范围。
     """
     from . import pipeline as _pipeline
@@ -380,9 +380,9 @@ __all__ = [
     "CLASS_CONFIRM_PROMPT",
     "GAP_CHECK_PROMPT",
     "KIND_REPAIR_PROMPT",
-    "KIND_MERGE_PROMPT",
+    "TRACK_NAME_PROMPT",
     "build_kind_repair_prompt",
-    "build_kind_merge_prompt",
+    "build_track_name_prompt",
     "pipeline_signature_v2",
     "_norm_xywh_from_xyxy",
     "_parse_detections",

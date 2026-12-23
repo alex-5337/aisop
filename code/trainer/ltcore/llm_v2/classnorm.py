@@ -107,19 +107,3 @@ def suggest_existing_names(cand, existing_names, existing_meta, existing_desc, t
         rows.append((_cand_class_score(cand, en, meta, desc), en))
     rows.sort(key=lambda t: (-t[0], t[1]))
     return [en for sc, en in rows[:max(1, int(top_n))] if sc > 0]
-
-
-def match_bucket_entry(cand, entries):
-    """自动新增：未归类候选与同桶已建类别本质签名一致且属性文本充分重合时并入该类别。
-
-    仅做并入已有类别，不新建兜底类；找不到兼容类别返回 None（由调用方转复核）。
-    """
-    sig = cand.get("sig") or ("unknown", "unknown", "unknown")
-    for ent in entries or []:
-        meta = ent.get("meta") or {}
-        mat_ok = sig[0] in ("unknown", "any", "") or _material_cat(meta) == sig[0]
-        shape_ok = sig[1] in ("unknown", "any", "") or _primary_shape(meta.get("form", "")) == sig[1]
-        if mat_ok and shape_ok and _cand_class_score(
-                cand, ent.get("name", ""), meta, ent.get("desc", "")) >= 6.0:
-            return ent
-    return None

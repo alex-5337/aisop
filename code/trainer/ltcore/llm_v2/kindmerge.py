@@ -1,13 +1,11 @@
-"""品类先行合并：第一轮找框结果（框 + 本质属性 + 裁剪图）按品类分桶后，
-在品类内按本质属性与旋转鲁棒外观特征（ReID 旋转平均向量，缺失时退回感知哈希）
-聚类成候选组，供大模型按组命名与合并。
+"""外观与属性特征工具：旋转鲁棒外观聚类（ReID 旋转平均向量，缺失时退回感知哈希）、
+本质属性相似度与摘要，供轨迹纯度拆分、全局归并、扩散聚类与逐框复判使用。
 
-外观分组只使用每个框自身的属性与裁剪图特征；跨帧实例关联仅用于多视图聚合。
+外观分组只使用每个框自身的属性与裁剪图特征。
 长宽比按旋转不变的「长短边比」比较，非刚性/不规则形态不做长宽比硬门控。
 """
 from __future__ import annotations
 
-import math
 import re
 from collections import Counter, defaultdict
 
@@ -16,13 +14,7 @@ import numpy as np
 from ..config import ONTOLOGY_FIELDS
 from ..llm import _hash_dist
 
-MAX_KIND_CANDIDATES = 16     # 单品类一次交给大模型的候选组上限（每组至少 1 张、最多 3 张样例图，总图数≤16）
-IMG_HASH_THR = 34            # 16x16 均值哈希汉明距离：同候选组图片相似阈值
-ABSORB_HASH_MAX = 48         # 小簇并入显著簇的最大图片距离；超过则单独成候选组，避免混入异类
-COLOR_LUMA_MAX = 65          # 中心亮度差上限：避免深色件与白色件被归并到同一候选
-ORPHAN_LUMA_GAP = 45         # 零散候选按中心亮度分组时的相邻间隔阈值
-MAJOR_CLUSTER_RATIO = 0.08   # 属性组内达到该占比（且≥3个）才算一个独立视觉候选
-MAJOR_CLUSTER_MIN = 3
+IMG_HASH_THR = 34            # 16x16 均值哈希汉明距离：同簇图片相似阈值
 ASPECT_NARROW_MAX = 0.34      # 长短边比 ≥ 2.94 视为细长（如长条纸包、支架）
 ASPECT_WIDE_MIN = 0.62        # 长短边比 ≤ 1.61 视为扁宽/方正（如扁平纸包、包装袋）
 ASPECT_MATCH_RATIO = 1.7      # 同候选/同类的框长短边比相差超过该倍数视为形态冲突
@@ -179,13 +171,6 @@ def _hash_dist_safe(a, b):
         return 999
 
 
-def _box_area(box):
-    try:
-        return max(1e-12, float(box[2]) * float(box[3]))
-    except Exception:
-        return 1e-12
-
-
 def _box_aspect(box):
     try:
         return max(1e-6, float(box[2]) / max(float(box[3]), 1e-6))
@@ -247,20 +232,6 @@ def _obs_emb(obs):
     return _unit_vec(obs.get("emb"))
 
 
-def _rep_key(obs):
-    conf = 1 if str(obs.get("confidence") or "high").lower() == "high" else 0
-    return (conf, float(obs.get("sharp") or 0.0), _box_area(obs.get("box") or [0, 0, 1, 1]))
-
-
-def _choose_rep(members):
-    return max(members, key=_rep_key)
-
-
-def _median_aspect(members):
-    vals = sorted(_box_aspect(o.get("box") or [0, 0, 1, 1]) for o in members)
-    return vals[len(vals) // 2] if vals else 1.0
-
-
 def summarize_meta(members):
     out = {}
     for field in ONTOLOGY_FIELDS:
@@ -279,25 +250,6 @@ def _mean_emb(members):
     if not vecs:
         return None
     return _unit_vec(np.sum(vecs, axis=0))
-
-
-def _make_candidate(members, sig):
-    members = sorted(members, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
-    rep = _choose_rep(members)
-    lumas = sorted(float(o["cluma"]) for o in members if o.get("cluma") is not None)
-    cluma = lumas[len(lumas) // 2] if lumas else None
-    return {
-        "members": [o["id"] for o in members],
-        "rep": rep,
-        "sig": sig,
-        "count": len(members),
-        "hash": rep.get("hash"),
-        "cluma": cluma,
-        "meta_summary": summarize_meta(members),
-        "aspect": _median_aspect(members),
-        "emb": _mean_emb(members),
-        "nonrigid": any(_obs_nonrigid(o) for o in members),
-    }
 
 
 def _image_clusters(group, thr=IMG_HASH_THR):
@@ -397,233 +349,6 @@ def _image_clusters(group, thr=IMG_HASH_THR):
     for i, o in enumerate(group):
         buckets[find(i)].append(o)
     return sorted(buckets.values(), key=len, reverse=True)
-
-
-def _split_orphans_by_color(orphans, sig):
-    """零散小簇按中心亮度 + 框长宽比分段成候选，避免白色/深色或细长/扁宽异类被塞进同一候选组。"""
-    if not orphans:
-        return []
-    ors = sorted(orphans, key=lambda o: (
-        float(o["cluma"]) if o.get("cluma") is not None else 128.0,
-        str(o.get("frame")), str(o.get("id"))))
-    groups = []
-    for o in ors:
-        oc = o.get("cluma")
-        oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
-        placed = False
-        for g in groups:
-            cs = sorted(float(x["cluma"]) for x in g if x.get("cluma") is not None)
-            gc = cs[len(cs) // 2] if cs else None
-            if oc is not None and gc is not None and abs(float(oc) - gc) > ORPHAN_LUMA_GAP:
-                continue
-            aps = sorted(_box_aspect(x.get("box") or [0, 0, 1, 1]) for x in g)
-            ga = aps[len(aps) // 2]
-            if not (_obs_nonrigid(o) or any(_obs_nonrigid(x) for x in g)):
-                if not _aspects_compatible(oa, ga):
-                    continue
-            eo = _obs_emb(o)
-            if eo is not None:
-                sims = [float(np.dot(eo, _obs_emb(x))) for x in g if _obs_emb(x) is not None]
-                if sims and max(sims) < EMB_MATCH_MIN:
-                    continue
-            g.append(o)
-            placed = True
-            break
-        if not placed:
-            groups.append([o])
-    return [_make_candidate(g, sig) for g in groups]
-
-
-def build_candidates(obs_list, img_thr=IMG_HASH_THR):
-    """同品类内：先按材质/形态大类分属性组，组内按图片哈希聚成候选组。
-
-    不再把易受描述措辞影响的功能词/粗长宽比分组当作硬切分条件；
-    属性组内没有显著视觉分簇时按图片簇拆分；零散小簇先尝试并入图片相近的显著簇，
-    无法并入的按中心亮度分段成候选（防止白色/深色异类被合并）。返回候选列表（未做数量裁剪）。
-    """
-    obs_list = [o for o in (obs_list or []) if o.get("id") is not None]
-    sigs = defaultdict(list)
-    for o in obs_list:
-        f = obs_features(o)
-        sigs[(f["mat"], f["shape"], "any")].append(o)
-    candidates = []
-    for sig, group in sigs.items():
-        clusters = _image_clusters(group, img_thr)
-        n = len(group)
-        threshold = max(MAJOR_CLUSTER_MIN, int(math.ceil(MAJOR_CLUSTER_RATIO * n)))
-        major = [c for c in clusters if len(c) >= threshold]
-        if not major:
-            # 没有显著大簇时保留各图片簇（含长宽比不兼容的簇），不能整组混成一个候选
-            for c in clusters:
-                candidates.append(_make_candidate(c, sig))
-            continue
-        # 小簇：外观相近的观测并入显著簇；明显不同（如深色件混入白色支架）则单独成候选
-        orphans = []
-        for c in clusters:
-            if len(c) >= threshold:
-                continue
-            for o in c:
-                best_i, best_score = 0, None
-                oa = _box_aspect(o.get("box") or [0, 0, 1, 1])
-                eo = _obs_emb(o)
-                for i, m in enumerate(major):
-                    for q in m:
-                        if not (_obs_nonrigid(o) or _obs_nonrigid(q)):
-                            if not _aspects_compatible(oa, _box_aspect(q.get("box") or [0, 0, 1, 1])):
-                                continue
-                        eq = _obs_emb(q)
-                        if eo is not None and eq is not None:
-                            sim = float(np.dot(eo, eq))
-                            if sim < EMB_MATCH_MIN:
-                                continue
-                            sc = sim
-                        else:
-                            d = _hash_dist_safe(o.get("hash"), q.get("hash"))
-                            if d > ABSORB_HASH_MAX:
-                                continue
-                            sc = 1.0 - d / 256.0
-                        if best_score is None or sc > best_score:
-                            best_score, best_i = sc, i
-                if best_score is not None:
-                    major[best_i].append(o)
-                else:
-                    orphans.append(o)
-        for m in major:
-            candidates.append(_make_candidate(m, sig))
-        candidates.extend(_split_orphans_by_color(orphans, sig))
-    candidates.sort(key=lambda c: (-c["count"], c["sig"]))
-    return candidates
-
-
-def _compat_score(a, b):
-    if not (a.get("nonrigid") or b.get("nonrigid")):
-        if not _aspects_compatible(a.get("aspect") or 0, b.get("aspect") or 0):
-            return None
-    score = 0.0
-    for fa, fb in zip(a.get("sig") or (), b.get("sig") or ()):
-        if fa and fb and fa not in ("unknown", "any") and fb not in ("unknown", "any"):
-            if fa != fb:
-                return None
-            score += 10.0
-    ca, cb = a.get("cluma"), b.get("cluma")
-    if ca is not None and cb is not None:
-        ca, cb = float(ca), float(cb)
-        if abs(ca - cb) > COLOR_LUMA_MAX:
-            return None
-        score -= abs(ca - cb) / 20.0
-    ea, eb = _unit_vec(a.get("emb")), _unit_vec(b.get("emb"))
-    if ea is not None and eb is not None:
-        sim = float(np.dot(ea, eb))
-        if sim < EMB_MATCH_MIN:
-            return None
-        score += sim * 50.0
-    else:
-        score -= _hash_dist_safe(a.get("hash"), b.get("hash")) / 10.0
-    return score
-
-
-def reduce_candidates(candidates, obs_by_id, max_n=MAX_KIND_CANDIDATES):
-    """候选组超过上限时，把最小的候选并入最兼容的候选；没有兼容目标时宁可不并。
-
-    这样超过上限且与任何候选都不兼容的零散小簇会被排除出本轮自动归类（后续转复核），
-    不会被硬塞进形态/颜色不兼容的大类里造成混类。
-    """
-    cands = list(candidates or [])
-    while len(cands) > max_n:
-        cands.sort(key=lambda c: (-c["count"], str(c["sig"])))
-        small = cands.pop()
-        best_i, best_score = None, -1e18
-        for i, c in enumerate(cands):
-            sc = _compat_score(small, c)
-            if sc is not None and sc > best_score:
-                best_score, best_i = sc, i
-        if best_i is None:
-            continue
-        target = cands[best_i]
-        members_ids = list(dict.fromkeys(list(target["members"]) + list(small["members"])))
-        members = [obs_by_id[i] for i in members_ids if i in obs_by_id]
-        merged = _make_candidate(members, target["sig"])
-        cands[best_i] = merged
-    cands.sort(key=lambda c: (-c["count"], str(c["sig"])))
-    return cands
-
-
-def candidate_line(idx, cand):
-    """候选组摘要行（供大模型分组命名提示词）。idx 从 1 开始。"""
-    bits = []
-    for field in ONTOLOGY_FIELDS:
-        vals = (cand.get("meta_summary") or {}).get(field) or []
-        if vals:
-            bits.append("%s=%s" % (field, "/".join(vals)))
-    extra = ""
-    asp = cand.get("aspect")
-    if asp and asp > 0:
-        e = _aspect_elongation(asp)
-        hint = "偏细长" if e >= 2.5 else "较方正/扁宽" if e <= 1.6 else "中等"
-        extra = "；外框长短边比≈%.2f（%s，旋转不影响）" % (e, hint)
-    return "- 组%d：样本 %d 个；%s%s" % (idx, int(cand.get("count") or 0),
-                                         "；".join(bits) or "属性缺失", extra)
-
-
-def parse_mixed_groups(obj, n_groups, sample_counts=None):
-    """解析模型返回的 mixed_groups：{组下标0based: {异常样例下标0based}}。
-
-    支持 [{"group":1,"outliers":[2]}]、{"1":[2]}、[{"group":1,"sample":2}] 等写法；
-    超出 groups/样例数量范围的编号忽略。
-    """
-    if not isinstance(obj, dict):
-        return {}
-    raw = obj.get("mixed_groups")
-    if raw is None:
-        raw = obj.get("outlier_groups")
-    if raw is None:
-        raw = obj.get("outliers")
-    if raw is None:
-        return {}
-    out = defaultdict(set)
-
-    def add(group, vals):
-        try:
-            gi = int(str(group).strip()) - 1
-        except Exception:
-            return
-        if gi < 0 or gi >= n_groups:
-            return
-        if isinstance(vals, (int, float, str)):
-            vals = [vals]
-        if not isinstance(vals, (list, tuple, set)):
-            return
-        limit = sample_counts[gi] if sample_counts and gi < len(sample_counts) else None
-        for v in vals:
-            if isinstance(v, dict):
-                v = v.get("sample") or v.get("index") or v.get("id")
-            try:
-                oi = int(str(v).strip()) - 1
-            except Exception:
-                continue
-            if oi < 0:
-                continue
-            if limit is not None and oi >= limit:
-                continue
-            out[gi].add(oi)
-
-    if isinstance(raw, dict):
-        for g, vals in raw.items():
-            add(g, vals)
-    elif isinstance(raw, list):
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            g = item.get("group") or item.get("group_id") or item.get("id")
-            if g is None:
-                continue
-            vals = item.get("outliers")
-            if vals is None:
-                vals = item.get("samples")
-            if vals is None:
-                vals = item.get("sample")
-            add(g, vals)
-    return {gi: sorted(vals) for gi, vals in out.items() if vals}
 
 
 def parse_kind_classes(obj, n_candidates):

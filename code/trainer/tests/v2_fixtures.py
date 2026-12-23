@@ -51,6 +51,8 @@ def _kind(prompt):
         return "miss"
     if "物料品类判定员" in prompt:
         return "repair"
+    if "同一物理实例" in prompt:
+        return "trackname"
     if "候选实例组" in prompt:
         return "kindmerge"
     if "候选物料类" in prompt:

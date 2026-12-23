@@ -70,11 +70,10 @@ class TestScopeEndToEnd(unittest.TestCase):
             if k == "miss":
                 seen["miss"].append(prompt)
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试蓝盒", "desc": "",
-                                     "meta": {"kind": "盒", "material": "硬塑料",
-                                              "form": "方形", "function": "容纳"},
-                                     "groups": [1], "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒", "material": "硬塑料",
+                                 "form": "方形", "function": "容纳"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             annotate_v2({"model": "fake", "workers": 2}, frames,

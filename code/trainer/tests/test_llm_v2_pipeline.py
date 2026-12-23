@@ -36,11 +36,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         return [_make_image(self.root / "images" / "video" / sub / ("f%03d.png" % i),
                             seed=i, size=400) for i in range(n)]
 
-    @staticmethod
-    def _groups_all(images):
-        return list(range(1, len(images) + 1))
-
-    def test_full_flow_kind_merge_five_frames(self):
+    def test_full_flow_track_name_five_frames(self):
         frames = self._make_seq(5)
         calls = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
@@ -54,17 +50,17 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                      "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [
-                    {"name": "测试蓝盒", "desc": "蓝色测试盒",
-                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"},
-                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试蓝盒", "desc": "蓝色测试盒",
+                        "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"},
+                        "aliases": []}
             raise AssertionError("意外 prompt：" + prompt[:60])
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(calls.count("detect"), 5)
-        self.assertEqual(calls.count("kindmerge"), 1)
+        # 随机帧图哈希互不相似 → 每框各自成单帧轨迹，逐轨迹定名后同名归并
+        self.assertEqual(calls.count("trackname"), 10)
         self.assertEqual(calls.count("repair"), 0)
         self.assertEqual(res["stats"]["detect_calls"], 5)
         self.assertEqual(res["names"], ["测试蓝盒"])
@@ -97,10 +93,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "miss":
                 return {"objects": [{"box": _px(BOX_B), "confidence": "high",
                                      "meta": {"kind": "盒"}}]}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试蓝盒", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -122,10 +117,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             if k == "repair":
                 repair_calls.append(len(images))
                 return {"kinds": ["线缆"]}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试线缆", "desc": "线缆",
-                                     "meta": {"kind": "线缆"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试线缆", "desc": "线缆",
+                        "meta": {"kind": "线缆"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -174,10 +168,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"objects": []}
             if k == "repair":
                 return {"kinds": ["遥控器"]}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试遥控器", "desc": "",
-                                     "meta": {"kind": "遥控器"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试遥控器", "desc": "",
+                        "meta": {"kind": "遥控器"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -197,12 +190,11 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
+            if k == "trackname":
                 self.assertIn("只允许使用以下已有类别", prompt)
-                self.assertIn("unmatched", prompt)
-                return {"classes": [{"name": "乱造名", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+                self.assertIn("name 留空", prompt)
+                return {"usable": True, "name": "乱造名", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -228,10 +220,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "form": "块状"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "块状连接配件", "desc": "",
-                                     "meta": {"kind": "配件"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "块状连接配件", "desc": "",
+                        "meta": {"kind": "配件"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -255,10 +246,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "form": "扁平板状"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "块状连接配件", "desc": "",
-                                     "meta": {"kind": "配件"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "块状连接配件", "desc": "",
+                        "meta": {"kind": "配件"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -287,13 +277,12 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "function": "包装保护"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
+            if k == "trackname":
                 self.assertIn("命名锚定", prompt)
-                return {"classes": [{"name": "异形纸包", "desc": "牛皮纸包裹",
-                                     "meta": {"kind": "袋", "material": "牛皮纸",
-                                              "form": "不规则团状", "structure": "胶带封口",
-                                              "function": "包装保护"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+                return {"usable": True, "name": "异形纸包", "desc": "牛皮纸包裹",
+                        "meta": {"kind": "袋", "material": "牛皮纸",
+                                 "form": "不规则团状", "structure": "胶带封口",
+                                 "function": "包装保护"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -316,10 +305,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                     {"box": _px(dup_box), "confidence": "low", "meta": {"kind": "盒"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试蓝盒", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -338,10 +326,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                      "meta": {"kind": "盒"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "测试蓝盒", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": self._groups_all(images), "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         def watcher():
             import time
@@ -360,7 +347,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         for done, total in snaps:
             self.assertLessEqual(done, max(1, total), (done, total))
 
-    def test_kind_merge_failure_sends_boxes_to_review(self):
+    def test_track_name_failure_sends_boxes_to_review(self):
         frames = self._make_seq(8, sub="vid_fallback2")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -373,8 +360,8 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 ]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                raise RuntimeError("merge down")
+            if k == "trackname":
+                raise RuntimeError("name down")
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -385,8 +372,10 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         reasons = [r for item in res["review"] for r in item["reasons"]]
         self.assertTrue(any("未获模型归类" in r for r in reasons))
 
-    def test_kind_merge_audit_failure_retries_rep_only(self):
-        frames = self._make_seq(8, sub="vid_audit")
+    def test_track_name_audit_failure_retries_rep_only(self):
+        # 同种子帧图外观一致 → 8 帧连成一条多视图轨迹，多图审核失败退代表图重试
+        frames = [_make_image(self.root / "images" / "video" / "vid_audit" /
+                              ("f%03d.png" % i), seed=0, size=400) for i in range(8)]
         calls = []
         logs = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
@@ -397,13 +386,12 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
+            if k == "trackname":
                 calls.append(len(images))
                 if len(images) > 1:
                     raise RuntimeError("data_inspection_failed inappropriate content")
-                return {"classes": [{"name": "测试蓝盒", "desc": "",
-                                     "meta": {"kind": "盒"}, "groups": [1],
-                                     "aliases": []}]}
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -413,7 +401,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertTrue(any(n == 1 for n in calls))
         self.assertTrue(any("审核失败" in m for m in logs))
 
-    def test_kind_merge_failure_routes_boxes_to_review(self):
+    def test_track_name_failure_routes_boxes_to_review(self):
         frames = self._make_seq(8, sub="vid_mergefail")
         logs = []
         def fake(cfg, prompt, images, timeout=120, temperature=None):
@@ -424,8 +412,8 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                raise RuntimeError("merge down")
+            if k == "trackname":
+                raise RuntimeError("name down")
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -434,7 +422,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], [])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["stats"]["unresolved"], 8)
-        self.assertTrue(any("合并调用失败" in m for m in logs))
+        self.assertTrue(any("命名调用失败" in m for m in logs))
         reasons = [r for item in res["review"] for r in item["reasons"]]
         self.assertTrue(any("未获模型归类" in r for r in reasons))
 
@@ -452,14 +440,14 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                               "structure": "带弧度", "function": "支撑固定"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                is_bracket = "同一品类「支架」" in prompt
-                return {"classes": [{
-                    "name": "弧形支架" if is_bracket else "长条连接件",
-                    "desc": "", "meta": {"kind": "支架" if is_bracket else "配件",
-                                         "material": "硬塑料", "form": "长条片状",
-                                         "structure": "带弧度", "function": "支撑固定"},
-                    "groups": [1], "aliases": []}]}
+            if k == "trackname":
+                is_bracket = "初判品类：支架" in prompt
+                return {"usable": True,
+                        "name": "弧形支架" if is_bracket else "长条连接件",
+                        "desc": "", "meta": {"kind": "支架" if is_bracket else "配件",
+                                             "material": "硬塑料", "form": "长条片状",
+                                             "structure": "带弧度", "function": "支撑固定"},
+                        "aliases": []}
             if k == "classmerge":
                 return {"classes": [{
                     "name": "弧形支架", "desc": "白色弧形支架",
@@ -486,10 +474,9 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                      "meta": {"kind": "盒"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
-                return {"classes": [{"name": "单件盒", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": [1], "aliases": []}]}
+            if k == "trackname":
+                return {"usable": True, "name": "单件盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
@@ -516,7 +503,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         dropped = llm_v2._drop_multi_object_boxes(entries, obs_by_id)
         self.assertEqual(dropped, {1, 4, 7, 10})
 
-    def test_kind_merge_receives_multiple_sample_images(self):
+    def test_track_name_receives_multiple_view_images(self):
         frames = [_make_image(self.root / "images" / "video" / "vid_samples" /
                               ("f%03d.png" % i), seed=0, size=400) for i in range(8)]
         seen = []
@@ -528,19 +515,21 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                               "form": "方形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "kindmerge":
+            if k == "trackname":
                 seen.append((len(images), prompt))
-                return {"classes": [{"name": "测试蓝盒", "desc": "",
-                                     "meta": {"kind": "盒"},
-                                     "groups": [1], "aliases": []}]}
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["测试蓝盒"])
         self.assertTrue(seen)
-        self.assertEqual(seen[0][0], 3)
-        self.assertIn("样例图=第1~3张", seen[0][1])
+        # 同外观 8 帧连成一条轨迹，一次喂全部 8 张跨帧视图
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0], 8)
+        self.assertIn("同一物理实例", seen[0][1])
+        self.assertIn("8 张裁剪图", seen[0][1])
         self.assertIn("主要判断依据", seen[0][1])
 
     def test_cancel_raises_and_writes_nothing(self):

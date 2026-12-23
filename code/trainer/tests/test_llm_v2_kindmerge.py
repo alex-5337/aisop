@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""llm_v2 品类内合并辅助测试：候选构建/缩减、混合组拆分、强重复合并与结果解析。"""
+r"""llm_v2 合并辅助测试：外观聚类、强重复合并、结果解析与轨迹命名提示词。"""
 from __future__ import annotations
 
 import sys
@@ -28,7 +28,7 @@ class TestKindMergeHelpers(unittest.TestCase):
                          {0: "支架"})
         self.assertEqual(pl._parse_repair_response(None, 2), {})
 
-    def test_build_candidates_separates_shape_and_clusters_by_image(self):
+    def test_image_clusters_separates_incompatible_shape(self):
         from ltcore.llm_v2 import kindmerge
         def h(seed):
             arr = np.zeros(256, dtype=bool)
@@ -44,37 +44,8 @@ class TestKindMergeHelpers(unittest.TestCase):
                  meta={"kind": "包", "material": "牛皮纸", "form": "扁平矩形",
                        "structure": "胶带封口", "function": "包裹保护"}),
         ]
-        cands = kindmerge.build_candidates(obs)
-        self.assertEqual(len(cands), 2)
-        sizes = sorted(c["count"] for c in cands)
-        self.assertEqual(sizes, [1, 2])
-        # 超过上限时只并入兼容候选；形态/长宽比不兼容的候选宁可剔除，绝不能硬塞进大类
-        small = list(cands)
-        merged = kindmerge.reduce_candidates(small, {o["id"]: o for o in obs}, max_n=1)
-        self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["count"], 2)
-        self.assertEqual(merged[0]["sig"][1], "strip")
-
-    def test_reduce_candidates_respects_luma_and_aspect(self):
-        from ltcore.llm_v2 import kindmerge
-        h = np.ones(256, dtype=bool)
-        base = {"confidence": "high", "sharp": 1.0, "hash": h, "meta": {
-            "kind": "配件", "material": "塑料", "form": "长条状",
-            "structure": "", "function": "支撑"}}
-        def o(i, frame, w, cluma):
-            return dict(base, id=i, frame=frame, box=[0, 0, w, 0.3], cluma=cluma)
-        objs = [o(1, "f1", .08, 185), o(2, "f2", .085, 180),
-                o(3, "f3", .08, 25), o(4, "f4", .08, 30), o(5, "f5", .08, 180)]
-        obs_by_id = {x["id"]: x for x in objs}
-        sig = ("塑料", "strip", "any")
-        white_big = kindmerge._make_candidate([objs[0], objs[1]], sig)
-        dark_big = kindmerge._make_candidate([objs[2], objs[3]], sig)
-        white_small = kindmerge._make_candidate([objs[4]], sig)
-        kept = kindmerge.reduce_candidates([white_big, dark_big, white_small], obs_by_id, max_n=2)
-        self.assertEqual(len(kept), 2)
-        by_luma = {round(c["cluma"]): c for c in kept}
-        self.assertEqual(by_luma[30]["members"], [3, 4])   # 深色件不会并入白色候选
-        self.assertEqual(sorted(by_luma[180]["members"]), [1, 2, 5])  # 同色同形态可安全合并
+        clusters = kindmerge._image_clusters(obs)
+        self.assertEqual(sorted(len(c) for c in clusters), [1, 2])
 
     def test_strong_duplicate_merge_keeps_larger_target_when_second(self):
         from ltcore.llm_v2 import pipeline as pl
@@ -96,7 +67,7 @@ class TestKindMergeHelpers(unittest.TestCase):
         self.assertEqual(out[0]["name"], "散热鳍片铝板")
         self.assertEqual(sorted(out[0]["members"]), [1, 2, 3, 4, 5, 6])
 
-    def test_parse_kind_classes_and_prompt(self):
+    def test_parse_kind_classes_and_track_prompt(self):
         from ltcore.llm_v2 import kindmerge
         classes = kindmerge.parse_kind_classes(
             {"classes": [{"name": "长条纸包", "desc": "x", "groups": [1, "2", 9],
@@ -107,12 +78,15 @@ class TestKindMergeHelpers(unittest.TestCase):
         self.assertEqual(classes[0]["aliases"], ["纸包"])
         self.assertEqual(classes[0]["meta"]["material"], "牛皮纸")
         self.assertEqual(kindmerge.parse_kind_classes(None, 2), [])
-        p = llm_v2.build_kind_merge_prompt("包", ["- 组1：样本 2 个；kind=包"])
-        self.assertIn("「包」", p)
-        self.assertIn("组1", p)
-        p2 = llm_v2.build_kind_merge_prompt("包", ["- 组1：样本 2 个"],
+        p = llm_v2.build_track_name_prompt(3, "该轨迹共 8 框、出现于 8 帧；初判品类：包",
+                                           kinds=("包",))
+        self.assertIn("同一物理实例", p)
+        self.assertIn("3 张裁剪图", p)
+        self.assertIn("包", p)
+        p2 = llm_v2.build_track_name_prompt(2, "该轨迹共 2 框",
                                             existing_names=["长条纸包"], auto_add=False)
         self.assertIn("只允许使用以下已有类别", p2)
+        self.assertIn("name 留空", p2)
 
     def test_generic_name_and_essence_conflict(self):
         issues = llm_v2.validate_ontology(
@@ -135,7 +109,7 @@ class TestKindMergeHelpers(unittest.TestCase):
             {"name": "长条纸包", "box": [0, 0, .1, .4], "meta": {"form": "纸包"}},
             {"name": "扁平纸包", "box": [0, 0, .25, .5], "meta": {"form": "纸包"}},
         ], {}))
-        # 同属性同图片，但框长宽比差异明显（细长 vs 中等）也必须分候选
+        # 同属性同图片，但框长宽比差异明显（细长 vs 中等）也必须分簇
         from ltcore.llm_v2 import kindmerge
         h = np.ones(256, dtype=bool)
         base = {"confidence": "high", "sharp": 1.0, "hash": h, "meta": {
@@ -143,30 +117,7 @@ class TestKindMergeHelpers(unittest.TestCase):
             "structure": "胶带封口", "function": "包装保护"}}
         obs = [dict(base, id=1, frame="f0", box=[0, 0, .08, .4]),
                dict(base, id=2, frame="f1", box=[0, 0, .25, .5])]
-        self.assertEqual(len(kindmerge.build_candidates(obs)), 2)
-
-    def test_parse_mixed_groups_and_split(self):
-        from ltcore.llm_v2 import kindmerge, pipeline as pl
-        mixed = kindmerge.parse_mixed_groups(
-            {"mixed_groups": [{"group": 1, "outliers": [2], "reason": "x"}],
-             "classes": []}, 2, [3, 3])
-        self.assertEqual(mixed, {0: [1]})
-        self.assertEqual(kindmerge.parse_mixed_groups({"mixed_groups": {"2": [1, 5]}},
-                                                      2, [3, 3]), {1: [0]})
-        def h(seed):
-            arr = np.zeros(256, dtype=bool)
-            arr[seed:seed + 40] = True
-            return arr
-        obs_by_id = {
-            1: {"id": 1, "frame": "f0", "box": [0, 0, .1, .1], "hash": h(0)},
-            2: {"id": 2, "frame": "f1", "box": [0, 0, .1, .1], "hash": h(5)},
-            3: {"id": 3, "frame": "f2", "box": [0, 0, .1, .1], "hash": h(150)},
-        }
-        keep, out = pl._split_mixed_candidate(
-            {"members": [1, 2, 3], "rep": obs_by_id[1]},
-            {"outlier_ids": [3], "keep_ids": [1, 2]}, obs_by_id)
-        self.assertEqual(keep, [1, 2])
-        self.assertEqual(out, [3])
+        self.assertEqual(len(kindmerge._image_clusters(obs)), 2)
 
 
 if __name__ == "__main__":
