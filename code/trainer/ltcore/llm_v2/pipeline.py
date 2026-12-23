@@ -6,7 +6,8 @@
 2. 按品类合并成规范类别：按 kind 分桶，桶内用第一轮每个框自身的属性 + 裁剪图感知哈希聚类候选组，
    再把候选摘要与代表图交给大模型合并/拆分命名；每个品类一个任务内完成「聚类 → 多图调用 → 解析」；
 3. 归并回写与复核：同名/近名跨品类归并、强制 kind、生成参考图与展示分组、写回标签、整理复核队列。
-轨迹仅按最终类别把框整理成界面可浏览的分组，不参与任何命名/归类判断。
+轨迹仅按最终类别把框整理成界面可浏览的分组，不参与任何命名/归类判断；
+跨帧实例关联（几何连续性+外观特征）仅用于同一性取证与最终类别一致性校正，不参与 kind/命名判断。
 
 本模块不依赖 Tk、不直接写数据库；数据库缓存的读写通过传入的 cache 对象完成。
 """
@@ -62,6 +63,7 @@ from .globalmerge import (
     _merge_strong_duplicate_entries,
 )
 from .recheck import _rebalance_visual_outliers, _refine_confusable_classes
+from .entity import _correct_instance_consistency
 from .writeback import (
     _build_tracks_and_review,
     _drop_multi_object_boxes,
@@ -353,6 +355,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if on_log:
                 on_log("视觉一致性校正跳过：%s" % str(ex)[:120])
 
+    entity_reassigned, entity_reviewed = 0, 0
+    if final_entries:
+        try:
+            final_entries, entity_reassigned, entity_reviewed = _correct_instance_consistency(
+                final_entries, obs_by_id, drop_empty=auto_add, on_log=on_log)
+        except Exception as ex:
+            if on_log:
+                on_log("跨帧实例一致性校正跳过：%s" % str(ex)[:120])
+
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
 
@@ -496,6 +507,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "recheck_reassigned": recheck_moved,
         "recheck_reviewed": recheck_reviewed,
         "recheck_rebalanced": recheck_rebalanced,
+        "entity_reassigned": entity_reassigned,
+        "entity_reviewed": entity_reviewed,
         "multi_object_dropped": len(dropped_multi),
     }
     if progress is not None:

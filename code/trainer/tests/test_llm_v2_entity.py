@@ -1,0 +1,134 @@
+# -*- coding: utf-8 -*-
+r"""llm_v2 跨帧实例聚合测试：几何+外观关联门控与类别一致性校正。"""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+_TRAINER = Path(__file__).resolve().parent.parent  # code/trainer
+if str(_TRAINER) not in sys.path:
+    sys.path.insert(0, str(_TRAINER))
+
+from ltcore.llm_v2 import entity as en  # noqa: E402
+
+HASH_A = np.ones(256, dtype=bool)
+HASH_B = np.zeros(256, dtype=bool)
+
+
+def _o(oid, fi, box=(0.10, 0.10, 0.20, 0.20), h=HASH_A, frame=None, review=None):
+    return {"id": oid, "fi": fi, "frame": frame or ("video/v1/%05d.jpg" % fi),
+            "box": list(box), "hash": h, "review": list(review or [])}
+
+
+class TestLinkInstances(unittest.TestCase):
+    def test_link_instances_links_consecutive_same_box_and_hash(self):
+        obs = [_o(i, i) for i in range(4)]
+        links = en.link_instances(obs)
+        self.assertEqual(links, [[0, 1, 2, 3]])
+
+    def test_link_instances_rejects_geometry_jump(self):
+        obs = [_o(0, 0), _o(1, 1, box=(0.70, 0.70, 0.20, 0.20))]
+        self.assertEqual(en.link_instances(obs), [])
+
+    def test_link_instances_rejects_appearance_mismatch(self):
+        obs = [_o(0, 0, h=HASH_A), _o(1, 1, h=HASH_B)]
+        self.assertEqual(en.link_instances(obs), [])
+
+    def test_link_instances_does_not_cross_video_source(self):
+        obs = [_o(0, 0, frame="video/v1/00001.jpg"),
+               _o(1, 1, frame="video/v2/00008.jpg")]
+        self.assertEqual(en.link_instances(obs), [])
+
+    def test_link_instances_accepts_short_gap_within_limit(self):
+        obs = [_o(0, 0), _o(1, 2)]
+        self.assertEqual(en.link_instances(obs), [[0, 1]])
+
+    def test_link_instances_breaks_long_gap(self):
+        obs = [_o(0, 0), _o(1, 3)]
+        self.assertEqual(en.link_instances(obs), [])
+
+
+class TestCorrectInstanceConsistency(unittest.TestCase):
+    def _obs_map(self, n):
+        obs_by_id = {i: _o(i, i, review=[]) for i in range(n)}
+        return obs_by_id
+
+    def test_correct_instance_consistency_merges_minority_to_dominant(self):
+        obs_by_id = self._obs_map(4)
+        entries = [
+            {"name": "扁平包", "members": [0, 1, 2], "cand_members": [[0, 1, 2]]},
+            {"name": "长条包", "members": [3], "cand_members": [[3]]},
+        ]
+        logs = []
+        out, reassigned, reviewed = en._correct_instance_consistency(
+            entries, obs_by_id, drop_empty=True, on_log=logs.append)
+        self.assertEqual(reassigned, 1)
+        self.assertEqual(reviewed, 0)
+        self.assertEqual([e["name"] for e in out], ["扁平包"])
+        self.assertEqual(sorted(out[0]["members"]), [0, 1, 2, 3])
+        self.assertEqual(out[0]["cand_members"], [[0, 1, 2], [3]])
+        self.assertTrue(any("并入主导类 1 框" in m for m in logs))
+
+    def test_correct_instance_consistency_conflict_goes_review(self):
+        obs_by_id = self._obs_map(4)
+        entries = [
+            {"name": "扁平包", "members": [0, 1], "cand_members": [[0, 1]]},
+            {"name": "长条包", "members": [2, 3], "cand_members": [[2, 3]]},
+        ]
+        out, reassigned, reviewed = en._correct_instance_consistency(
+            entries, obs_by_id, drop_empty=True)
+        self.assertEqual(reassigned, 0)
+        self.assertEqual(reviewed, 4)
+        self.assertEqual(out, [])
+        for i in range(4):
+            self.assertTrue(any("跨帧同一实例类别不一致" in r
+                                for r in obs_by_id[i]["review"]))
+
+    def test_correct_instance_consistency_ignores_short_instance(self):
+        obs_by_id = self._obs_map(2)
+        entries = [
+            {"name": "扁平包", "members": [0], "cand_members": [[0]]},
+            {"name": "长条包", "members": [1], "cand_members": [[1]]},
+        ]
+        out, reassigned, reviewed = en._correct_instance_consistency(
+            entries, obs_by_id, drop_empty=True)
+        self.assertEqual(reassigned, 0)
+        self.assertEqual(reviewed, 0)
+        self.assertEqual(len(out), 2)
+        self.assertFalse(obs_by_id[0]["review"])
+
+    def test_correct_instance_consistency_closed_set_keeps_empty_entries(self):
+        obs_by_id = self._obs_map(4)
+        entries = [
+            {"name": "既有类A", "members": [0, 1, 2], "cand_members": [[0, 1, 2]]},
+            {"name": "既有类B", "members": [3], "cand_members": [[3]]},
+            {"name": "无样本既有类", "members": [], "cand_members": []},
+        ]
+        out, reassigned, reviewed = en._correct_instance_consistency(
+            entries, obs_by_id, drop_empty=False)
+        self.assertEqual(reassigned, 1)
+        self.assertEqual([e["name"] for e in out], ["既有类A", "既有类B", "无样本既有类"])
+        self.assertEqual(out[1]["members"], [])
+
+    def test_correct_instance_consistency_ignores_distinct_instances(self):
+        obs_by_id = {
+            0: _o(0, 0, box=(0.10, 0.10, 0.20, 0.20), review=[]),
+            1: _o(1, 1, box=(0.10, 0.10, 0.20, 0.20), review=[]),
+            2: _o(2, 0, box=(0.65, 0.65, 0.20, 0.20), review=[]),
+            3: _o(3, 1, box=(0.65, 0.65, 0.20, 0.20), review=[]),
+        }
+        entries = [
+            {"name": "扁平包", "members": [0, 1], "cand_members": [[0, 1]]},
+            {"name": "长条包", "members": [2, 3], "cand_members": [[2, 3]]},
+        ]
+        out, reassigned, reviewed = en._correct_instance_consistency(
+            entries, obs_by_id, drop_empty=True)
+        self.assertEqual((reassigned, reviewed), (0, 0))
+        self.assertEqual([e["name"] for e in out], ["扁平包", "长条包"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
