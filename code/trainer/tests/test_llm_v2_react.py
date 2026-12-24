@@ -16,7 +16,7 @@ from ltcore.llm_v2 import annotate_v2  # noqa: E402
 from ltcore.llm_v2 import pipeline as pipeline_mod  # noqa: E402
 from ltcore.llm_v2 import react as react_mod  # noqa: E402
 from ltcore.llm_v2.classnorm import strip_color_words  # noqa: E402
-from ltcore.llm_v2.prompts import build_react_prompt  # noqa: E402
+from ltcore.llm_v2.prompts import build_react_batch_prompt, build_react_prompt  # noqa: E402
 from v2_fixtures import _make_image, _patch_llm  # noqa: E402
 
 
@@ -158,6 +158,63 @@ class TestReactFrame(unittest.TestCase):
         self.assertEqual(d1, d2)
 
 
+class TestReactBatch(unittest.TestCase):
+    def test_batch_parses_each_frame_and_reuses_cache(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_batch_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=128) for i in range(2)]
+        rel = {p: p.name for p in frames}
+        cache = _Cache()
+        reply = ('{"frames":[{"frame":1,"objects":[{"box":[0.1,0.1,0.2,0.2],'
+                 '"name":"测试纸包","kind":"包"}]},{"frame":2,"objects":[{"box":[0.5,0.5,0.2,0.2],'
+                 '"name":"测试纸包","kind":"包"}]}]}')
+
+        def chat(cfg, msgs, timeout=90, temperature=None):
+            self.assertEqual(len(msgs[0]["content"]), 3)  # 2 图 + 1 文本
+            return reply
+
+        with mock.patch.object(react_mod, "llm_chat", chat):
+            d1, f1, n1 = react_mod.react_frames_batch(
+                {"model": "m"}, frames, rel, lambda n: "批量提示%d" % n,
+                cache, 1, 2, None, None, {})
+        self.assertEqual(n1, 2)
+        self.assertFalse(f1)
+        self.assertEqual(d1[frames[0]][0]["name"], "测试纸包")
+        self.assertEqual(len(d1[frames[1]]), 1)
+
+        def boom(*a, **k):
+            raise AssertionError("缓存命中不应再调用")
+
+        with mock.patch.object(react_mod, "llm_chat", boom):
+            d2, f2, n2 = react_mod.react_frames_batch(
+                {"model": "m"}, frames, rel, lambda n: "批量提示%d" % n,
+                cache, 1, 2, None, None, {})
+        self.assertEqual(n2, 0)
+        self.assertEqual(d1, d2)
+
+    def test_batch_all_failed_marks_frames(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_batchf_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=64) for i in range(2)]
+        rel = {p: p.name for p in frames}
+        with mock.patch.object(react_mod, "llm_chat",
+                               lambda *a, **k: '{"frames":[]}' ):
+            dets, failed, n = react_mod.react_frames_batch(
+                {"model": "m"}, frames, rel, lambda n: "P", None, None, 2,
+                None, None, {})
+        self.assertEqual(failed, set(frames))
+        self.assertEqual(n, 2)
+        self.assertEqual(dets[frames[0]], [])
+
+    def test_batch_prompt_has_frame_count_vocab_and_anchor(self):
+        p = build_react_batch_prompt("只标注目标物料", 8, kinds=["支架"],
+                                     existing_classes=["叉号标签纸包"])
+        for s in ("8 张图", "只标注目标物料", "支架", "叉号标签纸包", "同一类在所有帧必须同名"):
+            self.assertIn(s, p)
+
+
 class TestRawFrameEncoding(unittest.TestCase):
     def test_image_data_url_keeps_original_resolution_when_max_side_zero(self):
         from ltcore.llm import image_data_url
@@ -214,7 +271,7 @@ class TestReactPipeline(unittest.TestCase):
 
         with _patch_llm(fake_llm), mock.patch.object(pipeline_mod, "react_frames", fake_react):
             annotate_v2({"model": "fake", "workers": 1, "annotate_mode": "react",
-                         "video_inventory": False},
+                         "video_inventory": False, "react_batch": False},
                         frames, project_root=root, auto_add=True, workers=1,
                         kinds=["自定义品类"], existing_classes=["叉号标签包"],
                         existing_desc={}, existing_meta={})
@@ -245,7 +302,7 @@ class TestReactPipeline(unittest.TestCase):
 
         with _patch_llm(fake), mock.patch.object(pipeline_mod, "react_frames", fake_react):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react",
-                               "video_inventory": False},
+                               "video_inventory": False, "react_batch": False},
                               frames, project_root=root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["塑料支架"])
         cs = [it[0] for v in res["frames"].values() for it in v]
@@ -269,7 +326,7 @@ class TestReactPipeline(unittest.TestCase):
         with _patch_llm(fake), mock.patch.object(react_mod, "llm_chat",
                                                 lambda *a, **k: done):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react",
-                               "video_inventory": False},
+                               "video_inventory": False, "react_batch": False},
                               frames, project_root=root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["测试纸包"])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 2)

@@ -465,6 +465,55 @@ def build_react_prompt(scope_note=None, max_turns=6, kinds=None, existing_classe
     return _apply_scope_note(text, scope_note)
 
 
+REACT_BATCH_PROMPT = (
+    "下面 {n} 张图是同一段视频里按时间顺序排列的连续 {n} 帧（第1张=第1帧，…，第{n}张=第{n}帧）。"
+    "请逐帧标注所有目标，一次返回每帧的全部目标框与类别名。\n"
+    "每帧都必须给出该帧全部目标的完整列表（不得省略与上一帧相同的目标，也不得只写变化）；"
+    "某帧没有目标时其 objects 为空数组。\n"
+    "【框 box（相对该帧原图 0~1 归一化 [x,y,w,h]）】\n"
+    "1. 框紧贴物体可见轮廓的最小外接矩形；每个独立目标一个框。并排、紧挨、堆叠或部分遮挡的多个独立物体"
+    "必须分别成框，严禁合并成一个大框；同一物体不重复框、不拆成多个框。\n"
+    "2. 部分可见的也按可见部分框出，不要因颜色深、尺寸小或被遮挡而漏框；被手遮挡但自身清晰可辨的只框物体、"
+    "不框手；严重运动模糊的残影不框。\n"
+    "3. 什么算目标：独立存在的实体物品（零部件、工具、电子设备、日用品等）及可独立取出的包装辅材"
+    "（纸包、纸板、泡沫/珍珠棉、衬垫、护角、塑料袋、纸袋等）；与箱体一体成型的隔板/内衬不框。\n"
+    "4. 不框：人体/手/手臂/衣物、桌面/地面/墙面/门窗等固定结构、家具设施、灯光/阴影/反光，"
+    "以及整箱内部/整块屏幕/大片背景等大范围场景；单个目标框面积一般不超过画面 40%。"
+    "看不清、无法确认是独立物料的宁可不要框。\n"
+    "【名称 name】\n"
+    "5. 2~10 字，格式=[本质区分特征]+[品类词]（如 带U标识支架、叉号标签纸包、瓦楞纸护角）；"
+    "不得只写「包装」「支架」「配件」「零件」「包装件」「塑料件」等宽泛裸名，"
+    "不得生成「…内物品」「…组合」「…场景」等多物体复合名，禁止「其他/未知/物料/物体/物品」等占位名。\n"
+    "6. 按本质属性（材质/形态/结构/用途）命名；颜色、大小、画面位置、姿态、遮挡、光照、胶带封口方式、"
+    "可拆卸配件不得入名；标签/标识/表面标记必须读出承载内容写入名称（如 带U标识…、带T标识…、叉号标签…、"
+    "二维码标签…、箭头标签…）；左右镜像不对称件冠「左向」/「右向」。\n"
+    "7. 同一类在所有帧必须同名：同材质/形态/结构/用途的物体用同一个规范名；同一个物体在相邻帧的名称不得变化。\n"
+    "{existing}"
+    "【品类 kind】\n"
+    "8. kind 必填，优先从以下品类词表选最贴切的一个：{vocab}；词表都不属于时给出 2~4 字具体中文新品类词"
+    "（如 卡扣、衬板、纸盒）。\n"
+    "9. 禁止用「其他」「未知」「未分类」「物料」「物体」「物品」「目标」「组件」「包装物」「包装件」「包装材料」"
+    "「包装辅材」「包装包裹」「零部件」「零件」「塑料件」「金属件」等空泛或复合词占位；kind 不得含颜色/方位/大小。\n"
+    "只输出合法 JSON：{\"frames\":[{\"frame\":1,\"objects\":[{\"box\":[x,y,w,h],\"name\":\"类别名\","
+    "\"kind\":\"品类\"}]}]}，frames 必须含第 1~{n} 帧每一帧（objects 可为空数组），不要解释。"
+)
+
+
+def build_react_batch_prompt(scope_note=None, n_frames=8, kinds=None, existing_classes=None):
+    names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
+    existing = ""
+    if names:
+        shown = names[:REACT_MAX_EXISTING]
+        existing = (
+            "【已有类别】本项目已有类别（本质属性一致时 name 必须原样复用，不得另起近义名；"
+            "确属新类别才新建）：" + "、".join(shown)
+            + (" 等" if len(names) > len(shown) else "") + "\n")
+    text = (REACT_BATCH_PROMPT.replace("{n}", str(int(n_frames)))
+            .replace("{vocab}", "、".join(effective_kind_vocab(kinds)))
+            .replace("{existing}", existing))
+    return _apply_scope_note(text, scope_note)
+
+
 # 整段视频直发盘点：一次把全片采样帧发给模型，列出整段视频的规范物料清单
 VIDEO_INVENTORY_PROMPT = (
     "下面是同一段视频按时间顺序均匀采样的 {n} 帧。请通看整段视频，完整盘点画面中出现的所有"
@@ -500,6 +549,7 @@ THINKING_MARKERS = (
     "你是物料归类裁决员",
     "对易混类别做视觉逐框复核的任务",
     "对当前帧做逐物体标注",
+    "请逐帧标注所有目标，一次返回每帧的全部目标框与类别名",
     "下面是同一段视频按时间顺序均匀采样的",
 )
 
@@ -512,7 +562,8 @@ def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
                       TRACK_NAME_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
-                      TINY_RESOLVE_PROMPT, REACT_ANNOTATE_PROMPT, VIDEO_INVENTORY_PROMPT,
+                      TINY_RESOLVE_PROMPT, REACT_ANNOTATE_PROMPT, REACT_BATCH_PROMPT,
+                      VIDEO_INVENTORY_PROMPT,
                       DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
                       CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
                       str((cfg or {}).get("model", ""))])

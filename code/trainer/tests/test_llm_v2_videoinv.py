@@ -128,7 +128,7 @@ class TestInventoryAnchorPipeline(unittest.TestCase):
                 mock.patch.object(pipeline_mod, "video_inventory", fake_inv), \
                 mock.patch.object(pipeline_mod, "react_frames", fake_react):
             res = annotate_v2({"model": "fake", "workers": 1, "annotate_mode": "react",
-                               "video_inventory": True},
+                               "video_inventory": True, "react_batch": False},
                               frames, project_root=root, auto_add=True, workers=1)
         self.assertIn("带U标识塑料支架", seen["prompt"])
         self.assertEqual(res["stats"]["video_inventory_classes"], 1)

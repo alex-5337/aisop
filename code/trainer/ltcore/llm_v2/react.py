@@ -22,7 +22,9 @@ REACT_FRAME_SIDE = 0       # 0=发原始分辨率原帧（不缩放，保留标�
 REACT_ZOOM_SIDE = 0        # 0=zoom 裁剪也按原始分辨率
 REACT_JPEG_QUALITY = 95    # 原始帧 JPEG 质量（避免二次压缩损失）
 REACT_TIMEOUT = 120
-REACT_RETRIES = 1  # 单帧失败（超时/解析失败/异常）后再试次数，避免整帧漏标
+REACT_RETRIES = 1  # 单帧/单批失败（超时/解析失败/异常）后再试次数，避免整帧漏标
+REACT_BATCH_FRAMES = 8      # 批量帧 ReAct：每批连续帧数（一次多图调用，跨帧上下文）
+REACT_BATCH_TIMEOUT = 180   # 批量多帧 thinking 调用超时（秒）
 
 
 def _react_sig(path, cfg, prompt):
@@ -152,3 +154,132 @@ def react_frames(cfg, images, rel, prompt, cache, pid, w, cancel, on_log, progre
     if cancel.is_set():
         raise _Cancelled()
     return dets, failed, len(pend)
+
+
+def _react_batch_sig(paths, cfg, prompt):
+    parts = [prompt, str(cfg.get("model", "")), str(cfg.get("base_url", ""))]
+    for p in paths:
+        try:
+            st = Path(p).stat()
+            parts.append("%d:%d" % (st.st_size, st.st_mtime_ns))
+        except Exception:
+            parts.append(str(p))
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def react_annotate_batch(cfg, paths, prompt):
+    """单批多帧 ReAct：一次把连续 N 帧发给模型，按帧号解析每帧 objects。
+
+    返回与 paths 对齐的 [[obj...], ...]；调用/解析失败返回 None（由上层重试）。
+    """
+    urls, sizes = [], []
+    for p in paths:
+        with Image.open(p) as src:
+            im = src.convert("RGB")
+        url, _ = image_data_url(im, max_side=REACT_FRAME_SIDE, quality=REACT_JPEG_QUALITY)
+        urls.append(url)
+        sizes.append((im.width, im.height))
+    content = [{"type": "image_url", "image_url": {"url": u}} for u in urls]
+    content.append({"type": "text", "text": prompt})
+    msgs = [{"role": "user", "content": content}]
+    call_cfg = dict(cfg, enable_thinking=True)
+    try:
+        text = llm_chat(call_cfg, msgs, timeout=REACT_BATCH_TIMEOUT)
+        act = extract_json(text)
+    except Exception:
+        return None
+    if not isinstance(act, dict) or not isinstance(act.get("frames"), list):
+        return None
+    n = len(paths)
+    out = [[] for _ in range(n)]
+    got = set()
+    for fr in act.get("frames") or []:
+        if not isinstance(fr, dict):
+            continue
+        try:
+            idx = int(str(fr.get("frame")).strip()) - 1
+        except Exception:
+            continue
+        if not (0 <= idx < n) or idx in got:
+            continue
+        got.add(idx)
+        W, H = sizes[idx]
+        out[idx] = _parse_objects(fr, W, H)
+    # 一帧都没解析出来视为整批失败（避免把解析坏当成"无目标"）
+    if not got:
+        return None
+    return out
+
+
+def react_frames_batch(cfg, images, rel, build_prompt, cache, pid, w, cancel,
+                       on_log, progress):
+    """批量帧 ReAct（每批连续 REACT_BATCH_FRAMES 帧一次多图调用，带批缓存与失败重试）。
+
+    build_prompt(n_frames) 生成该批提示词；返回 (dets, failed, 处理帧数)。
+    """
+    cancel = cancel or _NeverCancel()
+    dets = {p: [] for p in images}
+    failed = set()
+    batches = [images[i:i + REACT_BATCH_FRAMES]
+               for i in range(0, len(images), REACT_BATCH_FRAMES)]
+    pend, batch_sig, cached_frames = [], {}, 0
+    for bi, batch in enumerate(batches):
+        prompt = build_prompt(len(batch))
+        sig = _react_batch_sig(batch, cfg, prompt)
+        key = "v2reactb:%d:%s" % (bi, rel[batch[0]])
+        batch_sig[bi] = (key, sig)
+        hit = None
+        if cache is not None and pid:
+            try:
+                hit = cache.inv_cache_get(pid, key, sig)
+            except Exception:
+                hit = None
+        saved = hit[2].get("frames") if hit is not None and isinstance(hit[2], dict) else None
+        if isinstance(saved, dict) and all(rel[p] in saved for p in batch):
+            for p in batch:
+                dets[p] = saved[rel[p]]
+            cached_frames += len(batch)
+            continue
+        pend.append(bi)
+    if progress is not None:
+        progress.update({"label": "ReAct 批量帧标注", "done": 0, "total": max(1, len(batches))})
+    if on_log:
+        on_log("ReAct 批量标注：%d 批（每批最多 %d 帧，复用缓存 %d 帧）…"
+               % (len(pend), REACT_BATCH_FRAMES, cached_frames))
+
+    def _job(k):
+        bi = pend[k]
+        batch = batches[bi]
+        prompt = build_prompt(len(batch))
+        out = None
+        for attempt in range(REACT_RETRIES + 1):
+            try:
+                out = react_annotate_batch(cfg, batch, prompt)
+            except Exception as ex:
+                out = None
+                if on_log and attempt < REACT_RETRIES:
+                    on_log("ReAct 批量异常重试 第%d批：%s" % (bi + 1, str(ex)[:120]))
+            if out is not None:
+                break
+        if out is None:
+            for p in batch:
+                failed.add(p)
+            if on_log:
+                on_log("ReAct 批量失败 第%d批（%d 帧）" % (bi + 1, len(batch)))
+            return
+        for p, objs in zip(batch, out):
+            dets[p] = objs or []
+        if cache is not None and pid:
+            key, sig = batch_sig[bi]
+            try:
+                cache.inv_cache_put(pid, key, sig, [], {},
+                                    {"frames": {rel[p]: dets[p] for p in batch}})
+            except Exception:
+                pass
+
+    _run_pool(list(range(len(pend))), _job, max(1, int(w)), cancel,
+              progress, on_log, 5, "ReAct 批量标注")
+    if cancel.is_set():
+        raise _Cancelled()
+    processed = sum(len(batches[bi]) for bi in pend)
+    return dets, failed, processed

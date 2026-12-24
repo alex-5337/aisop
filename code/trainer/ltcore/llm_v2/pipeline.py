@@ -29,6 +29,7 @@ from .prompts import (
     build_detect_prompt,
     build_miss_prompt,
     build_react_prompt,
+    build_react_batch_prompt,
 )
 from .geometry import _safe_rel, _run_pool
 from .dictionary import (
@@ -62,7 +63,7 @@ from .trackname import (
 from .globalmerge import _merge_same_name, global_merge
 from .diffusion import diffusion_merge
 from .tinyresolve import resolve_tiny_classes
-from .react import react_frames, REACT_MAX_TURNS
+from .react import react_frames, react_frames_batch, REACT_MAX_TURNS
 from .videoinv import video_inventory
 from .consistency import run_consistency
 from .entity import link_instances
@@ -125,10 +126,18 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 existing_names.append(nm)
                 existing_desc.setdefault(nm, it.get("desc") or "")
                 existing_meta[nm] = {"kind": it.get("kind") or ""}
-        react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS, kinds=kind_list,
-                                          existing_classes=existing_names)
-        dets, failed, detect_calls = react_frames(
-            cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
+        if bool(cfg.get("react_batch", False)):
+            # 批量帧 ReAct（实验，默认关）：每批连续多帧一次多图调用，跨帧上下文保持命名一致
+            dets, failed, detect_calls = react_frames_batch(
+                cfg, images, rel,
+                lambda n: build_react_batch_prompt(scope_note, n, kinds=kind_list,
+                                                   existing_classes=existing_names),
+                cache, pid, w, cancel, on_log, progress)
+        else:
+            react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS, kinds=kind_list,
+                                              existing_classes=existing_names)
+            dets, failed, detect_calls = react_frames(
+                cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}
     else:
         dets, failed, sigs, detect_calls = detect_frames(
