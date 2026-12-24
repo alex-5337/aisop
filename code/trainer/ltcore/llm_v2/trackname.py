@@ -14,10 +14,10 @@ from PIL import Image
 
 from ..config import ONTOLOGY_FIELDS, is_valid_new_kind
 from .prompts import TRACK_NAME_PROMPT, build_track_name_prompt
-from .dictionary import normalize_kind
+from .dictionary import normalize_kind, has_label_evidence
 from .kindmerge import _image_clusters, obs_features, summarize_meta
 from .classnorm import essence_conflict, suggest_existing_names
-from .imaging import _obs_crop_im, _prep_llm_crop
+from .imaging import _obs_crop_im, _prep_llm_crop, CROP_MIN_SIDE, LABEL_CROP_MIN_SIDE
 from ._shared import _match_class_name, _obs_sig_part, _pick_diverse_obs
 
 TRACK_MAX_VIEWS = 8   # 单条轨迹一次命名最多喂给大模型的视图数
@@ -82,9 +82,18 @@ def track_name_sig(ids, obs_by_id, ref_names, auto_add, cfg, rotations):
     payload = {"auto_add": bool(auto_add), "ref": list(ref_names),
                "model": cfg.get("model"), "rot": int(rotations),
                "prompt": TRACK_NAME_PROMPT,
+               "crop_side": _crop_side(ids, obs_by_id),
                "obs": [_obs_sig_part(obs_by_id[i]) for i in ids if i in obs_by_id]}
     return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
                                   default=str).encode("utf-8")).hexdigest()
+
+
+def _crop_side(ids, obs_by_id):
+    """标签/手性证据轨迹的裁剪分辨率下限。"""
+    if any(has_label_evidence("", obs_by_id[i].get("meta"))
+           for i in ids if i in obs_by_id):
+        return LABEL_CROP_MIN_SIDE
+    return CROP_MIN_SIDE
 
 
 def _is_content_audit_error(err):
@@ -126,6 +135,7 @@ def name_track_job(ids, *, cfg, ask_json, obs_by_id, img_cache, project_root,
             return {"parsed": hit[2]["parsed"], "error": "", "retry_mode": "cache",
                     "dom_kind": dom_kind}
     views = _pick_diverse_obs(ids, obs_by_id, limit=min(TRACK_MAX_VIEWS, len(ids)))
+    crop_side = _crop_side(ids, obs_by_id)
     prompt = build_track_name_prompt(
         len(views), _track_line(objs, dom_kind), ref_names,
         {n: existing_desc.get(n, "") for n in ref_names}, auto_add, kind_list)
@@ -134,7 +144,7 @@ def name_track_job(ids, *, cfg, ask_json, obs_by_id, img_cache, project_root,
         imgs = []
         for s in view_list:
             im = _obs_crop_im(s, img_cache, project_root)
-            imgs.append(_prep_llm_crop(im) if im is not None
+            imgs.append(_prep_llm_crop(im, min_side=crop_side) if im is not None
                         else Image.new("RGB", (64, 64), (128, 128, 128)))
         return ask_json(cfg, prompt, imgs)
 

@@ -40,6 +40,7 @@ from .prompts import (
     build_kind_repair_prompt,
     build_track_name_prompt,
     pipeline_signature_v2,
+    wants_thinking,
 )
 from .geometry import (
     _norm_xywh_from_xyxy,
@@ -92,6 +93,10 @@ from .postprocess import (
     postprocess_v2_result,
     split_tracks_on_jumps,
 )
+from .detect import _parse_drop_indices
+
+THINKING_TIMEOUT = 240   # 关键阶段开 thinking 后的超时放宽（秒）
+
 
 def _drop_multi_object_boxes(entries, obs_by_id):
     """暴露给测试/诊断：多物体大框过滤。"""
@@ -120,6 +125,9 @@ def _degrade_msgs(prompt, images, level):
 
 def _ask_json(cfg, prompt, images, timeout=120, temperature=None):
     """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮，审核重试逐级降级图片）。"""
+    if wants_thinking(prompt):
+        cfg = dict(cfg, enable_thinking=True)
+        timeout = max(timeout, THINKING_TIMEOUT)
     last_err = None
     parse_attempts = 0
     audit_retries = 0
@@ -163,6 +171,9 @@ def _detect_frame_once(cfg, path, prompt=None):
     # 二次补漏：画上一遍的框问遗漏，交叉去重后合并；补漏失败保留一遍结果。
     try:
         obj2 = _ask_json(cfg, DETECT_MISS_PROMPT, [_draw_detect_boxes(im.copy(), dets)])
+        drop = _parse_drop_indices(obj2, len(dets))
+        if drop:
+            dets = [d for i, d in enumerate(dets, 1) if i not in drop]
         for d in filter_scene_boxes(_parse_detections(obj2, im.width, im.height)):
             if not any(_iou(d["box"], k["box"]) >= 0.6 for k in dets):
                 dets.append(d)

@@ -77,9 +77,10 @@ def _parse_detections(obj, im_w, im_h):
 def _draw_detect_boxes(im, dets):
     d = ImageDraw.Draw(im)
     W, H = im.size
-    for b in dets:
+    for i, b in enumerate(dets, 1):
         x, y, w, h = b["box"]
         d.rectangle([x * W, y * H, (x + w) * W, (y + h) * H], outline=(255, 0, 0), width=3)
+        d.text((x * W + 4, y * H + 4), str(i), fill=(255, 255, 0))
     return im
 
 

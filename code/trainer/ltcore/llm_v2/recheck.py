@@ -12,8 +12,8 @@ from PIL import Image
 
 from .prompts import RECHECK_BOX_PROMPT, build_recheck_box_prompt
 from .geometry import _run_pool
-from .imaging import _obs_crop_im, _prep_llm_crop
-from .dictionary import fine_grained_conflict
+from .imaging import _obs_crop_im, _prep_llm_crop, CROP_MIN_SIDE, LABEL_CROP_MIN_SIDE
+from .dictionary import fine_grained_conflict, has_label_evidence
 from .kindmerge import (
     _material_cat,
     _func_group,
@@ -213,6 +213,7 @@ def _recheck_box_sig(cfg, plan, oid, old_name, o):
     """
     payload = {"model": cfg.get("model"), "prompt": RECHECK_BOX_PROMPT,
                "classes": plan["class_lines"], "class_sig": plan["class_sig"],
+               "label": bool(has_label_evidence(old_name, o.get("meta"))),
                "box": [oid, old_name, _obs_sig_part(o)]}
     return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
                                   default=str).encode("utf-8")).hexdigest()
@@ -251,11 +252,14 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
             if not samples:
                 rep = _rep_obs_of(e, obs_by_id)
                 samples = [rep] if rep else []
+            side = (LABEL_CROP_MIN_SIDE
+                    if has_label_evidence(e["name"], e.get("meta")) else CROP_MIN_SIDE)
             class_sig.extend([_obs_sig_part(s) for s in samples])
+            class_sig.append(side)
             imgs = []
             for s in samples:
                 im = _obs_crop_im(s, img_cache, project_root)
-                imgs.append(_prep_llm_crop(im) if im is not None
+                imgs.append(_prep_llm_crop(im, min_side=side) if im is not None
                             else Image.new("RGB", (64, 64), (128, 128, 128)))
             if not imgs:
                 imgs = [Image.new("RGB", (64, 64), (128, 128, 128))]
@@ -314,7 +318,9 @@ def _refine_confusable_classes(cfg, entries, obs_by_id, project_root, img_cache,
         cur = len(imgs) + 1
         for j, (_k, _oid, old_name, o, _sig, _key) in enumerate(todo, 1):
             im = _obs_crop_im(o, img_cache, project_root)
-            imgs.append(_prep_llm_crop(im) if im is not None
+            side = (LABEL_CROP_MIN_SIDE
+                    if has_label_evidence(old_name, o.get("meta")) else CROP_MIN_SIDE)
+            imgs.append(_prep_llm_crop(im, min_side=side) if im is not None
                         else Image.new("RGB", (64, 64), (128, 128, 128)))
             asp = _box_aspect(o.get("box") or [0, 0, 1, 1])
             test_lines.append("- 待判定 %d：原类别=%s；外框长短边比=%.2f；样例图=%s" % (

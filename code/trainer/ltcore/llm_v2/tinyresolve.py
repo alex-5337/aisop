@@ -14,7 +14,7 @@ from PIL import Image
 
 from .prompts import TINY_RESOLVE_PROMPT, build_tiny_resolve_prompt
 from .geometry import _run_pool
-from .imaging import _obs_crop_im, _prep_llm_crop
+from .imaging import _obs_crop_im, _prep_llm_crop, CROP_MIN_SIDE, LABEL_CROP_MIN_SIDE
 from .dictionary import handedness_of, label_content_of
 from .globalmerge import _absorb_entry
 from ._shared import _class_name_key, _entry_samples, _obs_sig_part
@@ -69,10 +69,11 @@ def resolve_tiny_classes(cfg, entries, obs_by_id, img_cache, project_root, ask_j
                 hit = None
             if hit is not None and isinstance(hit[2], dict) and hit[2].get("action"):
                 return hit[2]
+        side = LABEL_CROP_MIN_SIDE if _is_fine_grained(e) else CROP_MIN_SIDE
         imgs = []
         for s in samples:
             im = _obs_crop_im(s, img_cache, project_root)
-            imgs.append(_prep_llm_crop(im) if im is not None
+            imgs.append(_prep_llm_crop(im, min_side=side) if im is not None
                         else Image.new("RGB", (64, 64), (128, 128, 128)))
         if not imgs:
             imgs = [Image.new("RGB", (64, 64), (128, 128, 128))]

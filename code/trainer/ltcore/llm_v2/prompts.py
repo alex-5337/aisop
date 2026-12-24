@@ -106,7 +106,7 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
 
 
 DETECT_MISS_PROMPT = (
-    "图中红框是已标注的目标。请检查还有哪些独立存在的实体物品没有被框到。\n"
+    "图中红框是已标注的目标，左上角黄色数字为其编号（1~N）。请检查还有哪些独立存在的实体物品没有被框到。\n"
     "范围：零部件、工具、电子设备、线缆、日用品，以及包装辅材（纸包包裹、纸板、折叠纸板、泡沫、珍珠棉、"
     "衬垫、气泡膜、塑料袋、护角、纸袋等）；纸箱里的包装辅材与隔间底部的衬垫也算目标。\n"
     "不算：人体/手/手臂/衣物、家具、桌面/地面/墙面等固定结构、灯光/阴影/反光、严重运动模糊残影、"
@@ -121,10 +121,13 @@ DETECT_MISS_PROMPT = (
     "kind 从项目品类词表选最贴切的上位品类词，都不属于时给出 2~4 字具体新品类词；"
     "不写颜色/大小/方位等偶然属性），不要命名。\n"
     "输出前逐项自检：每个 object 的 meta.kind 都必须是非空具体品类词，禁止用“其他”等兜底词占位。\n"
+    "同时自检已有红框：框主体是人体/手/手臂/衣物、同一物体重复框、把一个物体拆成多个框"
+    "（如显示器边框/屏幕/线缆各框）、或背景/固定结构的，把其编号列入 drop 删除；"
+    "正确框的编号不得列入 drop。\n"
     "只输出 JSON：{\"objects\":[{\"box\":[x1,y1,x2,y2],\"confidence\":\"high|low\","
     "\"meta\":{\"kind\":\"具体品类词（禁空/禁其他）\",\"material\":\"材质\",\"form\":\"形态\","
-    "\"structure\":\"结构\",\"function\":\"用途\"}}]}；"
-    "没有遗漏输出 {\"objects\":[]}。"
+    "\"structure\":\"结构\",\"function\":\"用途\"}}],\"drop\":[编号,...]}；"
+    "没有遗漏且无错框输出 {\"objects\":[],\"drop\":[]}。"
 )
 
 
@@ -396,6 +399,18 @@ def build_tiny_resolve_prompt(tiny_line, big_lines, img_count):
     return (TINY_RESOLVE_PROMPT.replace("{tiny_line}", tiny_line)
             .replace("{big_lines}", "\n".join(big_lines))
             .replace("{img_label}", "第1~%d张" % max(1, img_count)))
+
+
+# 关键阶段提示词特征片段：命中即开 thinking（命名/裁决/复判），其余保持快答
+THINKING_MARKERS = (
+    "为这个物体量身定制一个规范类别名与本质属性",
+    "你是物料归类裁决员",
+    "对易混类别做视觉逐框复核的任务",
+)
+
+
+def wants_thinking(prompt):
+    return any(m in str(prompt or "") for m in THINKING_MARKERS)
 
 
 def pipeline_signature_v2(cfg=None):

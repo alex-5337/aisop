@@ -63,6 +63,11 @@ def handedness_of(name, meta=None):
     return ""
 
 
+def has_label_evidence(name, meta=None):
+    """标签承载内容或手性证据：此类裁剪需更高分辨率读小字。"""
+    return bool(label_content_of(name, meta)) or bool(handedness_of(name, meta))
+
+
 def label_content_of(name, meta=None):
     """标签/标识承载内容归一：标签/贴纸/标牌及表面带不同字母/数字/二维码/条码
     标记的物料须分为不同物料；无承载内容返回 ''。

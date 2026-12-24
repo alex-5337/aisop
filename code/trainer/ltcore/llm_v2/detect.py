@@ -15,6 +15,21 @@ SAME_FRAME_DUP_IOU = 0.45
 SAME_FRAME_DUP_CONTAIN = 0.75
 
 
+def _parse_drop_indices(obj, n):
+    """解析自检删除编号（1 起）；越界/非数字忽略，边界处防御模型输出。"""
+    if not isinstance(obj, dict):
+        return set()
+    drop = set()
+    for v in obj.get("drop") or []:
+        try:
+            i = int(str(v).strip())
+        except Exception:
+            continue
+        if 1 <= i <= n:
+            drop.add(i)
+    return drop
+
+
 def _detect_frame(cfg, path, prompt, ask_json, miss_prompt=None):
     with Image.open(path) as src:
         im = src.convert("RGB")
@@ -23,6 +38,9 @@ def _detect_frame(cfg, path, prompt, ask_json, miss_prompt=None):
     try:
         obj2 = ask_json(cfg, miss_prompt or DETECT_MISS_PROMPT,
                         [_draw_detect_boxes(im.copy(), dets)])
+        drop = _parse_drop_indices(obj2, len(dets))
+        if drop:
+            dets = [d for i, d in enumerate(dets, 1) if i not in drop]
         for d in filter_scene_boxes(_parse_detections(obj2, im.width, im.height)):
             if not any(_iou(d["box"], k["box"]) >= 0.6 for k in dets):
                 dets.append(d)

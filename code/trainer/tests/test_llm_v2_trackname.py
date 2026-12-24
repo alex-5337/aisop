@@ -171,5 +171,40 @@ class TestTrackNameCache(unittest.TestCase):
         self.assertTrue(any("复用缓存" in m for m in logs))
 
 
+class TestLabelCropResolution(unittest.TestCase):
+    """标签/手性证据的轨迹裁剪提高分辨率下限，普通轨迹保持原下限。"""
+
+    def _views(self, structure):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_labelcrop_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        p = _make_image(root / "f0.png", seed=7, size=512)
+        obs = _obs(0, "f0")
+        obs["frame_path"] = str(p)
+        obs["meta"] = {"kind": "标签", "structure": structure}
+        seen = []
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            seen.append(images)
+            return {"usable": True, "name": "带U标识标签", "desc": "",
+                    "meta": {"kind": "标签"}, "aliases": []}
+
+        tn.name_track_job([0], cfg={"model": "fake"}, ask_json=fake,
+                          obs_by_id={0: obs}, img_cache={}, project_root=root,
+                          existing_names=[], existing_desc={}, existing_meta={},
+                          auto_add=True, kind_list=["标签"])
+        return seen[0]
+
+    def test_label_obs_views_min_side_512(self):
+        imgs = self._views("表面U标识")
+        self.assertGreaterEqual(min(min(im.size) for im in imgs), 512)
+
+    def test_plain_obs_views_keep_default_min_side(self):
+        imgs = self._views("光面")
+        side = min(min(im.size) for im in imgs)
+        self.assertGreaterEqual(side, 320)
+        self.assertLess(side, 512)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

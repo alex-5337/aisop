@@ -156,10 +156,15 @@ def archive_manual_crops(project_root, img_path, entries):
     return n_crop, n_ref
 
 
-def _prep_llm_crop(im):
+CROP_MIN_SIDE = 320
+LABEL_CROP_MIN_SIDE = 512   # 标签/手性类裁剪分辨率下限：小字标识需更高分辨率
+
+
+def _prep_llm_crop(im, min_side=CROP_MIN_SIDE):
     crop = im.copy()
-    if min(crop.size) < 320:
-        s = min(4.0, 320.0 / max(1, min(crop.size)))
+    if min(crop.size) < min_side:
+        cap = 8.0 if min_side > CROP_MIN_SIDE else 4.0
+        s = min(cap, float(min_side) / max(1, min(crop.size)))
         crop = crop.resize((max(1, int(round(crop.width * s))),
                             max(1, int(round(crop.height * s)))), Image.LANCZOS)
     return crop

@@ -16,6 +16,7 @@ if str(_TRAINER) not in sys.path:
 from ltcore import llm_v2  # noqa: E402
 from ltcore.llm_v2 import (  # noqa: E402
     _geom_score, _norm_xywh_from_xyxy, _parse_detections, build_geometry_tracklets)
+from ltcore.llm_v2 import detect as detect_mod  # noqa: E402
 from v2_fixtures import BOX_A, BOX_B, _kind, _make_image, _patch_llm  # noqa: E402
 
 
@@ -254,6 +255,45 @@ class TestDetectCrops(unittest.TestCase):
             dets = [{"box": [0.1, 0.1, 0.3, 0.3], "confidence": "high"}]
             llm_v2._save_frame_crops(img, "m001.png", dets, None)
             self.assertIsNone(dets[0].get("crop"))
+
+
+class TestDetectSelfCheck(unittest.TestCase):
+    """补漏调用兼做语义自检：drop 编号的违规框（手/叠框/拆局部）必须被删除。"""
+
+    def _frame(self, miss_ret):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_selfcheck_")
+        self.addCleanup(tmp.cleanup)
+        p = _make_image(Path(tmp.name) / "t.png", seed=5, size=256)
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [
+                    {"box": [100, 100, 300, 300], "confidence": "high",
+                     "meta": {"kind": "手"}},
+                    {"box": [500, 500, 700, 700], "confidence": "high",
+                     "meta": {"kind": "盒"}}]}
+            if k == "miss":
+                return miss_ret
+            raise AssertionError(k)
+
+        return detect_mod._detect_frame({"model": "fake"}, p, None, fake)
+
+    def test_miss_drop_removes_flagged_box(self):
+        dets = self._frame({"objects": [], "drop": [1]})
+        self.assertEqual(len(dets), 1)
+        self.assertEqual(dets[0]["meta"]["kind"], "盒")
+
+    def test_miss_drop_bad_indices_ignored_and_new_box_appended(self):
+        dets = self._frame({"objects": [
+            {"box": [700, 100, 900, 300], "confidence": "high",
+             "meta": {"kind": "线缆"}}], "drop": [99, "x", 0]})
+        self.assertEqual(len(dets), 3)
+        self.assertEqual(dets[-1]["meta"]["kind"], "线缆")
+
+    def test_miss_without_drop_keeps_all(self):
+        dets = self._frame({"objects": []})
+        self.assertEqual(len(dets), 2)
 
 
 if __name__ == "__main__":
