@@ -109,8 +109,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     img_cache = {}
 
     # ---------------- 阶段一：找框与品类确认 ----------------
-    # react=ReAct 逐帧自主标注主路径；track=旧单发找框+轨迹命名（可配置回退）
-    mode = str(cfg.get("annotate_mode") or "react")
+    # track=单发找框+轨迹命名（默认，写死流程）；react=ReAct 逐帧自主标注（可选）
+    mode = str(cfg.get("annotate_mode") or "track")
     video_inv_mats = []
     if mode == "react":
         # 阶段零（可选，默认关）：整段视频采样帧直发模型盘点全片物料，作为 ReAct 类别锚定词典

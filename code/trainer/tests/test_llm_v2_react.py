@@ -255,6 +255,30 @@ class TestReactPrompt(unittest.TestCase):
 
 
 class TestReactPipeline(unittest.TestCase):
+    def test_default_mode_is_track(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_defaultmode_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=128) for i in range(1)]
+        seen = {}
+
+        def fake_detect(cfg, images, rel, prompt, *a, **k):
+            seen["detect"] = prompt
+            return {p: [] for p in images}, set(), {}, len(images)
+
+        def fake_react(*a, **k):
+            raise AssertionError("默认模式不应走 react_frames")
+
+        def fake_llm(cfg, prompt, images, timeout=120, temperature=None):
+            raise AssertionError("空框不应触发的调用: %s" % prompt[:40])
+
+        with _patch_llm(fake_llm), mock.patch.object(pipeline_mod, "detect_frames", fake_detect), \
+                mock.patch.object(pipeline_mod, "react_frames", fake_react):
+            res = annotate_v2({"model": "fake", "workers": 1},
+                              frames, project_root=root, auto_add=True, workers=1)
+        self.assertIn("detect", seen)
+        self.assertEqual(res["stats"].get("detect_calls"), 1)
+
     def test_pipeline_passes_kind_vocab_and_existing_names_to_prompt(self):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactanchor_")
         self.addCleanup(tmp.cleanup)
