@@ -158,6 +158,21 @@ class TestReactFrame(unittest.TestCase):
         self.assertEqual(d1, d2)
 
 
+class TestRawFrameEncoding(unittest.TestCase):
+    def test_image_data_url_keeps_original_resolution_when_max_side_zero(self):
+        from ltcore.llm import image_data_url
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_raw_")
+        self.addCleanup(tmp.cleanup)
+        p = _make_image(Path(tmp.name) / "big.png", seed=3, size=320)
+        from PIL import Image
+        im = Image.open(p).convert("RGB")
+        url, size = image_data_url(im, max_side=0, quality=95)
+        self.assertEqual(size, (320, 320))
+        self.assertTrue(url.startswith("data:image/jpeg;base64,"))
+        _, small = image_data_url(im, max_side=128)
+        self.assertEqual(max(small), 128)
+
+
 class TestColorNorm(unittest.TestCase):
     def test_strip_color_words(self):
         cases = {"黑色塑料支架": "塑料支架", "带U标识白色塑料件": "带U标识塑料件",

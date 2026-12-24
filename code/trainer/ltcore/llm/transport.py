@@ -57,12 +57,14 @@ def llm_chat(cfg, messages, timeout=90, temperature=None):
     return _message_text(llm_chat_raw(cfg, messages, timeout=timeout, temperature=temperature))
 
 
-def image_data_url(pil_img, max_side=1280):
+def image_data_url(pil_img, max_side=1280, quality=88):
+    """编码为 data URL；max_side<=0 表示不缩放（原始分辨率），quality 为 JPEG 质量。"""
     im = pil_img.convert("RGB")
     w, h = im.size
-    scale = min(1.0, max_side / max(w, h))
-    if scale < 1.0:
-        im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    if max_side and max_side > 0:
+        scale = min(1.0, max_side / max(w, h))
+        if scale < 1.0:
+            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=88)
+    im.save(buf, format="JPEG", quality=int(quality))
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii"), im.size

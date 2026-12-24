@@ -18,8 +18,9 @@ from .geometry import _run_pool, _norm_xywh_from_xyxy
 from ._shared import _Cancelled, _NeverCancel
 
 REACT_MAX_TURNS = 6
-REACT_FRAME_SIDE = 1280
-REACT_ZOOM_SIDE = 1024
+REACT_FRAME_SIDE = 0       # 0=发原始分辨率原帧（不缩放，保留标签细节）
+REACT_ZOOM_SIDE = 0        # 0=zoom 裁剪也按原始分辨率
+REACT_JPEG_QUALITY = 95    # 原始帧 JPEG 质量（避免二次压缩损失）
 REACT_TIMEOUT = 120
 REACT_RETRIES = 1  # 单帧失败（超时/解析失败/异常）后再试次数，避免整帧漏标
 
@@ -64,7 +65,7 @@ def react_annotate_frame(cfg, path, prompt):
     """单帧 ReAct 循环；返回 [{box,name,meta.kind}]，超轮未 done 返回 None。"""
     with Image.open(path) as src:
         im = src.convert("RGB")
-    url, _ = image_data_url(im, max_side=REACT_FRAME_SIDE)
+    url, _ = image_data_url(im, max_side=REACT_FRAME_SIDE, quality=REACT_JPEG_QUALITY)
     msgs = [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": url}},
         {"type": "text", "text": prompt}]}]
@@ -87,7 +88,7 @@ def react_annotate_frame(cfg, path, prompt):
             x, y, w, h = box
             crop = im.crop((int(x * im.width), int(y * im.height),
                             int((x + w) * im.width), int((y + h) * im.height)))
-            cu, _ = image_data_url(crop, max_side=REACT_ZOOM_SIDE)
+            cu, _ = image_data_url(crop, max_side=REACT_ZOOM_SIDE, quality=REACT_JPEG_QUALITY)
             msgs.append({"role": "assistant", "content": text})
             msgs.append({"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": cu}},
