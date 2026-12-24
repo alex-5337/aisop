@@ -109,7 +109,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     # react=ReAct 逐帧自主标注主路径；track=旧单发找框+轨迹命名（可配置回退）
     mode = str(cfg.get("annotate_mode") or "react")
     if mode == "react":
-        react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS)
+        react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS, kinds=kind_list,
+                                          existing_classes=existing_names)
         dets, failed, detect_calls = react_frames(
             cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}

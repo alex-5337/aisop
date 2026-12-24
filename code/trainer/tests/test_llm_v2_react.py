@@ -13,7 +13,9 @@ if str(_TRAINER) not in sys.path:
     sys.path.insert(0, str(_TRAINER))
 
 from ltcore.llm_v2 import annotate_v2  # noqa: E402
+from ltcore.llm_v2 import pipeline as pipeline_mod  # noqa: E402
 from ltcore.llm_v2 import react as react_mod  # noqa: E402
+from ltcore.llm_v2.prompts import build_react_prompt  # noqa: E402
 from v2_fixtures import _make_image, _patch_llm  # noqa: E402
 
 
@@ -110,7 +112,44 @@ class TestReactFrame(unittest.TestCase):
         self.assertEqual(d1, d2)
 
 
+class TestReactPrompt(unittest.TestCase):
+    def test_prompt_carries_vocab_existing_names_and_naming_rules(self):
+        p = build_react_prompt("只标注包装物与零部件", 6,
+                               kinds=["自定义品类"], existing_classes=["叉号标签包", "带U标识支架"])
+        for s in ("只标注包装物与零部件", "自定义品类", "叉号标签包", "带U标识支架",
+                  "同类必须同名", "宁缺毋滥", "最多 6 轮工具", "包装物"):
+            self.assertIn(s, p)
+
+    def test_prompt_without_existing_has_no_anchor_line(self):
+        p = build_react_prompt(None, 4, kinds=["自定义品类"])
+        self.assertNotIn("【已有类别】", p)
+        self.assertIn("最多 4 轮工具", p)
+        self.assertIn("自定义品类", p)
+
+
 class TestReactPipeline(unittest.TestCase):
+    def test_pipeline_passes_kind_vocab_and_existing_names_to_prompt(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactanchor_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=128) for i in range(1)]
+        seen = {}
+
+        def fake_react(cfg, images, rel, prompt, *a, **k):
+            seen["prompt"] = prompt
+            return {p: [] for p in images}, set(), len(images)
+
+        def fake_llm(cfg, prompt, images, timeout=120, temperature=None):
+            raise AssertionError("空框不应触发的调用: %s" % prompt[:40])
+
+        with _patch_llm(fake_llm), mock.patch.object(pipeline_mod, "react_frames", fake_react):
+            annotate_v2({"model": "fake", "workers": 1, "annotate_mode": "react"},
+                        frames, project_root=root, auto_add=True, workers=1,
+                        kinds=["自定义品类"], existing_classes=["叉号标签包"],
+                        existing_desc={}, existing_meta={})
+        self.assertIn("自定义品类", seen["prompt"])
+        self.assertIn("叉号标签包", seen["prompt"])
+
     def test_react_mode_groups_names_without_track_naming(self):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactpipe_")
         self.addCleanup(tmp.cleanup)
