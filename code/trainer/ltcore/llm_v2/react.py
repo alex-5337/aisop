@@ -20,7 +20,8 @@ from ._shared import _Cancelled, _NeverCancel
 REACT_MAX_TURNS = 6
 REACT_FRAME_SIDE = 1280
 REACT_ZOOM_SIDE = 1024
-REACT_TIMEOUT = 300
+REACT_TIMEOUT = 120
+REACT_RETRIES = 1  # 单帧失败（超时/解析失败/异常）后再试次数，避免整帧漏标
 
 
 def _react_sig(path, cfg, prompt):
@@ -122,7 +123,16 @@ def react_frames(cfg, images, rel, prompt, cache, pid, w, cancel, on_log, progre
 
     def _job(i):
         p = pend[i]
-        objs = react_annotate_frame(cfg, p, prompt)
+        objs = None
+        for attempt in range(REACT_RETRIES + 1):
+            try:
+                objs = react_annotate_frame(cfg, p, prompt)
+            except Exception as ex:
+                objs = None
+                if on_log and attempt < REACT_RETRIES:
+                    on_log("ReAct 帧异常重试 %s：%s" % (rel[p], str(ex)[:120]))
+            if objs is not None:
+                break
         if objs is None:
             failed.add(p)
             if on_log:

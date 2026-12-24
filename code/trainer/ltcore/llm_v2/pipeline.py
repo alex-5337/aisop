@@ -37,6 +37,7 @@ from .dictionary import (
     normalize_kind,
     build_hierarchy,
 )
+from .classnorm import strip_color_words
 from .kindmerge import summarize_meta
 from ._shared import (
     _append_unique,
@@ -124,9 +125,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                         on_log, progress)
     obs = build_obs(images, dets, rel)
     if mode == "react":
+        # ReAct 逐帧命名先去偶发颜色词再跨帧组类（同类不同颜色收敛为一类）
         for o in obs:
-            o["react_name"] = str(
-                dets[o["frame_path"]][o["det_box_index"]].get("name") or "")
+            raw_name = str(dets[o["frame_path"]][o["det_box_index"]].get("name") or "")
+            o["react_name"] = strip_color_words(raw_name)
     repaired_ok, repaired_fail = repair_kinds(
         cfg, obs, kind_list, kinds_new, ask_json, img_cache, project_root,
         w, cancel, on_log, progress)

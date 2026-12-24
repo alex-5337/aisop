@@ -17,6 +17,23 @@ REUSE_ATTR_MIN = 0.55         # 名称有重叠时的最低属性相似度
 REUSE_NAME_JAC_MIN = 0.25     # 名称字二元组 Jaccard 下限
 REUSE_ATTR_STRONG = 0.70      # 名称不重叠但属性高度一致时的直接通过线
 
+# 命名去颜色词：颜色属偶然属性不得进类名（如「黑色塑料支架」→「塑料支架」），
+# 同类不同颜色必须收敛到同一规范名，避免碎片类与复核。
+NAME_COLOR_WORDS = ("黑色", "白色", "灰色", "蓝色", "棕色", "米色", "红色", "绿色",
+                    "黄色", "粉色", "紫色", "褐色", "青色", "橙色", "透明")
+_NAME_COLOR_RE = re.compile("|".join(NAME_COLOR_WORDS))
+
+
+def strip_color_words(name):
+    """去掉类名里的颜色词；去后不足 2 字或未变化时原样返回。"""
+    raw = str(name or "").strip()
+    if not raw:
+        return raw
+    cleaned = _NAME_COLOR_RE.sub("", raw).strip()
+    if cleaned == raw or len(cleaned) < 2:
+        return raw
+    return cleaned
+
 
 def _bg(text):
     s = re.sub(r"\W+", "", str(text or ""))

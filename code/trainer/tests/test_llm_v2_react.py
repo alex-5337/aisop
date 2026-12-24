@@ -15,6 +15,7 @@ if str(_TRAINER) not in sys.path:
 from ltcore.llm_v2 import annotate_v2  # noqa: E402
 from ltcore.llm_v2 import pipeline as pipeline_mod  # noqa: E402
 from ltcore.llm_v2 import react as react_mod  # noqa: E402
+from ltcore.llm_v2.classnorm import strip_color_words  # noqa: E402
 from ltcore.llm_v2.prompts import build_react_prompt  # noqa: E402
 from v2_fixtures import _make_image, _patch_llm  # noqa: E402
 
@@ -87,6 +88,51 @@ class TestReactFrame(unittest.TestCase):
         self.assertEqual(dets[frames[0]], [])
         self.assertEqual(dets[frames[1]], [])
 
+    def test_retry_once_after_failure_recovers_frame(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactretry_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=128) for i in range(2)]
+        rel = {p: p.name for p in frames}
+        calls = {"n": 0}
+        ok = [{"box": [0.1, 0.1, 0.2, 0.2], "name": "测试纸包", "meta": {"kind": "包"}}]
+
+        def flaky(cfg, path, prompt):
+            if path == frames[0] and calls["n"] == 0:
+                calls["n"] += 1
+                return None
+            return ok
+
+        with mock.patch.object(react_mod, "react_annotate_frame", flaky):
+            dets, failed, n = react_mod.react_frames({"model": "m"}, frames, rel, "p",
+                                                     None, None, 2, None, None, {})
+        self.assertEqual(n, 2)
+        self.assertEqual(failed, set())
+        self.assertEqual(dets[frames[0]], ok)
+        self.assertEqual(calls["n"], 1)
+
+    def test_retry_once_after_exception_recovers_frame(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactexc_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / "f.png", seed=1, size=128)]
+        rel = {p: p.name for p in frames}
+        state = {"n": 0}
+        ok = [{"box": [0.2, 0.2, 0.1, 0.1], "name": "测试纸包", "meta": {"kind": "包"}}]
+
+        def boom_once(cfg, path, prompt):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise RuntimeError("HTTP timeout")
+            return ok
+
+        with mock.patch.object(react_mod, "react_annotate_frame", boom_once):
+            dets, failed, n = react_mod.react_frames({"model": "m"}, frames, rel, "p",
+                                                     None, None, 1, None, None, {})
+        self.assertEqual(failed, set())
+        self.assertEqual(dets[frames[0]], ok)
+        self.assertEqual(state["n"], 2)
+
     def test_cache_second_run_no_chat(self):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_react3_")
         self.addCleanup(tmp.cleanup)
@@ -110,6 +156,15 @@ class TestReactFrame(unittest.TestCase):
                                                 cache, 1, 2, None, None, {})
         self.assertEqual(n2, 0)
         self.assertEqual(d1, d2)
+
+
+class TestColorNorm(unittest.TestCase):
+    def test_strip_color_words(self):
+        cases = {"黑色塑料支架": "塑料支架", "带U标识白色塑料件": "带U标识塑料件",
+                 "左向白色塑料支架": "左向塑料支架", "米色布袋": "布袋",
+                 "胶带纸包": "胶带纸包", "黑色": "黑色", "": ""}
+        for raw, want in cases.items():
+            self.assertEqual(strip_color_words(raw), want, raw)
 
 
 class TestReactPrompt(unittest.TestCase):
@@ -149,6 +204,35 @@ class TestReactPipeline(unittest.TestCase):
                         existing_desc={}, existing_meta={})
         self.assertIn("自定义品类", seen["prompt"])
         self.assertIn("叉号标签包", seen["prompt"])
+
+    def test_react_name_color_words_merged_into_one_class(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactcolor_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=256) for i in range(2)]
+        objs = {
+            frames[0]: [{"box": [0.1, 0.1, 0.2, 0.2], "confidence": "high",
+                         "name": "黑色塑料支架", "meta": {"kind": "支架"}}],
+            frames[1]: [{"box": [0.1, 0.1, 0.2, 0.2], "confidence": "high",
+                         "name": "白色塑料支架", "meta": {"kind": "支架"}}],
+        }
+
+        def fake_react(cfg, images, rel, prompt, *a, **k):
+            return {p: list(objs[p]) for p in images}, set(), len(images)
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            if "物料归类裁决员" in prompt:
+                return {"action": "keep"}
+            if "候选物料类" in prompt:
+                return {"groups": []}
+            raise AssertionError("不应发生的调用: %s" % prompt[:60])
+
+        with _patch_llm(fake), mock.patch.object(pipeline_mod, "react_frames", fake_react):
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react"},
+                              frames, project_root=root, auto_add=True, workers=2)
+        self.assertEqual(res["names"], ["塑料支架"])
+        cs = [it[0] for v in res["frames"].values() for it in v]
+        self.assertEqual(cs, ["塑料支架", "塑料支架"])
 
     def test_react_mode_groups_names_without_track_naming(self):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactpipe_")
