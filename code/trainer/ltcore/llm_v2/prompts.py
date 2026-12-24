@@ -465,12 +465,42 @@ def build_react_prompt(scope_note=None, max_turns=6, kinds=None, existing_classe
     return _apply_scope_note(text, scope_note)
 
 
-# 关键阶段提示词特征片段：命中即开 thinking（命名/裁决/复判/ReAct），其余保持快答
+# 整段视频直发盘点：一次把全片采样帧发给模型，列出整段视频的规范物料清单
+VIDEO_INVENTORY_PROMPT = (
+    "下面是同一段视频按时间顺序均匀采样的 {n} 帧。请通看整段视频，完整盘点画面中出现的所有"
+    "不同物料，输出全片物料清单（不是逐帧框）。\n"
+    "规则：\n"
+    "1. 同一物料的不同视角、旋转、揉皱、遮挡、远近只算一种，合并；不要遗漏，不要重复列。\n"
+    "2. 按本质属性区分：材质/形态/结构/用途明显不同分开；承载不同标识内容（U/T/R/S 等字母、"
+    "数字、二维码、条码、叉号、箭头等）分开；左右镜像手性件分开；单根线缆与多股线束分开。\n"
+    "3. 只列标注目标物料，不列人体/手/手臂/衣物、桌面/地面/墙面等固定结构、家具、灯光阴影；"
+    "与箱体一体成型的隔板不列，可独立取出的衬垫/护角/泡沫/纸板要列。\n"
+    "4. 名称 2~10 字，格式=[本质区分特征]+[品类词]（如 带U标识塑料支架、叉号标签纸包、瓦楞纸隔板、"
+    "泡沫衬垫）；不得含颜色（黑/白/等）、大小、位置、姿态、胶带缠绕方式；"
+    "不得用「其他/未知/物料/物体/物品」等占位名，也不得只写「包装」「支架」「配件」「零件」「纸包」"
+    "等宽泛裸名。\n"
+    "5. kind 必填，优先从以下品类词表选最贴切的一个：{vocab}；词表都不属于时给出 2~4 字具体中文新品类词"
+    "（如 卡扣、衬板、纸盒）；禁止用「其他」「未知」「未分类」「物料」「物体」「物品」「组件」"
+    "「包装物」「包装件」「包装材料」「包装辅材」「零部件」「塑料件」「金属件」等空泛或复合词占位。\n"
+    "6. desc 一句话本质描述；aliases 列同义别称（可为空）；confusing 写与易混类的区别（可为空）。\n"
+    "只输出合法 JSON：{\"materials\":[{\"name\":\"规范名\",\"kind\":\"品类\",\"desc\":\"一句话\","
+    "\"aliases\":[\"别名\"],\"confusing\":\"区别\"}]}"
+)
+
+
+def build_video_inventory_prompt(n_frames, scope_note=None, kinds=None):
+    text = (VIDEO_INVENTORY_PROMPT.replace("{n}", str(int(n_frames)))
+            .replace("{vocab}", "、".join(effective_kind_vocab(kinds))))
+    return _apply_scope_note(text, scope_note)
+
+
+# 关键阶段提示词特征片段：命中即开 thinking（命名/裁决/复判/ReAct/整段盘点），其余保持快答
 THINKING_MARKERS = (
     "为这个物体量身定制一个规范类别名与本质属性",
     "你是物料归类裁决员",
     "对易混类别做视觉逐框复核的任务",
     "对当前帧做逐物体标注",
+    "下面是同一段视频按时间顺序均匀采样的",
 )
 
 
@@ -482,7 +512,7 @@ def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
                       TRACK_NAME_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
-                      TINY_RESOLVE_PROMPT, REACT_ANNOTATE_PROMPT,
+                      TINY_RESOLVE_PROMPT, REACT_ANNOTATE_PROMPT, VIDEO_INVENTORY_PROMPT,
                       DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
                       CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
                       str((cfg or {}).get("model", ""))])

@@ -63,6 +63,7 @@ from .globalmerge import _merge_same_name, global_merge
 from .diffusion import diffusion_merge
 from .tinyresolve import resolve_tiny_classes
 from .react import react_frames, REACT_MAX_TURNS
+from .videoinv import video_inventory
 from .consistency import run_consistency
 from .entity import link_instances
 from .visemb import load_obs_embeddings
@@ -109,7 +110,21 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     # ---------------- 阶段一：找框与品类确认 ----------------
     # react=ReAct 逐帧自主标注主路径；track=旧单发找框+轨迹命名（可配置回退）
     mode = str(cfg.get("annotate_mode") or "react")
+    video_inv_mats = []
     if mode == "react":
+        # 阶段零（可选，默认关）：整段视频采样帧直发模型盘点全片物料，作为 ReAct 类别锚定词典
+        if bool(cfg.get("video_inventory", False)):
+            inv, _inv_cached = video_inventory(
+                cfg, images, scope_note, kind_list, ask_json, cache, pid,
+                on_log, progress)
+            video_inv_mats = list(inv.get("materials") or [])
+            for it in video_inv_mats:
+                nm = it["name"]
+                if nm in existing_names:
+                    continue
+                existing_names.append(nm)
+                existing_desc.setdefault(nm, it.get("desc") or "")
+                existing_meta[nm] = {"kind": it.get("kind") or ""}
         react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS, kinds=kind_list,
                                           existing_classes=existing_names)
         dets, failed, detect_calls = react_frames(
@@ -483,6 +498,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "entity_reassigned": cons.get("entity_reassigned", 0),
         "entity_reviewed": cons.get("entity_reviewed", 0),
         "multi_object_dropped": len(dropped_multi),
+        "video_inventory_classes": len(video_inv_mats),
     }
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": 1, "total": 1})
@@ -507,4 +523,5 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "kinds": kinds_final,
         "kinds_new": list(final_kinds_new),
         "hierarchy": build_hierarchy(final_names, meta_out, kinds_final),
+        "video_inventory": video_inv_mats,
     }

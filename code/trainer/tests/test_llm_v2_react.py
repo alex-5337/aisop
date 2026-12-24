@@ -198,7 +198,8 @@ class TestReactPipeline(unittest.TestCase):
             raise AssertionError("空框不应触发的调用: %s" % prompt[:40])
 
         with _patch_llm(fake_llm), mock.patch.object(pipeline_mod, "react_frames", fake_react):
-            annotate_v2({"model": "fake", "workers": 1, "annotate_mode": "react"},
+            annotate_v2({"model": "fake", "workers": 1, "annotate_mode": "react",
+                         "video_inventory": False},
                         frames, project_root=root, auto_add=True, workers=1,
                         kinds=["自定义品类"], existing_classes=["叉号标签包"],
                         existing_desc={}, existing_meta={})
@@ -228,7 +229,8 @@ class TestReactPipeline(unittest.TestCase):
             raise AssertionError("不应发生的调用: %s" % prompt[:60])
 
         with _patch_llm(fake), mock.patch.object(pipeline_mod, "react_frames", fake_react):
-            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react"},
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react",
+                               "video_inventory": False},
                               frames, project_root=root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["塑料支架"])
         cs = [it[0] for v in res["frames"].values() for it in v]
@@ -251,7 +253,8 @@ class TestReactPipeline(unittest.TestCase):
 
         with _patch_llm(fake), mock.patch.object(react_mod, "llm_chat",
                                                 lambda *a, **k: done):
-            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react"},
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react",
+                               "video_inventory": False},
                               frames, project_root=root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["测试纸包"])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 2)
