@@ -252,7 +252,7 @@ class TestRecheckEndToEnd(unittest.TestCase):
                 return {"assignments": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=root, auto_add=True, workers=2)
         self.assertIn("recheck", prompts)
         self.assertEqual(sorted(res["names"]), ["扁平包", "长条包"])

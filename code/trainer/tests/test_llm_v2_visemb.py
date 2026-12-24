@@ -134,7 +134,7 @@ class TestVisEmb(unittest.TestCase):
             return real(*args, **kwargs)
 
         with _patch_llm(fake), mock.patch.object(pl, "load_obs_embeddings", side_effect=spy):
-            annotate_v2({"model": "fake", "workers": 2,
+            annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track",
                          "track_cfg": {"emb_rotations": 3}}, frames,
                         project_root=root, auto_add=True, workers=2)
         self.assertEqual(seen.get("rotations"), 3)

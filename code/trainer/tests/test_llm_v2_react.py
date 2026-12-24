@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+r"""ReAct 主标注回归：工具循环解析/超轮兜底/缓存复用/按名组类不重问命名。"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_TRAINER = Path(__file__).resolve().parent.parent  # code/trainer
+if str(_TRAINER) not in sys.path:
+    sys.path.insert(0, str(_TRAINER))
+
+from ltcore.llm_v2 import annotate_v2  # noqa: E402
+from ltcore.llm_v2 import react as react_mod  # noqa: E402
+from v2_fixtures import _make_image, _patch_llm  # noqa: E402
+
+
+class _Cache:
+    def __init__(self):
+        self.store = {}
+
+    def inv_cache_get(self, pid, path, sig):
+        row = self.store.get((pid, path))
+        if row is None or row[0] != sig:
+            return None
+        return ([], {}, row[1])
+
+    def inv_cache_put(self, pid, path, sig, names, desc, meta=None):
+        self.store[(pid, path)] = (sig, meta)
+
+    def kind_vocab_add(self, pid, kind):
+        pass
+
+
+class TestReactFrame(unittest.TestCase):
+    def test_zoom_then_done_returns_named_boxes_with_thinking(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_react_")
+        self.addCleanup(tmp.cleanup)
+        p = _make_image(Path(tmp.name) / "t.png", seed=1, size=256)
+        seen = []
+
+        def chat(cfg, msgs, timeout=90, temperature=None):
+            seen.append(cfg)
+            if len(seen) == 1:
+                return '{"tool":"zoom","box":[100,100,400,400]}'
+            return ('{"tool":"done","objects":[{"box":[0.1,0.1,0.2,0.2],'
+                    '"name":"测试纸包","kind":"包"}]}')
+
+        with mock.patch.object(react_mod, "llm_chat", chat):
+            objs = react_mod.react_annotate_frame({"model": "m"}, p, "prompt")
+        self.assertEqual(len(objs), 1)
+        self.assertEqual(objs[0]["name"], "测试纸包")
+        self.assertEqual(objs[0]["meta"]["kind"], "包")
+        for a, b in zip(objs[0]["box"], [0.1, 0.1, 0.2, 0.2]):
+            self.assertAlmostEqual(a, b)
+        self.assertTrue(all(c.get("enable_thinking") for c in seen))
+        self.assertEqual(len(seen), 2)
+
+    def test_exhausted_turns_returns_none(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_react2_")
+        self.addCleanup(tmp.cleanup)
+        p = _make_image(Path(tmp.name) / "t.png", seed=2, size=256)
+        with mock.patch.object(react_mod, "llm_chat",
+                               lambda *a, **k: '{"tool":"zoom","box":[0,0,1,1]}'):
+            self.assertIsNone(react_mod.react_annotate_frame({"model": "m"}, p, "p"))
+
+    def test_failed_frame_kept_as_empty_dets(self):
+        # 失败帧必须以空框列表留在 dets，否则下游切图/观测构建按帧取键会 KeyError
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactfail_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=128) for i in range(2)]
+        rel = {p: p.name for p in frames}
+
+        def fake_frame(cfg, path, prompt):
+            return None if path == frames[0] else []
+
+        with mock.patch.object(react_mod, "react_annotate_frame", fake_frame):
+            dets, failed, n = react_mod.react_frames({"model": "m"}, frames, rel, "p",
+                                                     None, None, 2, None, None, {})
+        self.assertEqual(n, 2)
+        self.assertEqual(failed, {frames[0]})
+        self.assertEqual(dets[frames[0]], [])
+        self.assertEqual(dets[frames[1]], [])
+
+    def test_cache_second_run_no_chat(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_react3_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=128) for i in range(2)]
+        rel = {p: p.name for p in frames}
+        cache = _Cache()
+        done = ('{"tool":"done","objects":[{"box":[0.1,0.1,0.2,0.2],'
+                '"name":"测试纸包","kind":"包"}]}')
+        with mock.patch.object(react_mod, "llm_chat", lambda *a, **k: done):
+            d1, f1, n1 = react_mod.react_frames({"model": "m"}, frames, rel, "p",
+                                                cache, 1, 2, None, None, {})
+        self.assertEqual(n1, 2)
+        self.assertFalse(f1)
+
+        def boom(*a, **k):
+            raise AssertionError("缓存命中不应再调用")
+
+        with mock.patch.object(react_mod, "llm_chat", boom):
+            d2, f2, n2 = react_mod.react_frames({"model": "m"}, frames, rel, "p",
+                                                cache, 1, 2, None, None, {})
+        self.assertEqual(n2, 0)
+        self.assertEqual(d1, d2)
+
+
+class TestReactPipeline(unittest.TestCase):
+    def test_react_mode_groups_names_without_track_naming(self):
+        tmp = tempfile.TemporaryDirectory(prefix="llmv2_reactpipe_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        frames = [_make_image(root / ("f%d.png" % i), seed=i, size=256) for i in range(2)]
+        done = ('{"tool":"done","objects":[{"box":[0.1,0.1,0.2,0.2],'
+                '"name":"测试纸包","kind":"包"}]}')
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            if "物料归类裁决员" in prompt:
+                return {"action": "keep"}
+            if "候选物料类" in prompt:
+                return {"groups": []}
+            raise AssertionError("不应发生的调用: %s" % prompt[:60])
+
+        with _patch_llm(fake), mock.patch.object(react_mod, "llm_chat",
+                                                lambda *a, **k: done):
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "react"},
+                              frames, project_root=root, auto_add=True, workers=2)
+        self.assertEqual(res["names"], ["测试纸包"])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 2)
+        self.assertEqual(res["stats"]["detect_calls"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

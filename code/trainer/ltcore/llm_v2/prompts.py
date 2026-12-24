@@ -401,11 +401,30 @@ def build_tiny_resolve_prompt(tiny_line, big_lines, img_count):
             .replace("{img_label}", "第1~%d张" % max(1, img_count)))
 
 
-# 关键阶段提示词特征片段：命中即开 thinking（命名/裁决/复判），其余保持快答
+REACT_ANNOTATE_PROMPT = (
+    "你是严谨的视觉标注引擎，对当前帧做逐物体标注。可用工具（每轮只输出一个 JSON）：\n"
+    "{\"tool\":\"zoom\",\"box\":[x,y,w,h]}：放大当前帧指定区域（0~1 归一化），用于读标签/确认轮廓；\n"
+    "{\"tool\":\"done\",\"objects\":[{\"box\":[x,y,w,h],\"name\":\"类别名\",\"kind\":\"品类\"}]}：完成本帧标注。\n"
+    "规则：框紧贴可见轮廓（0~1 归一化 [x,y,w,h]）；并排/堆叠/部分遮挡的多个目标分别成框；"
+    "同一物体不重复框；不框人体/手/手臂/衣物/桌面/地面/墙面/纸箱壁/灯光/阴影/反光；"
+    "与箱体一体的隔板不框，可独立取出的衬垫/护角要框；"
+    "带标签的按承载内容区分命名（U/T/二维码/叉号/箭头等），左右手性冠左向/右向；"
+    "名称 2~10 字具体到品类，禁止「其他/未知/物料/物体」；kind 必填具体品类词。\n"
+    "先看图，存疑就 zoom 验证，最多 {max_turns} 轮工具后必须 done。只输出 JSON。"
+)
+
+
+def build_react_prompt(scope_note=None, max_turns=6):
+    return _apply_scope_note(
+        REACT_ANNOTATE_PROMPT.replace("{max_turns}", str(max_turns)), scope_note)
+
+
+# 关键阶段提示词特征片段：命中即开 thinking（命名/裁决/复判/ReAct），其余保持快答
 THINKING_MARKERS = (
     "为这个物体量身定制一个规范类别名与本质属性",
     "你是物料归类裁决员",
     "对易混类别做视觉逐框复核的任务",
+    "对当前帧做逐物体标注",
 )
 
 
@@ -417,7 +436,7 @@ def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
                       TRACK_NAME_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
-                      TINY_RESOLVE_PROMPT,
+                      TINY_RESOLVE_PROMPT, REACT_ANNOTATE_PROMPT,
                       DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
                       CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
                       str((cfg or {}).get("model", ""))])

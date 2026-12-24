@@ -155,11 +155,11 @@ class TestTrackNameCache(unittest.TestCase):
         cache = _FakeCache()
         logs = []
         with _patch_llm(fake):
-            res1 = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res1 = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                                project_root=root, auto_add=True, workers=2,
                                cache=cache, pid=1)
             n_first = len(calls)
-            res2 = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res2 = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                                project_root=root, auto_add=True, workers=2,
                                cache=cache, pid=1, on_log=logs.append)
         self.assertEqual(n_first, 1)

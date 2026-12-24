@@ -56,7 +56,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "aliases": []}
             raise AssertionError("意外 prompt：" + prompt[:60])
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(calls.count("detect"), 5)
         # 随机帧图哈希互不相似 → 每框各自成单帧轨迹，逐轨迹定名后同名归并
@@ -98,7 +98,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         for boxes in res["frames"].values():
             self.assertEqual(len(boxes), 2)
@@ -122,7 +122,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "线缆"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2,
                               kinds=("线缆",))
         self.assertTrue(repair_calls)
@@ -146,7 +146,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"kinds": ["其他"]}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["stats"]["unresolved"], 1)
         self.assertEqual(res["stats"]["repaired_failed"], 1)
@@ -173,7 +173,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "遥控器"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertIn("遥控器", res["kinds_new"])
         self.assertIn("遥控器", res["kinds"])
@@ -197,7 +197,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=False, workers=2,
                               existing_classes=["测试蓝盒"],
                               existing_desc={"测试蓝盒": "已有定义"},
@@ -225,7 +225,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "配件"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=False, workers=2,
                               existing_classes=["块状连接配件"],
                               existing_desc={"块状连接配件": "黑色塑料块状配件"},
@@ -251,7 +251,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "配件"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=False, workers=2,
                               existing_classes=["块状连接配件"],
                               existing_desc={"块状连接配件": "黑色塑料块状配件"},
@@ -285,7 +285,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                  "function": "包装保护"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2,
                               existing_classes=["纸包"],
                               existing_desc={"纸包": "用牛皮纸或包装纸包裹的包装物"},
@@ -310,7 +310,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["stats"]["dropped_duplicate_boxes"], 8)
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
@@ -341,7 +341,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         with _patch_llm(fake):
             import threading
             t = threading.Thread(target=watcher); t.start()
-            annotate_v2({"model": "fake", "workers": 2}, frames,
+            annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                         project_root=self.root, auto_add=True, workers=2, progress=prog)
             t.join()
         for done, total in snaps:
@@ -364,7 +364,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 raise RuntimeError("name down")
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], [])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
@@ -394,7 +394,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2,
                               on_log=logs.append)
         self.assertEqual(res["names"], ["测试蓝盒"])
@@ -416,7 +416,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 raise RuntimeError("name down")
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2,
                               on_log=logs.append)
         self.assertEqual(res["names"], [])
@@ -456,7 +456,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                     "sources": [1, 2], "aliases": []}]}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["弧形支架"])
         self.assertEqual(res["stats"]["global_merge_groups"], 1)
@@ -481,7 +481,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"action": "drop", "reason": "单件无法确认"}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], [])
         self.assertEqual(res["stats"]["tiny_reviewed"], 1)
@@ -507,7 +507,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                 return {"action": "keep"}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["单件盒"])
         self.assertEqual(res["stats"]["tiny_reviewed"], 0)
@@ -545,7 +545,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                         "meta": {"kind": "盒"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["测试蓝盒"])
         self.assertTrue(seen)
@@ -564,7 +564,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             return {"objects": []}
         with _patch_llm(fake):
             with self.assertRaises(llm_v2._Cancelled):
-                annotate_v2({"model": "fake", "workers": 2}, frames,
+                annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                             project_root=self.root, cancel=cancel)
 
 

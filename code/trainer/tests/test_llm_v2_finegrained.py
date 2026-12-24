@@ -151,7 +151,7 @@ class TestFineGrainedEndToEnd(unittest.TestCase):
                         "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         # 镜像手性件即使同材质同形态、样本少也保持两类（sorted 按码位：右<左）
         self.assertEqual(sorted(res["names"]), ["右向弧形支架", "左向弧形支架"])
@@ -174,7 +174,7 @@ class TestFineGrainedEndToEnd(unittest.TestCase):
                         "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         # 标签类豁免小样本复核：2框/2帧也自动建类
         self.assertEqual(res["names"], ["U字母标签"])
@@ -205,7 +205,7 @@ class TestFineGrainedEndToEnd(unittest.TestCase):
                         "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            res = annotate_v2({"model": "fake", "workers": 2}, frames,
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(sorted(res["names"]), ["带U标识弧形支架", "带Y标识弧形支架"])
         self.assertEqual(res["stats"]["unresolved"], 0)

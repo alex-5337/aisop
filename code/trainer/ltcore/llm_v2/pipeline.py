@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from ..config import (
@@ -28,6 +28,7 @@ from ..config import (
 from .prompts import (
     build_detect_prompt,
     build_miss_prompt,
+    build_react_prompt,
 )
 from .geometry import _safe_rel, _run_pool
 from .dictionary import (
@@ -60,6 +61,7 @@ from .trackname import (
 from .globalmerge import _merge_same_name, global_merge
 from .diffusion import diffusion_merge
 from .tinyresolve import resolve_tiny_classes
+from .react import react_frames, REACT_MAX_TURNS
 from .consistency import run_consistency
 from .entity import link_instances
 from .visemb import load_obs_embeddings
@@ -104,18 +106,31 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     img_cache = {}
 
     # ---------------- 阶段一：找框与品类确认 ----------------
-    dets, failed, sigs, detect_calls = detect_frames(
-        cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log, progress,
-        miss_prompt=miss_prompt)
+    # react=ReAct 逐帧自主标注主路径；track=旧单发找框+轨迹命名（可配置回退）
+    mode = str(cfg.get("annotate_mode") or "react")
+    if mode == "react":
+        react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS)
+        dets, failed, detect_calls = react_frames(
+            cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
+        sigs = {}
+    else:
+        dets, failed, sigs, detect_calls = detect_frames(
+            cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,
+            progress, miss_prompt=miss_prompt)
     if cancel.is_set():
         raise _Cancelled()
     archive_frame_crops(images, dets, rel, project_root, img_cache, w, cancel,
                         on_log, progress)
     obs = build_obs(images, dets, rel)
+    if mode == "react":
+        for o in obs:
+            o["react_name"] = str(
+                dets[o["frame_path"]][o["det_box_index"]].get("name") or "")
     repaired_ok, repaired_fail = repair_kinds(
         cfg, obs, kind_list, kinds_new, ask_json, img_cache, project_root,
         w, cancel, on_log, progress)
-    writeback_repaired_kinds(obs, dets, rel, sigs, cache, pid)
+    if mode != "react":
+        writeback_repaired_kinds(obs, dets, rel, sigs, cache, pid)
 
     # 同帧同品类重复框去重（不跨品类，避免把显示器上的线缆当重复）
     obs, dropped_dups = _dedupe_same_kind_obs(obs)
@@ -152,57 +167,82 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     buckets = defaultdict(list)
     for o in valid_obs:
         buckets[o["kind"]].append(o)
-    units, track_splits = build_track_units(valid_obs, obs_instances, obs_by_id, on_log)
-    if progress is not None:
-        progress.update({"stage": "merge", "label": "轨迹命名 · 多视图定名",
-                         "done": 0, "total": max(1, len(units))})
-    if on_log:
-        on_log("轨迹优先命名：%d 条轨迹（跨帧实例 %d，纯度拆分 %d），开始多视图定名…"
-               % (len(units), len(obs_instances), track_splits))
-
-    track_results = {}
-    if units:
-        def _track_job(ti):
-            return name_track_job(
-                units[ti], cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
-                img_cache=img_cache, project_root=project_root,
-                existing_names=existing_names, existing_desc=existing_desc,
-                existing_meta=existing_meta, auto_add=auto_add, kind_list=kind_list,
-                cache=cache, pid=pid, rotations=emb_rotations)
-        track_results = _run_pool(list(range(len(units))), _track_job, w, cancel,
-                                  progress, on_log, 5, "轨迹命名")
-        if cancel.is_set():
-            raise _Cancelled()
-        cache_hits = sum(1 for r in track_results.values()
-                         if isinstance(r, dict) and r.get("retry_mode") == "cache")
-        if on_log and cache_hits:
-            on_log("轨迹命名复用缓存：%d/%d 条轨迹（输入未变，不再重问大模型）"
-                   % (cache_hits, len(units)))
-
     all_entries = []
-    for ti, ids in enumerate(units):
-        r = track_results.get(ti)
-        if isinstance(r, Exception):
-            if on_log:
-                on_log("轨迹命名任务异常，整条轨迹转复核：%s" % str(r)[:160])
-            review_track(ids, obs_by_id, "轨迹命名任务异常，未获模型归类，待人工确认")
-            continue
-        r = r or {}
-        if r.get("retry_mode") == "rep_only" and on_log:
-            on_log("轨迹命名多图调用审核失败，已按代表图重试")
-        parsed = r.get("parsed")
-        if parsed is None:
-            if on_log:
-                on_log("轨迹命名调用失败，未归类转复核：%s" % (r.get("error") or "返回空结果"))
-            review_track(ids, obs_by_id, "轨迹命名调用失败，未获模型归类，待人工确认")
-            continue
-        ent, reason = track_entry(parsed, ids, obs_by_id, r.get("dom_kind") or "",
-                                  auto_add, existing_names, existing_desc,
-                                  existing_meta, kind_list)
-        if ent is None:
-            review_track(ids, obs_by_id, reason)
-        else:
-            all_entries.append(ent)
+    if mode == "react":
+        # ReAct 已逐帧命名：按名跨帧组类，直接进阶段三归并/一致性
+        units, track_splits = [], 0
+        if on_log:
+            on_log("ReAct 命名：%d 框按帧内命名跨帧组类，进入归并…" % len(valid_obs))
+        groups = defaultdict(list)
+        for o in valid_obs:
+            groups[str(o.get("react_name") or "").strip()].append(o["id"])
+        for name, ids in groups.items():
+            if not name:
+                review_track(ids, obs_by_id, "ReAct 未给出类别名，待人工确认")
+                continue
+            objs = [obs_by_id[i] for i in ids]
+            cnt = Counter(str(o.get("kind") or "") for o in objs if o.get("kind"))
+            dom_kind = cnt.most_common(1)[0][0] if cnt else ""
+            parsed = {"usable": True, "name": name, "desc": "", "aliases": [],
+                      "meta": {"kind": dom_kind}}
+            ent, reason = track_entry(parsed, ids, obs_by_id, dom_kind, auto_add,
+                                      existing_names, existing_desc,
+                                      existing_meta, kind_list)
+            if ent is None:
+                review_track(ids, obs_by_id, reason)
+            else:
+                all_entries.append(ent)
+    else:
+        units, track_splits = build_track_units(valid_obs, obs_instances, obs_by_id, on_log)
+        if progress is not None:
+            progress.update({"stage": "merge", "label": "轨迹命名 · 多视图定名",
+                             "done": 0, "total": max(1, len(units))})
+        if on_log:
+            on_log("轨迹优先命名：%d 条轨迹（跨帧实例 %d，纯度拆分 %d），开始多视图定名…"
+                   % (len(units), len(obs_instances), track_splits))
+
+        track_results = {}
+        if units:
+            def _track_job(ti):
+                return name_track_job(
+                    units[ti], cfg=cfg, ask_json=ask_json, obs_by_id=obs_by_id,
+                    img_cache=img_cache, project_root=project_root,
+                    existing_names=existing_names, existing_desc=existing_desc,
+                    existing_meta=existing_meta, auto_add=auto_add, kind_list=kind_list,
+                    cache=cache, pid=pid, rotations=emb_rotations)
+            track_results = _run_pool(list(range(len(units))), _track_job, w, cancel,
+                                      progress, on_log, 5, "轨迹命名")
+            if cancel.is_set():
+                raise _Cancelled()
+            cache_hits = sum(1 for r in track_results.values()
+                             if isinstance(r, dict) and r.get("retry_mode") == "cache")
+            if on_log and cache_hits:
+                on_log("轨迹命名复用缓存：%d/%d 条轨迹（输入未变，不再重问大模型）"
+                       % (cache_hits, len(units)))
+
+        for ti, ids in enumerate(units):
+            r = track_results.get(ti)
+            if isinstance(r, Exception):
+                if on_log:
+                    on_log("轨迹命名任务异常，整条轨迹转复核：%s" % str(r)[:160])
+                review_track(ids, obs_by_id, "轨迹命名任务异常，未获模型归类，待人工确认")
+                continue
+            r = r or {}
+            if r.get("retry_mode") == "rep_only" and on_log:
+                on_log("轨迹命名多图调用审核失败，已按代表图重试")
+            parsed = r.get("parsed")
+            if parsed is None:
+                if on_log:
+                    on_log("轨迹命名调用失败，未归类转复核：%s" % (r.get("error") or "返回空结果"))
+                review_track(ids, obs_by_id, "轨迹命名调用失败，未获模型归类，待人工确认")
+                continue
+            ent, reason = track_entry(parsed, ids, obs_by_id, r.get("dom_kind") or "",
+                                      auto_add, existing_names, existing_desc,
+                                      existing_meta, kind_list)
+            if ent is None:
+                review_track(ids, obs_by_id, reason)
+            else:
+                all_entries.append(ent)
     if auto_add and existing_names and all_entries:
         _reuse_existing_names(all_entries, existing_names, existing_desc, existing_meta)
 

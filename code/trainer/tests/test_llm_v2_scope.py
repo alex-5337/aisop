@@ -76,7 +76,7 @@ class TestScopeEndToEnd(unittest.TestCase):
                                  "form": "方形", "function": "容纳"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
-            annotate_v2({"model": "fake", "workers": 2}, frames,
+            annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                         project_root=root, auto_add=True, workers=2,
                         scope_note="只标注蓝色盒子，忽略背景纸箱")
         self.assertTrue(seen["detect"])
