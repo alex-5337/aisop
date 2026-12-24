@@ -155,12 +155,19 @@ def tool_step_frame(step=1, max_side=1280):
     return tool_get_frame(index=STATE["index"] + int(step), max_side=max_side)
 
 
-def tool_zoom(box, frame=None, max_side=1600):
+def tool_zoom(box, frame=None, max_side=1600, relative=False):
+    """放大区域；box 默认相对整帧原图坐标（0~1 或像素）。
+    relative=True 时 box 相对当前放大视图（即上一轮 zoom 的裁剪区域）坐标。"""
     src = _need_video()
     idx = STATE["index"] if frame is None else int(frame)
     im, idx = _read_frame(src, idx)
     W, H = im.size
     nb = _norm_box(box, W, H)
+    if relative and STATE["zoom_stack"]:
+        vb = STATE["zoom_stack"][-1]["box"]
+        nb = [max(0.0, min(1.0, vb[0] + nb[0] * vb[2])),
+              max(0.0, min(1.0, vb[1] + nb[1] * vb[3])),
+              max(0.005, nb[2] * vb[2]), max(0.005, nb[3] * vb[3])]
     STATE["index"] = idx
     STATE["zoom_stack"].append({"frame": idx, "box": nb})
     crop = _crop(im, nb)
@@ -220,6 +227,42 @@ def tool_pick_point(x, y, radius=0.08, frame=None, max_side=1200):
     return _view_result(crop, text, max_side)
 
 
+def tool_contact_sheet(frames=None, count=12, cols=4, cell=360, max_side=1600):
+    """一次看多帧缩略图网格（先扫全片找候选物料，再单帧细看）。返回拼图+帧号映射。"""
+    src = _need_video()
+    total = int(src["total"])
+    if isinstance(frames, (list, tuple)) and frames:
+        idxs = [max(0, min(total - 1, int(v))) for v in frames][:64]
+    else:
+        cnt = max(1, min(48, int(count or 12)))
+        idxs = [min(total - 1, int((i + 0.5) * total / cnt)) for i in range(cnt)]
+    idxs = list(dict.fromkeys(idxs))
+    cols = max(1, min(len(idxs), int(cols or 4)))
+    rows = (len(idxs) + cols - 1) // cols
+    cell_w = cell
+    cell_h = int(round(cell * 0.62))
+    sheet = Image.new("RGB", (cols * cell_w, rows * cell_h), (24, 24, 24))
+    d = ImageDraw.Draw(sheet)
+    for k, idx in enumerate(idxs):
+        im, _ = _read_frame(src, idx)
+        im.thumbnail((cell_w - 4, cell_h - 4), Image.LANCZOS)
+        cx = (k % cols) * cell_w + (cell_w - im.width) // 2
+        cy = (k // cols) * cell_h + (cell_h - im.height) // 2
+        sheet.paste(im, (cx, cy))
+        d.rectangle([(k % cols) * cell_w + 2, (k // cols) * cell_h + 2,
+                     (k % cols) * cell_w + 58, (k // cols) * cell_h + 20], fill=(0, 0, 0))
+        d.text(((k % cols) * cell_w + 5, (k // cols) * cell_h + 4), "F%d" % idx, fill=(255, 230, 0))
+    rows_txt = []
+    for r in range(rows):
+        part = idxs[r * cols:(r + 1) * cols]
+        rows_txt.append("行%d：%s" % (r + 1, " ".join("格%d=帧%d" % (c + 1, v)
+                                                    for c, v in enumerate(part))))
+    text = ("缩略拼图 %d 帧（%d列×%d行），每格左上角黄字是帧号：\n%s\n"
+            "先用它扫全片找不同物料/变化区域，再用 get_frame(index=帧号) 或 zoom(box) 细看。"
+            % (len(idxs), cols, rows, "\n".join(rows_txt)))
+    return _view_result(sheet, text, max_side)
+
+
 TOOLS = [
     {
         "name": "open_video",
@@ -245,13 +288,25 @@ TOOLS = [
     },
     {
         "name": "zoom",
-        "description": "放大当前/指定帧的某个区域（box 用 0~1 归一化 [x,y,w,h]，也接受像素 [x,y,w,h]）。返回放大裁剪图并压入缩放栈。",
+        "description": "放大当前/指定帧的某个区域。box 默认相对整帧原图的 0~1 归一化 [x,y,w,h]（也接受像素）；relative=true 时相对当前放大视图。返回放大裁剪图并压入缩放栈。",
         "inputSchema": {"type": "object", "properties": {
             "box": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
-                    "description": "区域 [x,y,w,h]，0~1 归一化或像素"},
+                    "description": "区域 [x,y,w,h]，0~1 归一化或像素；默认相对整帧原图"},
             "frame": {"type": "integer", "description": "帧号（不传=当前帧）"},
+            "relative": {"type": "boolean", "description": "true=box 相对当前放大视图坐标，默认 false（相对整帧）"},
             "max_side": {"type": "integer", "description": "返回图片最大边像素，默认 1600"}},
             "required": ["box"]},
+    },
+    {
+        "name": "contact_sheet",
+        "description": "一次看多帧缩略图网格（带帧号）：scan 全片找不同物料/变化点，再用 get_frame/zoom 细看。可传 frames 指定帧号或 count 均匀采样。",
+        "inputSchema": {"type": "object", "properties": {
+            "frames": {"type": "array", "items": {"type": "integer"},
+                       "description": "指定帧号列表（不传则均匀采样）"},
+            "count": {"type": "integer", "description": "均匀采样帧数，默认 12（最多 48）"},
+            "cols": {"type": "integer", "description": "列数，默认 4"},
+            "cell": {"type": "integer", "description": "单格像素尺寸，默认 360"},
+            "max_side": {"type": "integer", "description": "拼图输出最大边像素，默认 1600"}}},
     },
     {
         "name": "zoom_out",
@@ -279,6 +334,7 @@ _DISPATCH = {
     "step_frame": tool_step_frame,
     "zoom": tool_zoom,
     "zoom_out": tool_zoom_out,
+    "contact_sheet": tool_contact_sheet,
     "pick_point": tool_pick_point,
 }
 
