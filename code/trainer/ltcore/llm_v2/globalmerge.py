@@ -391,8 +391,38 @@ def _class_merge_job(cfg, group, merged, obs_by_id, samples_per, img_cache,
     return obj
 
 
+def _lenient_conflict(entries, obs_by_id):
+    """同品类合并的窄否决：只拦标签/手性内容不同（含有无之别）与单根/多股成束冲突。"""
+    for i in range(len(entries)):
+        for j in range(i + 1, len(entries)):
+            ea, eb = entries[i], entries[j]
+            la = label_content_of(ea.get("name"), ea.get("meta"))
+            lb = label_content_of(eb.get("name"), eb.get("meta"))
+            if (la or lb) and la != lb:
+                return True
+            ha = handedness_of(ea.get("name"), ea.get("meta"))
+            hb = handedness_of(eb.get("name"), eb.get("meta"))
+            if (ha or hb) and ha != hb:
+                return True
+    singles = bundles = 0
+    for e in entries:
+        text = " ".join([
+            str(e.get("name") or ""), str(e.get("desc") or ""),
+            str((e.get("meta") or {}).get("form") or ""),
+            str((e.get("meta") or {}).get("structure") or ""),
+        ])
+        is_bundle = any(w in text for w in ("多股", "线束", "线缆束", "成束", "缠绕成束", "盘绕"))
+        is_single = any(w in text for w in ("单根", "单条", "单线", "单芯"))
+        if is_bundle and not is_single:
+            bundles += 1
+        if is_single and not is_bundle:
+            singles += 1
+    return bool(singles and bundles)
+
+
 def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
-                        kinds_new, on_log=None):
+                        kinds_new, on_log=None, log_prefix="跨品类归并",
+                        enforce_essence=True):
     if not groups:
         return merged
     idx_group = {}
@@ -413,7 +443,7 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
         r = group_results.get(gi)
         if isinstance(r, Exception):
             if on_log:
-                on_log("跨品类归并调用失败，保留原类别：%s" % str(r)[:120])
+                on_log("%s调用失败，保留原类别：%s" % (log_prefix, str(r)[:120]))
             for j in group:
                 out.append(merged[j])
             continue
@@ -443,7 +473,11 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
                 for se in src_entries:
                     placed = False
                     for cg in compat_groups:
-                        if not any(_class_essence_conflict([x, se], obs_by_id) for x in cg):
+                        if enforce_essence:
+                            bad = any(_class_essence_conflict([x, se], obs_by_id) for x in cg)
+                        else:
+                            bad = any(_lenient_conflict([x, se], obs_by_id) for x in cg)
+                        if not bad:
                             cg.append(se)
                             placed = True
                             break
@@ -456,8 +490,9 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
                     main_group = compat_groups[0]
                     restored = [se for cg in compat_groups[1:] for se in cg]
                     if on_log:
-                        on_log("跨品类归并部分否决（本质形态/结构冲突）：合并 %s；保留独立 %s"
-                               % ("、".join(str(e.get("name") or "") for e in main_group),
+                        on_log("%s部分否决（本质形态/结构冲突）：合并 %s；保留独立 %s"
+                               % (log_prefix,
+                                  "、".join(str(e.get("name") or "") for e in main_group),
                                   "、".join(str(e.get("name") or "") for e in restored)))
                     for se in restored:
                         new_entries.append(se)

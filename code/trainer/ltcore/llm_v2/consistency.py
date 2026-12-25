@@ -210,6 +210,35 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
     return entries, total_moved, total_flagged + total_outlier, total_rebalanced
 
 
+def run_deterministic_consistency(entries, obs_by_id, auto_add=True, on_log=None,
+                                  project_root=None, img_cache=None, instances=None):
+    """确定性一致性兜底（零 token）：外观原型重分配/离群转复核 + 跨帧实例类别冲突处理。"""
+    stats = {"proto_reassigned": 0, "proto_reviewed": 0,
+             "entity_reassigned": 0, "entity_reviewed": 0}
+    if not entries:
+        return entries, stats
+    try:
+        entries, moved, reviewed, _reb = _appearance_consistency(
+            entries, obs_by_id, drop_empty=auto_add, on_log=on_log)
+        stats["proto_reassigned"] = moved
+        stats["proto_reviewed"] = reviewed
+    except Exception as ex:
+        if on_log:
+            on_log("框级外观一致性跳过：%s" % str(ex)[:120])
+    if entries:
+        try:
+            entries, reassigned, reviewed = _correct_instance_consistency(
+                entries, obs_by_id, drop_empty=auto_add, on_log=on_log,
+                project_root=project_root, img_cache=img_cache,
+                embed_fn=lambda o: o.get("emb"), instances=instances)
+            stats["entity_reassigned"] = reassigned
+            stats["entity_reviewed"] = reviewed
+        except Exception as ex:
+            if on_log:
+                on_log("跨帧实例一致性校正跳过：%s" % str(ex)[:120])
+    return entries, stats
+
+
 def run_consistency(cfg, entries, obs_by_id, project_root=None, img_cache=None,
                     ask_json=None, auto_add=True, w=8, cancel=None, progress=None,
                     on_log=None, instances=None, cache=None, pid=None):

@@ -361,6 +361,46 @@ def build_class_merge_prompt(class_lines, img_count=None):
             .replace("{items}", "\n".join(class_lines)))
 
 
+# 同品类定名后当场合并：把同一 kind 桶里的候选类一并归并、规范命名，并剔除假类
+KIND_GROUP_MERGE_PROMPT = (
+    "下面 {nr} 个候选类都属于同一个上位品类（kind={kind}），共提供 {img_nr} 张样例裁剪图；"
+    "请一次完成「合并同类 + 规范命名 + 剔除假类」，不要保留近义重复类。\n"
+    "{items}\n"
+    "【样例图是主要判断依据，属性文字仅辅助】逐张看完每个候选类的全部样例图再判断。\n"
+    "规则：\n"
+    "1. 同属 {kind} 不能作为合并理由，必须样例显示本质材质/形态/结构/用途一致才合并；"
+    "视角、旋转、遮挡、揉皱挤压、表面胶带封口/密封方式、纸张或材质细分（牛皮纸/瓦楞纸/纸质等）、"
+    "软包装尺寸长短都属于偶然/附属差异，不能作为拆类依据；"
+    "但标签/标识承载内容（字母/数字/二维码/条码等）不同、左向/右向手性不同、"
+    "轮廓稳定的刚性定形件三维形态族明显不同（如弧形与直条、中空管与实心杆、单根与多股成束）必须保持不同类别。\n"
+    "2. 规范名 2~10 字，格式为[本质区分特征]+[品类词]；优先沿用输入里已有的简洁规范名，"
+    "写法统一（V标/V标签统一成「V标签」，带X标识/X标识统一成「带X标识」）；"
+    "不得把密封/封口方式、纸种、褶皱状态等附属差异写进类名。\n"
+    "3. 小样本候选（样本数<8 或帧数<5）：若与组内某个大类本质一致必须并入该大类的 sources，"
+    "不要放进 dropped；确属独立真实物料（尤其标签承载内容/手性独特）保留为独立类；"
+    "只有确认是背景/手臂衣物/屏幕局部/严重模糊且不是独立物料时才列入 dropped 并写原因，"
+    "绝不能因为样本少、模糊一点或与组内大类相似就放进 dropped。\n"
+    "4. 每个候选类编号必须且只能出现一次：要么放进某个最终类的 sources，要么放进 dropped；不得遗漏或重复；"
+    "标签/标识承载内容不同或手性不同的候选不得放进 dropped，也不得与内容不同的类合并。\n"
+    "5. 每个最终类给出 desc、meta（填全 kind/material/form/structure/function，kind 用 {kind}）、"
+    "aliases（只列真实同义/旧类名）。\n"
+    "只输出 JSON：{\"classes\":[{\"name\":\"规范名\",\"desc\":\"...\","
+    "\"meta\":{\"kind\":\"{kind}\",\"material\":\"\",\"form\":\"\",\"structure\":\"\",\"function\":\"\"},"
+    "\"sources\":[1,2],\"aliases\":[\"别名\"]}],\"dropped\":[],\"drop_reason\":\"\"}"
+)
+
+
+def build_kind_group_prompt(kind, class_lines, img_count=None, total_candidates=None):
+    """同品类合并提示词；class_lines 已含每类说明与样例图编号。"""
+    kind = str(kind or "未定")
+    n = total_candidates if total_candidates is not None else len(class_lines)
+    img_n = int(img_count) if img_count else max(1, len(class_lines))
+    return (KIND_GROUP_MERGE_PROMPT.replace("{kind}", kind)
+            .replace("{nr}", str(int(n)))
+            .replace("{img_nr}", str(img_n))
+            .replace("{items}", "\n".join(class_lines)))
+
+
 # 易混类样例图逐框复核：把单个裁剪图按视觉示例归回易混类组中的某一类
 RECHECK_BOX_PROMPT = (
     "下面是对易混类别做视觉逐框复核的任务：给出同材质/同用途的一组候选类别及各类示例图，"

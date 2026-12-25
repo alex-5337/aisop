@@ -219,7 +219,7 @@ class TestRebalanceVisualOutliers(unittest.TestCase):
 
 
 class TestRecheckEndToEnd(unittest.TestCase):
-    def test_annotate_v2_invokes_generic_recheck_for_confusable_classes(self):
+    def test_annotate_v2_skips_llm_recheck_after_kind_merge(self):
         import tempfile
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_recheck_", ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -247,14 +247,12 @@ class TestRecheckEndToEnd(unittest.TestCase):
                         "meta": {"kind": "包", "material": "牛皮纸",
                                  "form": "扁平矩形" if is_flat else "长条圆柱状",
                                  "function": "包装"}, "aliases": []}
-            if k == "recheck":
-                # 空结果：全部框保留原类别，覆盖复判调用链而不改类
-                return {"assignments": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=root, auto_add=True, workers=2)
-        self.assertIn("recheck", prompts)
+        # 新流程不再单独做易混类 LLM 逐框复判
+        self.assertNotIn("recheck", prompts)
         self.assertEqual(sorted(res["names"]), ["扁平包", "长条包"])
         self.assertEqual(res["stats"]["recheck_reassigned"], 0)
         self.assertIn("recheck_reviewed", res["stats"])

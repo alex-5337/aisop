@@ -57,6 +57,8 @@ def _kind(prompt):
         return "kindmerge"
     if "候选物料类" in prompt:
         return "classmerge"
+    if "同一个上位品类" in prompt:
+        return "kindgroup"
     if "易混类别" in prompt:
         return "recheck"
     if prompt.startswith("你是物料归类裁决员"):

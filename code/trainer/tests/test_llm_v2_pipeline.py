@@ -426,31 +426,29 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         reasons = [r for item in res["review"] for r in item["reasons"]]
         self.assertTrue(any("未获模型归类" in r for r in reasons))
 
-    def test_global_merge_merges_cross_kind_duplicate_classes(self):
-        frames = self._make_seq(5, sub="vid_gmerge")
+    def test_kind_group_merge_merges_same_kind_duplicate_classes(self):
+        frames = self._make_seq(5, sub="vid_kgmerge")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
                 return {"objects": [
                     {"box": _px(BOX_A), "confidence": "high",
                      "meta": {"kind": "支架", "material": "硬塑料", "form": "长条片状",
-                              "structure": "带弧度", "function": "支撑固定"}},
+                              "structure": "带弧度A", "function": "支撑固定"}},
                     {"box": _px(BOX_B), "confidence": "high",
-                     "meta": {"kind": "配件", "material": "硬塑料", "form": "长条片状",
-                              "structure": "带弧度", "function": "支撑固定"}}]}
+                     "meta": {"kind": "支架", "material": "硬塑料", "form": "长条片状",
+                              "structure": "带弧度B", "function": "支撑固定"}}]}
             if k == "miss":
                 return {"objects": []}
             if k == "trackname":
-                is_bracket = "初判品类：支架" in prompt
-                return {"usable": True,
-                        "name": "弧形支架" if is_bracket else "长条连接件",
-                        "desc": "", "meta": {"kind": "支架" if is_bracket else "配件",
-                                             "material": "硬塑料", "form": "长条片状",
-                                             "structure": "带弧度", "function": "支撑固定"},
+                nm = "弧形支架" if "structure=带弧度A" in prompt else "长条支架"
+                return {"usable": True, "name": nm, "desc": "",
+                        "meta": {"kind": "支架", "material": "硬塑料", "form": "长条片状",
+                                 "structure": "带弧度", "function": "支撑固定"},
                         "aliases": []}
-            if k == "classmerge":
+            if k == "kindgroup":
                 return {"classes": [{
-                    "name": "弧形支架", "desc": "白色弧形支架",
+                    "name": "弧形支架", "desc": "",
                     "meta": {"kind": "支架", "material": "硬塑料", "form": "长条片状",
                              "structure": "带弧度", "function": "支撑固定"},
                     "sources": [1, 2], "aliases": []}]}
@@ -459,37 +457,48 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["弧形支架"])
-        self.assertEqual(res["stats"]["global_merge_groups"], 1)
+        self.assertEqual(res["stats"]["kind_merge_calls"], 1)
         self.assertEqual(res["stats"]["classes"], 1)
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 10)
         self.assertEqual(res["stats"]["unresolved"], 0)
-        self.assertEqual(res["aliases"].get("长条连接件"), "弧形支架")
+        self.assertEqual(res["aliases"].get("长条支架"), "弧形支架")
 
-    def test_tiny_class_drop_goes_review(self):
+    def test_kind_group_drop_goes_review(self):
         frames = self._make_seq(1, sub="vid_tiny")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
-                return {"objects": [{"box": _px(BOX_A), "confidence": "high",
-                                     "meta": {"kind": "盒"}}]}
+                return {"objects": [
+                    {"box": _px(BOX_A), "confidence": "high",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形",
+                              "structure": "带盖A", "function": "容纳"}},
+                    {"box": _px(BOX_B), "confidence": "high",
+                     "meta": {"kind": "盒", "material": "硬塑料", "form": "方形",
+                              "structure": "带盖B", "function": "容纳"}}]}
             if k == "miss":
                 return {"objects": []}
             if k == "trackname":
-                return {"usable": True, "name": "单件盒", "desc": "",
-                        "meta": {"kind": "盒"}, "aliases": []}
-            if k == "tinyresolve":
-                return {"action": "drop", "reason": "单件无法确认"}
+                nm = "单件盒" if "structure=带盖A" in prompt else "杂盒"
+                return {"usable": True, "name": nm, "desc": "",
+                        "meta": {"kind": "盒", "material": "硬塑料", "form": "方形",
+                                 "function": "容纳"},
+                        "aliases": []}
+            if k == "kindgroup":
+                return {"classes": [{
+                    "name": "单件盒", "desc": "",
+                    "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"},
+                    "sources": [1], "aliases": []}],
+                    "dropped": [2], "drop_reason": "样例严重模糊无法确认"}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
-        self.assertEqual(res["names"], [])
+        # 同品类组里第 2 个候选被模型判为假类 → 只保留单件盒 + 该框进复核
+        self.assertEqual(res["names"], ["单件盒"])
         self.assertEqual(res["stats"]["tiny_reviewed"], 1)
         self.assertEqual(res["stats"]["tiny_boxes"], 1)
-        self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
-        self.assertEqual(res["stats"]["unresolved"], 1)
         item = [r for r in res["review"] if r.get("kind") == "track"][0]
-        self.assertTrue(any("小样本类" in x for x in item["reasons"]))
+        self.assertTrue(any("同品类合并剔除" in x for x in item["reasons"]))
 
     def test_tiny_class_keep_gets_labeled(self):
         frames = self._make_seq(1, sub="vid_tinykeep")

@@ -7,8 +7,8 @@
 2. 轨迹多视图命名：跨帧实例关联（几何连续性+旋转鲁棒外观特征）画出全部轨迹（含单帧），
    每条轨迹先按外观纯度拆分串号视图，再采样跨帧差异最大的多张裁剪图一次喂给大模型，
    量身定制类名/本质属性/品类；命名只依据该轨迹自身的视图与属性；
-3. 归并回写与复核：轨迹间同名/近名归并、跨类全局归并（含强重复吸收）、扩散聚类、
-   一致性校正（框级外观 → 易混类 LLM 复判 → 跨帧实例）、强制 kind、
+3. 定名后当场归并回写与复核：同名/近名确定性归并 → 按 kind 分桶一次完成同类合并/
+   规范命名/假类剔除 → 确定性外观原型与跨帧实例一致性兜底 → 强制 kind、
    生成参考图与展示分组、写回标签、整理复核队列。
 
 本模块不依赖 Tk、不直接写数据库；数据库缓存的读写通过传入的 cache 对象完成。
@@ -62,12 +62,11 @@ from .trackname import (
     review_track,
     track_entry,
 )
-from .globalmerge import _merge_same_name, global_merge
-from .diffusion import diffusion_merge
-from .tinyresolve import resolve_tiny_classes
+from .globalmerge import _merge_same_name
+from .kindgroups import merge_kind_groups
 from .react import react_frames, react_frames_batch, REACT_MAX_TURNS
 from .videoinv import video_inventory
-from .consistency import run_consistency
+from .consistency import run_deterministic_consistency
 from .entity import link_instances
 from .visemb import load_obs_embeddings
 from .writeback import (
@@ -75,9 +74,6 @@ from .writeback import (
     _drop_multi_object_boxes,
     _save_material_refs,
 )
-
-MIN_CLASS_BOXES = 8
-MIN_CLASS_FRAMES = 5
 
 
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
@@ -288,29 +284,13 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         progress.update({"stage": "writeback", "label": "归并回写与复核",
                          "done": 0, "total": 3})
 
-    # 同名/近名（去掉“型”等变体）跨品类归并
+    # 同名/近名（去掉“型”等变体、密封/纸种等附属修饰）先确定性归并
     merged = _merge_same_name(all_entries)
-
-    # 跨品类/跨视角全局归并（LLM 分组 + 高置信强重复吸收）：
-    # 修复同物因 kind 或视角不同被拆成多类
-    global_merge_groups = 0
-    if auto_add:
-        merged, global_merge_groups = global_merge(
-            cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
-            project_root, ask_json, w, cancel, progress, on_log,
-            cache=cache, pid=pid)
-
-    diffusion_merged, diffusion_tracks = 0, 0
-    if auto_add and merged:
-        try:
-            merged, diffusion_merged, diffusion_tracks = diffusion_merge(
-                merged, obs_by_id, on_log=on_log)
-        except Exception as ex:
-            if on_log:
-                on_log("扩散聚类跳过：%s" % str(ex)[:120])
 
     tiny_entries = []
     tiny_unresolved = 0
+    kg_stats = {"groups": 0, "calls": 0, "merged_groups": 0,
+                "dropped_classes": 0, "dropped_boxes": 0}
     if not auto_add:
         by_name = {e["name"]: e for e in merged}
         final_entries = []
@@ -323,17 +303,17 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                      "bucket_kind": ""}
             final_entries.append(e)
     else:
+        # 定名后当场合并：按 kind 分桶一次完成同类归并、规范命名与假类剔除，
+        # 不再单设全局跨类归并 / 小样本裁决 / 易混类逐框复判
+        merged, dropped_kg, kg_stats = merge_kind_groups(
+            cfg, merged, obs_by_id, kind_list, kinds_new, img_cache,
+            project_root, ask_json, w, cancel, progress, on_log,
+            cache=cache, pid=pid)
+        tiny_entries.extend(dropped_kg)
+        tiny_unresolved = kg_stats.get("dropped_boxes", 0)
         final_entries = sorted(
             merged, key=lambda e: (min(e["members"]) if e.get("members") else 10 ** 9,
                                    e["name"]))
-        # 长尾碎片治理：小样本类经 LLM 裁决（并入大类/保留稀有/剔除假类），仅假类留复核
-        final_entries, dropped_tiny, tiny_boxes, n_tiny_drop = resolve_tiny_classes(
-            cfg, final_entries, obs_by_id, img_cache, project_root, ask_json,
-            MIN_CLASS_BOXES, MIN_CLASS_FRAMES, w, cancel, progress, on_log,
-            cache=cache, pid=pid)
-        tiny_entries.extend(dropped_tiny)
-        tiny_classes = dropped_tiny
-        tiny_unresolved = tiny_boxes
 
     # 多物体大框过滤（框内包含 ≥2 个不同类的独立框）
     dropped_multi = set()
@@ -358,14 +338,12 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if on_log:
                 on_log("多物体大框过滤：丢弃 %d 个框" % len(dropped_multi))
 
-    # 一致性校正统一入口：框级外观一致性 → 易混类 LLM 复判 → 跨帧实例一致性
+    # 确定性一致性兜底（零 token）：外观原型重分配 + 跨帧实例类别冲突处理
     cons = {}
     if final_entries:
-        final_entries, cons = run_consistency(
-            cfg, final_entries, obs_by_id, project_root=project_root,
-            img_cache=img_cache, ask_json=ask_json, auto_add=auto_add,
-            w=w, cancel=cancel, progress=progress, on_log=on_log,
-            instances=obs_instances, cache=cache, pid=pid)
+        final_entries, cons = run_deterministic_consistency(
+            final_entries, obs_by_id, auto_add=auto_add, on_log=on_log,
+            project_root=project_root, img_cache=img_cache, instances=obs_instances)
 
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
@@ -535,16 +513,19 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "boxes": len(obs),
         "assigned_boxes": assigned_boxes,
         "kinds_new": len(final_kinds_new),
-        "global_merge_groups": global_merge_groups,
-        "tiny_reviewed": len(tiny_classes) if auto_add else 0,
-        "tiny_boxes": tiny_boxes if auto_add else 0,
+        "global_merge_groups": kg_stats.get("groups", 0) if auto_add else 0,
+        "tiny_reviewed": kg_stats.get("dropped_classes", 0) if auto_add else 0,
+        "tiny_boxes": kg_stats.get("dropped_boxes", 0) if auto_add else 0,
+        "kind_merge_groups": kg_stats.get("groups", 0),
+        "kind_merge_calls": kg_stats.get("calls", 0),
+        "kind_merge_merged": kg_stats.get("merged_groups", 0),
         "proto_reassigned": cons.get("proto_reassigned", 0),
         "proto_reviewed": cons.get("proto_reviewed", 0),
-        "diffusion_merged": diffusion_merged,
-        "diffusion_tracks": diffusion_tracks,
-        "recheck_reassigned": cons.get("recheck_reassigned", 0),
-        "recheck_reviewed": cons.get("recheck_reviewed", 0),
-        "recheck_rebalanced": cons.get("recheck_rebalanced", 0),
+        "diffusion_merged": 0,
+        "diffusion_tracks": 0,
+        "recheck_reassigned": 0,
+        "recheck_reviewed": 0,
+        "recheck_rebalanced": 0,
         "entity_reassigned": cons.get("entity_reassigned", 0),
         "entity_reviewed": cons.get("entity_reviewed", 0),
         "multi_object_dropped": len(dropped_multi),
