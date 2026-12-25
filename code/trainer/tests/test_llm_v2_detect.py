@@ -230,6 +230,17 @@ class TestDetectMeta(unittest.TestCase):
         self.assertIn("meta", llm_v2.DETECT_PROMPT)
         self.assertIn("meta", llm_v2.DETECT_MISS_PROMPT)
 
+    def test_detect_prompt_filters_blurry_frames_and_objects(self):
+        for p in (llm_v2.DETECT_PROMPT, llm_v2.DETECT_MISS_PROMPT):
+            self.assertIn("清晰度门槛", p)
+            self.assertIn("宁缺毋滥", p)
+            self.assertIn("严重运动模糊", p)
+            self.assertIn("失焦", p)
+            self.assertIn("拖影", p)
+        self.assertIn("直接输出 {\"objects\":[]}", llm_v2.DETECT_PROMPT)
+        self.assertIn("列入 drop", llm_v2.DETECT_MISS_PROMPT)
+        self.assertIn("输出空 objects", llm_v2.DETECT_PROMPT)
+
 
 class TestDetectCrops(unittest.TestCase):
     def test_save_idempotent_and_member_inherits(self):
