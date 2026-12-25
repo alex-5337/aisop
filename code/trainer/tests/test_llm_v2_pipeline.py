@@ -103,37 +103,32 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         for boxes in res["frames"].values():
             self.assertEqual(len(boxes), 2)
 
-    def test_kind_repair_fixes_other_kind_and_writes_label(self):
-        frames = self._make_seq(8, sub="vid_repair")
-        repair_calls = []
+    def test_merge_kinds_normalizes_synonym_and_writes_label(self):
+        frames = self._make_seq(8, sub="vid_mergekind")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high",
-                                     "meta": {"kind": "其他", "material": "塑料外皮",
-                                              "form": "细长条状"}}]}
+                                     "meta": {"kind": "包裹", "material": "牛皮纸",
+                                              "form": "扁平矩形"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "repair":
-                repair_calls.append(len(images))
-                return {"kinds": ["线缆"]}
             if k == "trackname":
-                return {"usable": True, "name": "测试线缆", "desc": "线缆",
-                        "meta": {"kind": "线缆"}, "aliases": []}
+                return {"usable": True, "name": "测试纸包", "desc": "",
+                        "meta": {"kind": "包"}, "aliases": []}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
-                              project_root=self.root, auto_add=True, workers=2,
-                              kinds=("线缆",))
-        self.assertTrue(repair_calls)
-        self.assertEqual(res["stats"]["repaired_kinds"], 8)  # 8 帧各 1 框
-        self.assertEqual(res["stats"]["repaired_failed"], 0)
-        self.assertEqual(res["names"], ["测试线缆"])
-        self.assertEqual(res["meta"]["测试线缆"]["kind"], "线缆")
+                              project_root=self.root, auto_add=True, workers=2)
+        # 模型给的「包裹」按词表归并为「包」，不再二次调用模型修品类
+        self.assertEqual(res["stats"]["merged_kinds"], 8)
+        self.assertEqual(res["stats"]["merged_failed"], 0)
+        self.assertEqual(res["names"], ["测试纸包"])
+        self.assertEqual(res["meta"]["测试纸包"]["kind"], "包")
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
         self.assertEqual(res["stats"]["unresolved"], 0)
 
-    def test_kind_repair_failure_goes_review_not_labeled(self):
+    def test_invalid_kind_goes_review_not_labeled(self):
         frames = self._make_seq(1, sub="vid_badkind")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
@@ -142,32 +137,27 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                                      "meta": {"kind": "其他"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "repair":
-                return {"kinds": ["其他"]}
             raise AssertionError(k)
         with _patch_llm(fake):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["stats"]["unresolved"], 1)
-        self.assertEqual(res["stats"]["repaired_failed"], 1)
+        self.assertEqual(res["stats"]["merged_failed"], 1)
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["names"], [])
-        self.assertTrue(res["review"])
         item = [r for r in res["review"] if r.get("kind") == "track"][0]
-        self.assertIn("品类无法判定（修复失败）", item["reasons"])
+        self.assertTrue(any("品类无法归并" in x for x in item["reasons"]))
         self.assertNotIn("其他", res["kinds"])
 
-    def test_repair_new_kind_is_registered(self):
+    def test_new_kind_is_registered_without_repair_call(self):
         frames = self._make_seq(8, sub="vid_newkind")
         def fake(cfg, prompt, images, timeout=120, temperature=None):
             k = _kind(prompt)
             if k == "detect":
                 return {"objects": [{"box": _px(BOX_A), "confidence": "high",
-                                     "meta": {"kind": ""}}]}
+                                     "meta": {"kind": "遥控器"}}]}
             if k == "miss":
                 return {"objects": []}
-            if k == "repair":
-                return {"kinds": ["遥控器"]}
             if k == "trackname":
                 return {"usable": True, "name": "测试遥控器", "desc": "",
                         "meta": {"kind": "遥控器"}, "aliases": []}
@@ -577,31 +567,25 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                             project_root=self.root, cancel=cancel)
 
 
-class TestKindRepairRetry(unittest.TestCase):
-    def test_repair_invalid_batch_word_retried_individually(self):
-        import threading
+class TestMergeKinds(unittest.TestCase):
+    def test_merge_kinds_synonym_new_kind_and_invalid(self):
         from ltcore.llm_v2 import confirm as _confirm
-        obs = []
-        for fp in ("f1", "f2"):
-            for _i in range(2):
-                obs.append({"id": len(obs), "frame_path": fp, "frame": fp,
-                            "box": [0.1, 0.1, 0.2, 0.2], "review": [],
-                            "meta": {"kind": "其他", "material": "金属"}})
-        calls = []
-
-        def fake(cfg, prompt, images, timeout=120, temperature=None):
-            calls.append(len(images))
-            if len(images) == 2:
-                # 每帧 2 框：第 1 框给无效答案 → 走单框并发重试，第 2 框直接有效
-                return {"kinds": ["其他", "线缆"]}
-            return {"kinds": ["线缆"]}
-
-        ok, fail = _confirm.repair_kinds(
-            {}, obs, ["线缆"], [], fake, {}, None, 4, threading.Event(), None)
-        self.assertEqual((ok, fail), (4, 0))
-        self.assertEqual(sorted(calls), [1, 1, 2, 2])
-        for o in obs:
-            self.assertEqual(o["kind"], "线缆")
+        obs = [
+            {"id": 0, "kind": "", "review": [], "meta": {"kind": "包裹"}},
+            {"id": 1, "kind": "", "review": [], "meta": {"kind": "塑料件"}},
+            {"id": 2, "kind": "", "review": [], "meta": {"kind": "遥控器"}},
+            {"id": 3, "kind": "", "review": [], "meta": {"kind": "其他"}},
+            {"id": 4, "kind": "", "review": [], "meta": {"kind": ""}},
+        ]
+        kind_list, kinds_new = ["包"], []
+        ok, fail = _confirm.merge_kinds(obs, kind_list, kinds_new)
+        self.assertEqual((ok, fail), (3, 2))
+        self.assertEqual([o["kind"] for o in obs[:3]], ["包", "配件", "遥控器"])
+        self.assertIn("遥控器", kinds_new)
+        self.assertIn("遥控器", kind_list)
+        self.assertEqual(obs[3]["kind"], "")
+        self.assertTrue(any("品类无法归并" in x for x in obs[3]["review"]))
+        self.assertTrue(any("品类无法归并" in x for x in obs[4]["review"]))
 
 
 if __name__ == "__main__":

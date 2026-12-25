@@ -2,8 +2,8 @@
 
 流程（3 个阶段）：
 1. 找框与品类确认：视频帧按「AI 看图间隔」抽关键帧锚点送模型找框（框 + 本质属性 + 裁剪），
-   其余帧本地 ViT 跟踪补框 → 过滤场景大框 → kind 强制校验
-   （空 / “其他/未知/未分类”等触发定向 AI 修复，仍无效记复核不写标签）→ 修复结果回写缓存、同帧同品类去重；
+   其余帧本地 ViT 跟踪补框 → 过滤场景大框 → 合并品类（模型给的品类词归并到统一词表，
+   无法归并记复核不写标签）→ 归并结果回写缓存、同帧同品类去重；
 2. 轨迹多视图命名：跨帧实例关联（几何连续性+旋转鲁棒外观特征）画出全部轨迹（含单帧），
    每条轨迹先按外观纯度拆分串号视图，再采样跨帧差异最大的多张裁剪图一次喂给大模型，
    量身定制类名/本质属性/品类；命名只依据该轨迹自身的视图与属性；
@@ -46,14 +46,14 @@ from ._shared import (
     _Cancelled,
     _NeverCancel,
 )
-from .detect import _dedupe_same_kind_obs, _parse_repair_response
+from .detect import _dedupe_same_kind_obs
 from .anchors import propagate_anchor_dets, select_anchor_frames
 from .confirm import (
     archive_frame_crops,
     build_obs,
     detect_frames,
-    repair_kinds,
-    writeback_repaired_kinds,
+    merge_kinds,
+    writeback_merged_kinds,
 )
 from .kindbucket import _load_obs_hashes, _reuse_existing_names
 from .trackname import (
@@ -159,11 +159,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         for o in obs:
             raw_name = str(dets[o["frame_path"]][o["det_box_index"]].get("name") or "")
             o["react_name"] = strip_color_words(raw_name)
-    repaired_ok, repaired_fail = repair_kinds(
-        cfg, obs, kind_list, kinds_new, ask_json, img_cache, project_root,
-        w, cancel, on_log, progress)
+    merged_kinds_ok, merged_kinds_fail = merge_kinds(
+        obs, kind_list, kinds_new, on_log=on_log)
     if mode != "react":
-        writeback_repaired_kinds(obs, dets, rel, sigs, cache, pid)
+        writeback_merged_kinds(obs, dets, rel, sigs, cache, pid)
 
     # 同帧同品类重复框去重（不跨品类，避免把显示器上的线缆当重复）
     obs, dropped_dups = _dedupe_same_kind_obs(obs)
@@ -504,8 +503,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "failed_frames": len(failed_frames),
         "gap_checks": 0,
         "gap_filled": 0,
-        "repaired_kinds": repaired_ok,
-        "repaired_failed": repaired_fail,
+        "merged_kinds": merged_kinds_ok,
+        "merged_failed": merged_kinds_fail,
         "dropped_duplicate_boxes": dropped_dups,
         "kind_groups": len(buckets),
         "candidates": len(units),
@@ -534,9 +533,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": 1, "total": 1})
     if on_log:
-        on_log("轨迹命名完成：%d 箱 → %d 类（轨迹 %d，品类 %d，修复品类 %d，未定 %d，复核 %d）" % (
+        on_log("轨迹命名完成：%d 箱 → %d 类（轨迹 %d，品类 %d，合并品类 %d，未定 %d，复核 %d）" % (
             assigned_boxes, len(final_names), len(units), len(buckets),
-            repaired_ok, unresolved, len(review)))
+            merged_kinds_ok, unresolved, len(review)))
     return {
         "names": final_names,
         "desc": desc_out,

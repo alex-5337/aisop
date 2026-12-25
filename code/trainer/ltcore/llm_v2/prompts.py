@@ -216,35 +216,6 @@ GAP_CHECK_PROMPT = (
 )
 
 
-# 找框结果中 kind 缺失/写成“其他”等兜底词时的定向修复提示词
-KIND_REPAIR_PROMPT = (
-    "你是物料品类判定员。下面每个待定项的裁剪图按顺序给出（第1张图对应第1项，以此类推），"
-    "这些目标在找框阶段的 kind 缺失或写成了兜底词（如“其他”“未知”“未分类”），需要你重新判定品类。\n"
-    "要求：\n"
-    "1. 每一项都必须给出一个具体品类词 kind，绝不能留空，绝不能写“其他”“未知”“未分类”，"
-    "不得用“物料”“物体”“物品”“目标”“组件”这类空泛词，不得含颜色/方位/大小。\n"
-    "2. 优先从下面的品类词表选最贴切的上位品类词；词表都没有合适词时，给出一个 2~4 字的具体中文新品类词"
-    "（如“支架”“纸包”“纸板”“散热鳍片”，系统会收录）。\n"
-    "3. 按本质属性（材质、形态、结构、用途）判断，参考每项初判属性摘要与裁剪图。\n"
-    "品类词表：{vocab}\n"
-    "{items}\n"
-    "只输出 JSON：{\"kinds\":[\"品类1\",\"品类2\",...]}，数量必须与待定项数量一致。"
-)
-
-
-def build_kind_repair_prompt(kinds, items_meta=None):
-    vocab = "、".join(effective_kind_vocab(kinds))
-    items_meta = list(items_meta or [])
-    lines = ["待定项（共%d项）：" % len(items_meta)]
-    for i, mt in enumerate(items_meta, 1):
-        mt = mt or {}
-        parts = [("%s=%s" % (k, mt.get(k))) for k in ("material", "form", "structure", "function")
-                 if str(mt.get(k) or "").strip()]
-        lines.append("%d. 初判属性：%s" % (i, "；".join(parts) if parts else "无"))
-    return (KIND_REPAIR_PROMPT.replace("{vocab}", vocab)
-            .replace("{items}", "\n".join(lines)))
-
-
 # 轨迹优先命名：同一物理实例的跨帧多视图集合量身定制类名与本质属性
 TRACK_NAME_PROMPT = (
     "下面 {nr} 张裁剪图是同一物理实例在不同帧的视图（视频中同一物体随时间移动、转动、"
@@ -608,7 +579,7 @@ def wants_thinking(prompt):
 
 def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
-    raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_REPAIR_PROMPT,
+    raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_GROUP_MERGE_PROMPT,
                       TRACK_NAME_PROMPT, CLASS_MERGE_PROMPT, RECHECK_BOX_PROMPT,
                       TINY_RESOLVE_PROMPT, REACT_ANNOTATE_PROMPT, REACT_BATCH_PROMPT,
                       VIDEO_INVENTORY_PROMPT,

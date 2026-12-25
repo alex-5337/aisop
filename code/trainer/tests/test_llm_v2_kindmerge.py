@@ -16,18 +16,6 @@ from ltcore import llm_v2  # noqa: E402
 
 
 class TestKindMergeHelpers(unittest.TestCase):
-    def test_parse_repair_response_formats(self):
-        from ltcore.llm_v2 import pipeline as pl
-        self.assertEqual(pl._parse_repair_response({"kinds": ["包", "线缆"]}, 2),
-                         {0: "包", 1: "线缆"})
-        self.assertEqual(pl._parse_repair_response([{"index": 1, "kind": "包"}], 2),
-                         {0: "包"})
-        self.assertEqual(pl._parse_repair_response({"1": "包", "2": "线缆"}, 2),
-                         {0: "包", 1: "线缆"})
-        self.assertEqual(pl._parse_repair_response({"results": [{"kind": "支架"}]}, 1),
-                         {0: "支架"})
-        self.assertEqual(pl._parse_repair_response(None, 2), {})
-
     def test_image_clusters_separates_incompatible_shape(self):
         from ltcore.llm_v2 import kindmerge
         def h(seed):
