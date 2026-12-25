@@ -167,6 +167,7 @@ Get-ChildItem code\trainer -Recurse -Filter *.py |
 | `trainer_ui/mixins/ai_mixin.py` | 1501 | 已拆清 | `ai_mixin.py`(13，组合类)、`ai_settings_mixin.py`(352)、`ai_manifest_mixin.py`(284)、`ai_batch_mixin.py`(435)、`ai_review_mixin.py`(543) |
 | `trainer_ui/mixins/material_mixin.py` | 1049 | 已拆清 | `material_mixin.py`(12，组合类)、`material_tree_mixin.py`(274)、`material_crud_mixin.py`(537)、`material_io_mixin.py`(298) |
 | `tests/test_llm_v2.py` | 1402 | 已拆清 | `test_llm_v2_pipeline.py`(539)、`test_llm_v2_detect.py`(260)、`test_llm_v2_ontology.py`(180)、`test_llm_v2_kindmerge.py`(173)、`test_llm_v2_postprocess.py`(153)、`test_llm_v2_dictionary.py`(121)、共享夹具 `v2_fixtures.py`(66) |
+| `trainer_ui/dialogs.py` | 1024 | 已拆清 | `dialogs.py`(236，目录选择及原出口)、`video_frame_dialog.py`(201)、`project_dialog.py`(295)、`version_dialog.py`(321) |
 
 备注：`pipeline.py` 已于 2026-12-23 第二轮按阶段抽离辅助逻辑降至 539 行（编排函数保留在
 `pipeline.py`，`confirm.py`/`bucketjob.py`/`recheck.py`/`entity.py` 承担阶段职责）；
