@@ -1,11 +1,9 @@
-"""AI 人工抽检与浏览：复核判定窗口、品类词表维护窗口与轨迹浏览窗口。"""
+"""AI 浏览与词表：品类词表维护窗口与轨迹浏览窗口。"""
 
-import time
 import tkinter as tk
 from PIL import Image, ImageTk
 from ltcore.llm import _crop_rect, _padded_rect
 from ltcore.llm_v2 import is_invalid_kind, is_valid_new_kind, normalize_kind
-from ltcore.media import write_label_file
 from pathlib import Path
 from tkinter import messagebox, ttk
 
@@ -14,7 +12,7 @@ from ..theme import FONT_B, FONT_H, FONT_S
 
 
 class AiReviewMixin:
-    """AI 人工抽检与浏览：复核判定窗口、品类词表维护窗口与轨迹浏览窗口。"""
+    """AI 浏览与词表：品类词表维护窗口与轨迹浏览窗口。"""
 
     def _review_frame_map(self):
         return {self._img_display_name(p): p for p in self.images}
@@ -37,182 +35,6 @@ class AiReviewMixin:
             return ImageTk.PhotoImage(canvas)
         except Exception:
             return None
-
-    def _rebuild_frame_boxes(self, res, rel):
-        """从 tracks 重建某帧的全部框 [类名,x,y,w,h]（合并/改类后保持一致）。"""
-        out = []
-        for tr in res.get("tracks") or []:
-            cls = tr.get("class")
-            if not cls:
-                continue
-            for m in tr.get("members") or []:
-                if m.get("frame") == rel:
-                    out.append([cls] + list(m.get("box") or []))
-        return out
-
-    def _rewrite_review_labels(self, res, rels):
-        """把受影响帧的标签按当前 tracks 重写落盘（只动这些帧，不碰其它手工标注）。"""
-        fmap = self._review_frame_map()
-        idx = {n: i for i, n in enumerate(self.classes)}
-        for rel in rels:
-            p = fmap.get(rel)
-            if p is None:
-                continue
-            boxes = []
-            for item in self._rebuild_frame_boxes(res, rel):
-                if len(item) != 5 or item[0] not in idx:
-                    continue
-                boxes.append([idx[item[0]]] + [float(v) for v in item[1:]])
-            res.setdefault("frames", {})[rel] = self._rebuild_frame_boxes(res, rel)
-            write_label_file(self._label_path(p), boxes)
-            self._set_label_cache(p, boxes)
-
-    def _record_human_decision(self, res, item, decision, cls=None):
-        fb = res.setdefault("feedback", {})
-        fb.setdefault("human_decisions", []).append(
-            {"track_id": item.get("track_id"), "decision": decision,
-             "class": cls, "ts": time.time()})
-
-    def _apply_review_decision(self, res, item, decision, cls=None):
-        """应用一条人工判定：assign=定类 / ignore=忽略。
-        返回受影响的帧相对名集合（用于重写标签）。"""
-        tracks = {tr.get("track_id"): tr for tr in res.get("tracks") or []}
-        affected = set()
-        tid = item.get("track_id")
-        if decision == "assign":
-            tr = tracks.get(tid)
-            if tr is not None and cls:
-                tr["class"] = cls
-                tr["review"] = []
-                for m in tr.get("members") or []:
-                    affected.add(m.get("frame"))
-        # ignore：不改框，仅消除复核标记
-        if decision == "ignore":
-            tr = tracks.get(tid)
-            if tr is not None:
-                tr["review"] = []
-        # 从 review 列表移除该条
-        rv = res.get("review") or []
-        res["review"] = [r for r in rv if r is not item]
-        self._record_human_decision(res, item, decision, cls)
-        return affected
-
-    def open_ai_review(self):
-        res = self.ai_manifest
-        if not res or not res.get("review"):
-            messagebox.showinfo("人工抽检", "当前没有待复核样本。", parent=self.root)
-            return
-        px = self._px
-        win = tk.Toplevel(self.root)
-        win.title("人工抽检 · 低置信与未定类复核")
-        win.configure(bg=theme.PANEL)
-        win.transient(self.root)
-        win.geometry(f"{px(720)}x{px(560)}")
-        tk.Label(win, text="人工抽检（只处理低置信 / 未定类 / 本体校验 / 找框失败）",
-                 bg=theme.PANEL, fg=theme.TEXT, font=FONT_H).pack(anchor="w", padx=px(14), pady=(px(12), px(2)))
-        tk.Label(win, text="「定类为」把该轨迹归入所选物料并重写受影响帧；「忽略」仅消除复核标记。",
-                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(680), justify="left").pack(
-            anchor="w", padx=px(14))
-        body = tk.Frame(win, bg=theme.PANEL)
-        body.pack(fill="both", expand=True, padx=px(14), pady=px(8))
-        canvas = tk.Canvas(body, bg=theme.PANEL, highlightthickness=0)
-        sb = ttk.Scrollbar(body, style="Slim.Vertical.TScrollbar", command=canvas.yview)
-        inner = tk.Frame(canvas, bg=theme.PANEL)
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        # 内容宽度锁定为画布宽：宽裁剪图不再把卡片撑出可视区（否则右侧被裁且无横向滚动）
-        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(win_id, width=e.width),
-                                              canvas.configure(scrollregion=canvas.bbox("all"))))
-        canvas.configure(yscrollcommand=sb.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
-        self._review_photos = []
-        fmap = self._review_frame_map()
-
-        def crop_label(parent, rel, box):
-            ph = self._review_crop_photo(fmap, rel, box)
-            if ph is None:
-                tk.Label(parent, text="（无视图）", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack()
-                return
-            self._review_photos.append(ph)
-            tk.Label(parent, image=ph, bg=theme.PANEL).pack()
-
-        def conclude(res_, item, decision, cls=None):
-            affected = self._apply_review_decision(res_, item, decision, cls)
-            if affected is None:
-                return
-            if affected:
-                self._rewrite_review_labels(res_, affected)
-            self._persist_v2_result(res_)
-            self._refresh_counts()
-            self._refresh_classes()
-            self._refresh_list()
-            self._refresh_status()
-            self._refresh_manifest_label()
-            render()
-
-        def render():
-            for w in inner.winfo_children():
-                w.destroy()
-            self._review_photos = []
-            items = res.get("review") or []
-            if not items:
-                tk.Label(inner, text="全部复核完成 ✓", bg=theme.PANEL, fg=theme.GREEN,
-                         font=FONT_B).pack(pady=px(20))
-                return
-            for item in items:
-                card = tk.Frame(inner, bg=theme.FIELD, highlightthickness=1,
-                                highlightbackground=theme.BORDER)
-                card.pack(fill="x", pady=px(6))
-                kind = item.get("kind")
-                reasons = "、".join(str(x) for x in (item.get("reasons") or []))
-                title = (f"物料 {item.get('name')} · 本体校验" if kind == "ontology"
-                         else f"轨迹 {item.get('track_id')}")
-                tk.Label(card, text=f"{title} · {reasons}",
-                         bg=theme.FIELD, fg=theme.YELLOW, font=FONT_B, anchor="w",
-                         wraplength=px(660), justify="left").pack(
-                    fill="x", padx=px(10), pady=(px(8), px(4)))
-                if kind == "ontology":
-                    btns = tk.Frame(card, bg=theme.FIELD)
-                    btns.pack(fill="x", padx=px(10), pady=px(8))
-                    self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),
-                              style="Small.TButton").pack(side="left")
-                elif kind == "failed_frame":
-                    tk.Label(card, text=f"帧 {item.get('frame')} 找框失败，需人工补标",
-                             bg=theme.FIELD, fg=theme.DIM, font=FONT_S, anchor="w").pack(
-                        fill="x", padx=px(10))
-                    btns = tk.Frame(card, bg=theme.FIELD)
-                    btns.pack(fill="x", padx=px(10), pady=px(8))
-                    def goto(it=item):
-                        rel = it.get("frame")
-                        for i, p in enumerate(self.images):
-                            if self._img_display_name(p) == rel:
-                                self.load_image(i)
-                                win.destroy()
-                                return
-                    self._btn(btns, "去标注", goto, style="Small.TButton").pack(side="left")
-                    self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),
-                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
-                else:
-                    v = (item.get("views") or [{}])[0]
-                    crop_label(card, v.get("frame"), v.get("box"))
-                    btns = tk.Frame(card, bg=theme.FIELD)
-                    btns.pack(fill="x", padx=px(10), pady=px(8))
-                    tk.Label(btns, text="定类为", bg=theme.FIELD, fg=theme.DIM, font=FONT_S).pack(side="left")
-                    cvar = tk.StringVar(value=self.classes[0] if self.classes else "")
-                    cb = ttk.Combobox(btns, textvariable=cvar, values=list(self.classes),
-                                      width=18, state="readonly", font=FONT_S)
-                    cb.pack(side="left", padx=px(6))
-                    self._btn(btns, "确定", lambda it=item, cv=cvar: conclude(
-                        res, it, "assign", cv.get()), green=True,
-                        style="Small.TButton").pack(side="left")
-                    self._btn(btns, "忽略", lambda it=item: conclude(res, it, "ignore"),
-                              style="Small.TButton").pack(side="left", padx=(px(6), 0))
-        render()
-        win.bind("<Escape>", lambda e: win.destroy())
-        win.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>"))
-        win.focus_set()
 
     def _show_kind_vocab_win(self, parent, on_change):
         """品类维护：项目品类词表增删改合并；在用物料按归一品类同步改归并持久化。"""

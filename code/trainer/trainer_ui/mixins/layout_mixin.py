@@ -565,11 +565,6 @@ class LayoutMixin:
         self.ai_manifest_label = tk.Label(row, text="基准: 未建立", bg=theme.PANEL, fg=theme.DIM,
                                           font=FONT_S, anchor="w")
         self.ai_manifest_label.pack(side="left", fill="x", expand=True)
-        # 人工抽检入口：只处理低置信 / 未定类 / 本体校验 / 找框失败样本
-        self.ai_review_btn = self._btn(row, "待复核 0", self.open_ai_review,
-                                       style="Small.TButton")
-        self.ai_review_btn.pack(side="right", padx=(px(6), 0))
-        self.ai_review_btn.configure(state="disabled")
         self.ai_tracks_btn = self._btn(row, "轨迹 0", self._show_tracks_win,
                                        style="Small.TButton")
         self.ai_tracks_btn.pack(side="right", padx=(px(6), 0))

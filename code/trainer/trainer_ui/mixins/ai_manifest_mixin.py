@@ -63,17 +63,11 @@ class AiManifestMixin:
         if self.ai_manifest:
             n = len(self.ai_manifest.get("names", []))
             if self.ai_manifest.get("v2"):
-                nr = len(self.ai_manifest.get("review") or [])
-                text = f"词典: {n} 类 · 待复核 {nr}" if nr else f"词典: {n} 类"
-                self.ai_manifest_label.configure(text=text, fg=theme.GREEN)
+                self.ai_manifest_label.configure(text=f"词典: {n} 类", fg=theme.GREEN)
             else:
                 self.ai_manifest_label.configure(text=f"基准: {n} 类物料", fg=theme.GREEN)
         else:
             self.ai_manifest_label.configure(text="基准: 未建立", fg=theme.DIM)
-        if hasattr(self, "ai_review_btn"):
-            nr = len((self.ai_manifest or {}).get("review") or []) if self.ai_manifest else 0
-            self.ai_review_btn.configure(text=f"待复核 {nr}",
-                                         state="normal" if nr else "disabled")
         if hasattr(self, "ai_tracks_btn"):
             nt = len((self.ai_manifest or {}).get("tracks") or []) if self.ai_manifest else 0
             self.ai_tracks_btn.configure(text=f"轨迹 {nt}",
