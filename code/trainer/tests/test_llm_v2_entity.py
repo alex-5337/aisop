@@ -109,6 +109,41 @@ class TestLinkInstances(unittest.TestCase):
             obs, embed_fn=lambda o: np.array([1.0, 0.0], dtype="float32"))
         self.assertEqual(got, [[0, 1, 2], [3, 4]])
 
+    def test_link_instances_attaches_singleton_by_embedding(self):
+        obs = [_o(0, 0), _o(1, 1), _o(2, 8)]
+        vecs = {0: [1.0, 0.0], 1: [1.0, 0.0], 2: [0.8, 0.6]}
+        got = en.link_instances(
+            obs, embed_fn=lambda o: np.array(vecs[o["id"]], dtype="float32"))
+        self.assertEqual(got, [[0, 1, 2]])
+
+    def test_link_instances_does_not_attach_ambiguous_singleton(self):
+        obs = [_o(0, 0), _o(1, 1), _o(2, 8, box=(0.10, 0.40, 0.20, 0.20)),
+               _o(3, 9, box=(0.10, 0.40, 0.20, 0.20)), _o(4, 16)]
+        vecs = {0: [1.0, 0.0], 1: [1.0, 0.0],
+                2: [0.8, 0.6], 3: [0.8, 0.6],
+                4: [0.94868, 0.31623]}  # 与两条轨迹相似度相同 → 不应硬并
+        got = en.link_instances(
+            obs, embed_fn=lambda o: np.array(vecs[o["id"]], dtype="float32"))
+        self.assertEqual(got, [[0, 1], [2, 3]])
+
+    def test_link_instances_reconnects_occlusion_gap_with_partial_box(self):
+        obs = [_o(0, 0), _o(1, 1),
+               _o(2, 7, box=(0.10, 0.10, 0.34, 0.34)),
+               _o(3, 8, box=(0.10, 0.10, 0.34, 0.34))]
+        vecs = {0: [1.0, 0.0], 1: [1.0, 0.0], 2: [0.8, 0.6], 3: [0.8, 0.6]}
+        got = en.link_instances(
+            obs, embed_fn=lambda o: np.array(vecs[o["id"]], dtype="float32"))
+        self.assertEqual(got, [[0, 1, 2, 3]])
+
+    def test_link_instances_rejects_far_occlusion_gap(self):
+        obs = [_o(0, 0), _o(1, 1),
+               _o(2, 7, box=(0.70, 0.70, 0.20, 0.20)),
+               _o(3, 8, box=(0.70, 0.70, 0.20, 0.20))]
+        vecs = {0: [1.0, 0.0], 1: [1.0, 0.0], 2: [0.8, 0.6], 3: [0.8, 0.6]}
+        got = en.link_instances(
+            obs, embed_fn=lambda o: np.array(vecs[o["id"]], dtype="float32"))
+        self.assertEqual(got, [[0, 1], [2, 3]])
+
     def test_default_embed_fn_without_images_returns_none(self):
         self.assertIsNone(en._default_reid_embed_fn([{"id": 0, "box": [0, 0, 1, 1]}]))
 

@@ -172,7 +172,7 @@ class TestTrackNameCache(unittest.TestCase):
 
 
 class TestLabelCropResolution(unittest.TestCase):
-    """标签/手性证据的轨迹裁剪提高分辨率下限，普通轨迹保持原下限。"""
+    """轨迹命名统一使用 512 分辨率下限，保证小标签/字母/手性细节可读。"""
 
     def _views(self, structure):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_labelcrop_")
@@ -199,11 +199,28 @@ class TestLabelCropResolution(unittest.TestCase):
         imgs = self._views("表面U标识")
         self.assertGreaterEqual(min(min(im.size) for im in imgs), 512)
 
-    def test_plain_obs_views_keep_default_min_side(self):
+    def test_plain_obs_views_also_use_512_min_side(self):
         imgs = self._views("光面")
         side = min(min(im.size) for im in imgs)
-        self.assertGreaterEqual(side, 320)
-        self.assertLess(side, 512)
+        self.assertGreaterEqual(side, 512)
+
+
+class TestSharpViewSelection(unittest.TestCase):
+    def test_pick_diverse_obs_prefers_sharp_views_over_blurry(self):
+        from ltcore.llm_v2._shared import _pick_diverse_obs
+        obs = {}
+        for i in range(4):
+            obs[i] = {"id": i, "frame": "f%d" % i, "confidence": "high",
+                      "sharp": 120.0 if i < 2 else 5.0,
+                      "box": [0.1, 0.1, 0.2, 0.2], "hash": np.ones(256, dtype=bool)}
+        picked = _pick_diverse_obs(list(obs), obs, limit=4)
+        self.assertTrue(all(p["id"] in (0, 1) for p in picked))
+        self.assertEqual(len(picked), 2)
+
+    def test_track_name_prompt_refuses_guessing_unclear_label(self):
+        from ltcore.llm_v2.prompts import TRACK_NAME_PROMPT
+        self.assertIn("无法确认时绝不猜测", TRACK_NAME_PROMPT)
+        self.assertIn("有标签但看不清", TRACK_NAME_PROMPT)
 
 
 if __name__ == "__main__":

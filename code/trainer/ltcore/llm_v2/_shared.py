@@ -66,17 +66,30 @@ def _rep_obs_of(entry, obs_by_id):
 
 
 def _pick_diverse_obs(members, obs_by_id, limit=3, rep=None):
-    """从一组框里选最多 limit 张视觉差异最大的样例（代表图 + 最远哈希，优先不同帧）。"""
+    """从一组框里选最多 limit 张样例：先在清晰视图里挑视觉差异最大者（优先不同帧）。
+
+    模糊/失焦视图不参与挑选，除非整条轨迹都模糊，避免标签字母被模糊帧带偏。
+    """
     objs = [obs_by_id[i] for i in (members or []) if i in obs_by_id]
     if not objs:
         return []
-    if rep is None or rep.get("id") not in obs_by_id:
-        rep = _rep_obs_of({"members": list(members or [])}, obs_by_id)
+    max_sharp = max(float(o.get("sharp") or 0.0) for o in objs)
+    if max_sharp > 0:
+        floor = max(8.0, max_sharp * 0.35)
+        pool = [o for o in objs if float(o.get("sharp") or 0.0) >= floor]
+        if len(pool) < min(2, len(objs)):
+            pool = sorted(objs, key=lambda o: float(o.get("sharp") or 0.0),
+                          reverse=True)[:min(2, len(objs))]
+    else:
+        pool = list(objs)
+    pool_ids = {o.get("id") for o in pool}
+    if rep is None or rep.get("id") not in obs_by_id or rep.get("id") not in pool_ids:
+        rep = _rep_obs_of({"members": [o["id"] for o in pool]}, obs_by_id)
     if rep is None:
-        rep = objs[0]
+        rep = pool[0]
     picked = [rep]
     used = {rep.get("id")}
-    ordered = sorted(objs, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
+    ordered = sorted(pool, key=lambda o: (str(o.get("frame")), str(o.get("id"))))
     limit = max(1, int(limit))
     while len(picked) < limit:
         best = None
@@ -90,7 +103,7 @@ def _pick_diverse_obs(members, obs_by_id, limit=3, rep=None):
                 if d < dmin:
                     dmin = d
             new_frame = 1 if all(o.get("frame") != p.get("frame") for p in picked) else 0
-            score = (dmin, new_frame)
+            score = (dmin, new_frame, float(o.get("sharp") or 0.0))
             if best_score is None or score > best_score:
                 best_score = score
                 best = o

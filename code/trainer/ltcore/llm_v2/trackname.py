@@ -14,10 +14,10 @@ from PIL import Image
 
 from ..config import ONTOLOGY_FIELDS, is_valid_new_kind
 from .prompts import TRACK_NAME_PROMPT, build_track_name_prompt
-from .dictionary import normalize_kind, has_label_evidence
+from .dictionary import normalize_kind
 from .kindmerge import _image_clusters, obs_features, summarize_meta
 from .classnorm import essence_conflict, suggest_existing_names
-from .imaging import _obs_crop_im, _prep_llm_crop, CROP_MIN_SIDE, LABEL_CROP_MIN_SIDE
+from .imaging import _obs_crop_im, _prep_llm_crop, LABEL_CROP_MIN_SIDE
 from ._shared import _match_class_name, _obs_sig_part, _pick_diverse_obs
 
 TRACK_MAX_VIEWS = 8   # 单条轨迹一次命名最多喂给大模型的视图数
@@ -89,11 +89,8 @@ def track_name_sig(ids, obs_by_id, ref_names, auto_add, cfg, rotations):
 
 
 def _crop_side(ids, obs_by_id):
-    """标签/手性证据轨迹的裁剪分辨率下限。"""
-    if any(has_label_evidence("", obs_by_id[i].get("meta"))
-           for i in ids if i in obs_by_id):
-        return LABEL_CROP_MIN_SIDE
-    return CROP_MIN_SIDE
+    """轨迹命名统一用较高裁剪分辨率下限，保证小标签/字母/手性细节可读。"""
+    return LABEL_CROP_MIN_SIDE
 
 
 def _is_content_audit_error(err):

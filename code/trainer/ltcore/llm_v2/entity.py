@@ -26,7 +26,7 @@ from .recheck import _apply_member_changes
 
 ENTITY_MAX_GAP_FRAMES = 2       # 短段关联允许跨过的最大帧间隔
 ENTITY_MIN_GEOM_SCORE = 0.25    # 几何匹配最低分，低于该值不视为同实例
-ENTITY_HASH_MAX_DIST = 48       # 外观感知哈希距离上限，超过视为不同实例
+ENTITY_HASH_MAX_DIST = 64       # 外观感知哈希距离上限（放宽轻微模糊/位移造成的哈希漂移）
 ENTITY_MIN_FRAMES = 3           # 触发一致性校正所需的最少实例成员帧数
 ENTITY_DOMINANT_SHARE = 0.7     # 主导类别占比达到该值才把少数框并入主导类
 ENTITY_CONFLICT_MIN_MEMBERS = 3  # 无主导类且成员数达到该值时整实例转复核
@@ -39,6 +39,13 @@ REID_MAX_VIEWS = 3              # 每个片段取多少张清晰裁剪提取外�
 REID_LONG_GAP = 4               # 超过该帧间隔视为长间隔：位置不要求重合，只做加分
 REID_GEOM_BONUS = 0.2           # 短间隔位置连续性的加分权重
 REID_MAX_ROUNDS = 3             # 合并后更新原型再迭代的最大轮数
+SINGLETON_ATTACH_SIM = 0.78     # 单帧碎片并入多帧轨迹的外观相似度下限（仅单框→轨迹）
+SINGLETON_ATTACH_MARGIN = 0.05  # 最佳与次佳轨迹相似度差距不足则保守不并
+REID_OCCLUSION_MAX_GAP = 8      # 遮挡断轨允许的最大帧间隔
+REID_OCCLUSION_MIN_SIM = 0.76   # 遮挡重连的外观下限（比常规 0.85 宽松，需配合几何位置校验）
+REID_OCCLUSION_AREA_MAX = 3.2   # 遮挡后局部可见导致的框面积变化上限
+REID_OCCLUSION_ASPECT_MAX = 2.8  # 遮挡后局部可见导致的框长宽比变化上限
+REID_OCCLUSION_MIN_GEOM = 0.10  # 遮挡重连的最低几何连续性分
 
 
 def _source_key(obs):
@@ -159,7 +166,7 @@ def _segment_shape(members, obs_map):
 
 
 def _segment_embedding(members, obs_map, embed_fn):
-    """片段外观原型：取清晰度/面积最好的若干张裁剪，embedding 归一化后求均值。"""
+    """片段外观原型：取清晰度/面积最好的若干张裁剪，返回均值原型与多视图向量列表。"""
     objs = [obs_map[i] for i in members if i in obs_map]
     objs.sort(key=lambda o: (str(o.get("confidence") or "high").lower() == "high",
                              float(o.get("sharp") or 0.0),
@@ -178,12 +185,24 @@ def _segment_embedding(members, obs_map, embed_fn):
             continue
         parts.append(a / nrm)
     if not parts:
-        return None, None
+        return None, None, []
     s = np.sum(parts, axis=0)
     nrm = float(np.linalg.norm(s))
     if nrm <= 1e-6:
-        return None, None
-    return s, s / nrm
+        return None, None, []
+    return s, s / nrm, parts
+
+
+def _shape_compatible_occluded(a, b):
+    """遮挡后局部可见的宽松形状校验：面积/长宽比允许更大变化。"""
+    if not a.get("area") or not b.get("area"):
+        return False
+    area_ratio = max(a["area"], b["area"]) / max(min(a["area"], b["area"]), 1e-12)
+    if area_ratio > REID_OCCLUSION_AREA_MAX:
+        return False
+    asp_a = max(float(a.get("aspect") or 1.0), 1e-6)
+    asp_b = max(float(b.get("aspect") or 1.0), 1e-6)
+    return max(asp_a, asp_b) / min(asp_a, asp_b) <= REID_OCCLUSION_ASPECT_MAX
 
 
 def _shape_compatible(a, b):
@@ -209,14 +228,15 @@ def _short_gap_geom(early, late):
 
 
 def _build_segment(tr, obs_map, embed_fn):
-    emb_sum, emb = _segment_embedding(tr["members"], obs_map, embed_fn)
+    emb_sum, emb, emb_list = _segment_embedding(tr["members"], obs_map, embed_fn)
     area, aspect = _segment_shape(tr["members"], obs_map)
     members = sorted(tr["members"], key=_member_sort_key(obs_map))
     return {"source": tr["source"], "members": members,
             "first_t": tr["first_t"], "first_box": list(tr["first_box"]),
             "last_t": tr["last_t"], "last_box": list(tr["last_box"]),
             "vel": tr.get("vel", (0.0, 0.0)),
-            "emb_sum": emb_sum, "emb": emb, "area": area, "aspect": aspect}
+            "emb_sum": emb_sum, "emb": emb, "emb_list": list(emb_list),
+            "area": area, "aspect": aspect}
 
 
 def _merge_segments(a, b, obs_map):
@@ -230,11 +250,13 @@ def _merge_segments(a, b, obs_map):
             emb_sum = s
             emb = s / nrm
     area, aspect = _segment_shape(members, obs_map)
+    emb_list = (list(a.get("emb_list") or []) + list(b.get("emb_list") or []))[-6:]
     return {"source": a["source"], "members": members,
             "first_t": early["first_t"], "first_box": list(early["first_box"]),
             "last_t": late["last_t"], "last_box": list(late["last_box"]),
             "vel": late.get("vel", (0.0, 0.0)),
-            "emb_sum": emb_sum, "emb": emb, "area": area, "aspect": aspect}
+            "emb_sum": emb_sum, "emb": emb, "emb_list": emb_list,
+            "area": area, "aspect": aspect}
 
 
 def _stitch_fragments(tracklets, obs_map, embed_fn):
@@ -259,14 +281,41 @@ def _stitch_fragments(tracklets, obs_map, embed_fn):
                     early, late = b, a
                 else:
                     continue
-                if not _shape_compatible(a, b) or a["emb"].shape != b["emb"].shape:
+                if a["emb"].shape != b["emb"].shape:
                     continue
-                sim = float(np.dot(a["emb"], b["emb"]))
-                if sim < REID_MIN_SIM:
+                gap = late["first_t"] - early["last_t"]
+                shape_ok = _shape_compatible(a, b)
+                shape_occl = shape_ok or (gap <= REID_OCCLUSION_MAX_GAP
+                                          and _shape_compatible_occluded(a, b))
+                ea_list = a.get("emb_list") or [a["emb"]]
+                eb_list = b.get("emb_list") or [b["emb"]]
+                sim_mean = float(np.dot(a["emb"], b["emb"]))
+                sim_max = sim_mean
+                for va in ea_list:
+                    for vb in eb_list:
+                        d = float(np.dot(va, vb))
+                        if d > sim_max:
+                            sim_max = d
+                # 均值原型稳、最佳视图对能抗遮挡/局部污染
+                sim = 0.5 * sim_mean + 0.5 * sim_max
+                geom = _short_gap_geom(early, late) if gap <= REID_OCCLUSION_MAX_GAP else 0.0
+                if sim >= REID_MIN_SIM and shape_ok:
+                    score = sim + (REID_GEOM_BONUS * geom if gap <= REID_LONG_GAP else 0.0)
+                elif (gap <= REID_OCCLUSION_MAX_GAP and sim >= REID_OCCLUSION_MIN_SIM
+                      and shape_occl):
+                    # 遮挡断轨：外观略降 + 局部可见导致形状变化，需几何位置仍连续
+                    if geom < REID_OCCLUSION_MIN_GEOM:
+                        c1 = (early["last_box"][0] + early["last_box"][2] / 2.0,
+                              early["last_box"][1] + early["last_box"][3] / 2.0)
+                        c2 = (late["first_box"][0] + late["first_box"][2] / 2.0,
+                              late["first_box"][1] + late["first_box"][3] / 2.0)
+                        ref = max(0.05, (max(a.get("area") or 0.0, b.get("area") or 0.0)) ** 0.5)
+                        if ((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2) ** 0.5 > 1.6 * ref:
+                            continue
+                        geom = REID_OCCLUSION_MIN_GEOM
+                    score = sim * 0.92 + 0.25 * geom + (0.08 if shape_ok else 0.0)
+                else:
                     continue
-                score = sim
-                if late["first_t"] - early["last_t"] <= REID_LONG_GAP:
-                    score += REID_GEOM_BONUS * _short_gap_geom(early, late)
                 edges.append((score, i, j))
         if not edges:
             break
@@ -311,12 +360,51 @@ def _stitch_fragments(tracklets, obs_map, embed_fn):
     return segments, links
 
 
+def _attach_singletons(segments, obs_map):
+    """把单帧碎片并入外观最相近的多帧轨迹（仅单框→轨迹，不合并两条多帧轨迹）。"""
+    multi = [s for s in segments if len(s["members"]) >= 2 and s.get("emb") is not None]
+    if not multi:
+        return segments, 0
+    kept = [s for s in segments if len(s["members"]) >= 2 and s.get("emb") is None]
+    attached = 0
+    for seg in segments:
+        if len(seg["members"]) != 1:
+            continue
+        if seg.get("emb") is None:
+            kept.append(seg)
+            continue
+        fi = (obs_map.get(seg["members"][0]) or {}).get("fi")
+        cands = []
+        for mi, ms in enumerate(multi):
+            if ms["source"] != seg["source"]:
+                continue
+            if any((obs_map.get(m) or {}).get("fi") == fi for m in ms["members"]):
+                continue
+            if not _shape_compatible(seg, ms) or ms["emb"].shape != seg["emb"].shape:
+                continue
+            sim = float(np.dot(seg["emb"], ms["emb"]))
+            if sim >= SINGLETON_ATTACH_SIM:
+                cands.append((sim, mi))
+        if not cands:
+            kept.append(seg)
+            continue
+        cands.sort(reverse=True)
+        if len(cands) > 1 and cands[0][0] - cands[1][0] < SINGLETON_ATTACH_MARGIN:
+            kept.append(seg)
+            continue
+        mi = cands[0][1]
+        multi[mi].update(_merge_segments(multi[mi], seg, obs_map))
+        attached += 1
+    return multi + kept, attached
+
+
 def link_instances(obs, max_gap=ENTITY_MAX_GAP_FRAMES, min_score=ENTITY_MIN_GEOM_SCORE,
                    hash_max_dist=ENTITY_HASH_MAX_DIST, embed_fn=None,
                    project_root=None, img_cache=None, on_log=None):
     """关联跨帧检测框为同一物理实例，返回成员 id 列表（仅含 ≥2 帧的实例）。
 
-    先做短段关联；再用 ReID 外观原型跨遮挡/漏检断口做片段重连（模型不可用时跳过）。
+    先做短段关联；再用 ReID 外观原型跨遮挡/漏检断口做片段重连；最后把剩余单帧碎片
+    按高置信外观相似度并入多帧轨迹（模型不可用时跳过）。
     """
     obs_map = {o["id"]: o for o in obs if o.get("id") is not None}
     tracklets = _build_tracklets(obs, max_gap, min_score, hash_max_dist)
@@ -327,6 +415,9 @@ def link_instances(obs, max_gap=ENTITY_MAX_GAP_FRAMES, min_score=ENTITY_MIN_GEOM
     links = 0
     if embed_fn is not None and len(tracklets) >= 2:
         segments, links = _stitch_fragments(tracklets, obs_map, embed_fn)
+        segments, attached = _attach_singletons(segments, obs_map)
+        if on_log and attached:
+            on_log("单帧碎片并入轨迹：%d 处" % attached)
         tracklets = segments
     if on_log and links:
         on_log("跨帧实例片段重连：合并 %d 处断轨" % links)
