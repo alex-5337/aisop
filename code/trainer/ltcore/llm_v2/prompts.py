@@ -585,21 +585,6 @@ def build_video_inventory_prompt(n_frames, scope_note=None, kinds=None):
     return _apply_scope_note(text, scope_note)
 
 
-# 关键阶段提示词特征片段：命中即开 thinking（命名/裁决/复判/ReAct/整段盘点），其余保持快答
-THINKING_MARKERS = (
-    "为这个物体量身定制一个规范类别名与本质属性",
-    "你是物料归类裁决员",
-    "对易混类别做视觉逐框复核的任务",
-    "对当前帧做逐物体标注",
-    "请逐帧标注所有目标，一次返回每帧的全部目标框与类别名",
-    "下面是同一段视频按时间顺序均匀采样的",
-)
-
-
-def wants_thinking(prompt):
-    return any(m in str(prompt or "") for m in THINKING_MARKERS)
-
-
 def pipeline_signature_v2(cfg=None):
     """v2 提示词/流程指纹（用于识别旧状态）。提示词变更即失效旧状态。"""
     raw = "\n".join([DETECT_PROMPT, DETECT_MISS_PROMPT, KIND_GROUP_MERGE_PROMPT,

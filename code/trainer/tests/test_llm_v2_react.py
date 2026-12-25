@@ -38,7 +38,7 @@ class _Cache:
 
 
 class TestReactFrame(unittest.TestCase):
-    def test_zoom_then_done_returns_named_boxes_with_thinking(self):
+    def test_zoom_then_done_returns_named_boxes_without_thinking(self):
         tmp = tempfile.TemporaryDirectory(prefix="llmv2_react_")
         self.addCleanup(tmp.cleanup)
         p = _make_image(Path(tmp.name) / "t.png", seed=1, size=256)
@@ -58,7 +58,7 @@ class TestReactFrame(unittest.TestCase):
         self.assertEqual(objs[0]["meta"]["kind"], "包")
         for a, b in zip(objs[0]["box"], [0.1, 0.1, 0.2, 0.2]):
             self.assertAlmostEqual(a, b)
-        self.assertTrue(all(c.get("enable_thinking") for c in seen))
+        self.assertTrue(all(c.get("enable_thinking") is False for c in seen))
         self.assertEqual(len(seen), 2)
 
     def test_exhausted_turns_returns_none(self):

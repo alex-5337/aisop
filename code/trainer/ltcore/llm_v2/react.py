@@ -71,7 +71,7 @@ def react_annotate_frame(cfg, path, prompt):
     msgs = [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": url}},
         {"type": "text", "text": prompt}]}]
-    call_cfg = dict(cfg, enable_thinking=True)
+    call_cfg = dict(cfg, enable_thinking=False)
     turns = 0
     for _ in range(REACT_MAX_TURNS + 1):
         text = llm_chat(call_cfg, msgs, timeout=REACT_TIMEOUT)
@@ -182,7 +182,7 @@ def react_annotate_batch(cfg, paths, prompt):
     content = [{"type": "image_url", "image_url": {"url": u}} for u in urls]
     content.append({"type": "text", "text": prompt})
     msgs = [{"role": "user", "content": content}]
-    call_cfg = dict(cfg, enable_thinking=True)
+    call_cfg = dict(cfg, enable_thinking=False)
     try:
         text = llm_chat(call_cfg, msgs, timeout=REACT_BATCH_TIMEOUT)
         act = extract_json(text)

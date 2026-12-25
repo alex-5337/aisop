@@ -39,7 +39,6 @@ from .prompts import (
     RECHECK_BOX_PROMPT,
     build_track_name_prompt,
     pipeline_signature_v2,
-    wants_thinking,
 )
 from .geometry import (
     _norm_xywh_from_xyxy,
@@ -94,9 +93,6 @@ from .postprocess import (
 )
 from .detect import _parse_drop_indices
 
-THINKING_TIMEOUT = 90   # 阶段 thinking 调用的单次读超时上限（秒）；单条卡住不拖死整批
-
-
 def _drop_multi_object_boxes(entries, obs_by_id):
     """暴露给测试/诊断：多物体大框过滤。"""
     from . import pipeline as _pipeline
@@ -124,9 +120,7 @@ def _degrade_msgs(prompt, images, level):
 
 def _ask_json(cfg, prompt, images, timeout=90, temperature=None):
     """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮，审核重试逐级降级图片）。"""
-    if wants_thinking(prompt):
-        cfg = dict(cfg, enable_thinking=True)
-        timeout = max(timeout, THINKING_TIMEOUT)
+    cfg = dict(cfg, enable_thinking=False)
     last_err = None
     parse_attempts = 0
     audit_retries = 0
