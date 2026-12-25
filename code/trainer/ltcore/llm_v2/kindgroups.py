@@ -14,7 +14,8 @@ import re
 from PIL import Image
 
 from ._shared import MAX_MERGE_IMAGES, _entry_samples, _image_range_label, _obs_sig_part
-from .dictionary import handedness_of, label_content_of, normalize_kind
+from .dictionary import (handedness_of, is_package_material, label_content_of,
+                         normalize_kind)
 from .geometry import _run_pool
 from .globalmerge import (
     GLOBAL_BOX_IOU,
@@ -43,7 +44,13 @@ def _name_similar(a, b):
 
 
 def _labels_compatible(ea, eb):
-    """同标识或组合标识（T / T、H / T与U）兼容；清晰不同字母/内容不兼容。"""
+    """同标识或组合标识（T / T、H / T与U）兼容；清晰不同字母/内容不兼容。
+
+    软包装物表面标签只是附属标记，彼此一律兼容，便于进入同一归并组。
+    """
+    if (is_package_material(ea.get("name"), ea.get("meta"))
+            and is_package_material(eb.get("name"), eb.get("meta"))):
+        return True
     la = label_content_of(ea.get("name"), ea.get("meta"))
     lb = label_content_of(eb.get("name"), eb.get("meta"))
     if not la or not lb:

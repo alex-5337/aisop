@@ -81,6 +81,7 @@ from .dictionary import (
     build_hierarchy,
     propose_new_kinds,
     handedness_of,
+    is_package_material,
     label_content_of,
     fine_grained_conflict,
 )
@@ -430,6 +431,7 @@ __all__ = [
     "build_hierarchy",
     "propose_new_kinds",
     "handedness_of",
+    "is_package_material",
     "label_content_of",
     "fine_grained_conflict",
     "canonical_class_name",

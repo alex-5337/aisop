@@ -14,7 +14,7 @@ from .geometry import _run_pool
 from .prompts import CLASS_MERGE_PROMPT, build_class_merge_prompt
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import (_definition_of, normalize_kind, fine_grained_conflict,
-                         handedness_of, label_content_of)
+                         handedness_of, is_package_material, label_content_of)
 from .kindmerge import (
     EMB_MATCH_MIN,
     parse_kind_classes,
@@ -396,9 +396,11 @@ def _lenient_conflict(entries, obs_by_id):
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             ea, eb = entries[i], entries[j]
+            packaging_pair = (is_package_material(ea.get("name"), ea.get("meta"))
+                              and is_package_material(eb.get("name"), eb.get("meta")))
             la = label_content_of(ea.get("name"), ea.get("meta"))
             lb = label_content_of(eb.get("name"), eb.get("meta"))
-            if (la or lb) and la != lb:
+            if not packaging_pair and (la or lb) and la != lb:
                 ba = str(ea.get("name") or "") + " " + str((ea.get("meta") or {}).get("structure") or "")
                 bb = str(eb.get("name") or "") + " " + str((eb.get("meta") or {}).get("structure") or "")
                 # 组合/多视图标识（如 T、H 同件）与单标识兼容；清晰不同字母标签仍否决

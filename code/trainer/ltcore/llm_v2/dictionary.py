@@ -47,6 +47,18 @@ ONTOLOGY_LABEL_CONTENT_WORDS = ("叉号", "对勾", "箭头", "字母", "文字"
 
 GENERIC_CLASS_NAMES = ("包装", "支架", "配件", "零件", "部件", "组件", "器件", "物品", "物料", "物体")
 
+_PACKAGE_KINDS = ("包", "包装")
+_PACKAGE_WORDS = ("包裹", "纸包", "包装包", "包装袋", "纸袋", "软包")
+
+
+def is_package_material(name, meta=None):
+    """软包装/包裹类物料：表面标签/数字/符号只是附属标记，不作为拆类依据。"""
+    kind = str((meta or {}).get("kind") or "").strip()
+    if kind in _PACKAGE_KINDS:
+        return True
+    n = str(name or "")
+    return any(w in n for w in _PACKAGE_WORDS)
+
 
 def handedness_of(name, meta=None):
     """手性件左右判别：返回 'left'/'right'/''。左右镜像不可重合的不对称件须分为两类。"""
@@ -93,7 +105,10 @@ def fine_grained_conflict(name_a, meta_a, name_b, meta_b):
 
     镜像件与不同内容标记必须始终是两个物料；未判定一侧可并入已判定类
     （同一物体部分视图看不到标记），保覆盖率。
+    软包装物（包裹/纸包等）表面标签只是附属标记，不构成冲突。
     """
+    if is_package_material(name_a, meta_a) and is_package_material(name_b, meta_b):
+        return False
     ha = handedness_of(name_a, meta_a)
     hb = handedness_of(name_b, meta_b)
     if ha and hb and ha != hb:
@@ -216,6 +231,7 @@ __all__ = [
     "_candidate_line",
     "ONTOLOGY_ACCIDENTAL_WORDS",
     "ONTOLOGY_LABEL_CONTENT_WORDS",
+    "is_package_material",
     "handedness_of",
     "label_content_of",
     "fine_grained_conflict",

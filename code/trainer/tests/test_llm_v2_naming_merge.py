@@ -26,8 +26,15 @@ class TestCoarseNamingConsistency(unittest.TestCase):
         self.assertEqual(_class_name_key("V标纸包"), _class_name_key("V标签纸包"))
         self.assertEqual(_class_name_key("带T标识弧形支架"), _class_name_key("T标识弧形支架"))
         self.assertEqual(_class_name_key("带U标识弧形支架"), _class_name_key("U标签弧形支架"))
-        self.assertNotEqual(_class_name_key("V标签纸包"), _class_name_key("A标签纸包"))
         self.assertNotEqual(_class_name_key("带U标识弧形支架"), _class_name_key("带Y标识弧形支架"))
+
+    def test_package_labels_canonicalize_to_single_parcel_name(self):
+        for raw in ("77标签包裹", "带77标识包", "X标签包裹", "叉号标签包裹",
+                    "箭头标签包裹", "V标纸包", "7标签包裹", "Y标签包裹"):
+            self.assertEqual(llm_v2.canonical_class_name(raw), "包裹")
+        # 软包装物不再按标识拆关键词：不同标识同一包裹
+        self.assertEqual(_class_name_key("V标签纸包"), _class_name_key("A标签纸包"))
+        self.assertEqual(_class_name_key("V标签纸包"), "包裹")
 
     def test_merge_same_name_merges_sealed_paper_into_paper_package(self):
         a = {"name": "密封纸包", "desc": "", "meta": {"kind": "包"}, "aliases": [],

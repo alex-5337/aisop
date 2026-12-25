@@ -37,6 +37,9 @@ _PACK_MODIFIERS = ("胶带封装", "胶带封口", "胶带捆扎", "胶带缠绕
                    "密封", "封口", "封合", "封边", "折叠", "揉皱", "压皱", "压扁", "敞口")
 _PAPER_MATERIALS = ("牛皮纸", "瓦楞纸", "纸质", "白纸", "黄纸")
 _COMPOUND_RE = re.compile(r"(?:内物品|内含物|内部物品|箱内物品|组合场景)")
+_PACKAGE_NOUNS = ("包裹", "纸包", "包装包", "包装袋", "纸袋", "软包")
+_PACKAGE_LABEL_WORDS = ("标签", "标识", "贴纸", "二维码", "条码", "叉号", "对勾", "箭头")
+_PACKAGE_LABEL_RE = re.compile(r"[A-Za-z0-9]+(?:字母|数字)?标(?:签识|贴)?")
 
 
 def _area(box):
@@ -169,6 +172,10 @@ def canonical_class_name(name):
                 if len(cand) >= 2:
                     n = cand
                 break
+    # 软包装物表面的标签/数字/符号只是附属标记：统一归「包裹」，不按标识拆类
+    has_label = any(w in n for w in _PACKAGE_LABEL_WORDS) or bool(_PACKAGE_LABEL_RE.search(n))
+    if has_label and (any(w in n for w in _PACKAGE_NOUNS) or n.endswith(("包", "袋"))):
+        return "包裹"
     return n if len(n) >= 2 else orig
 
 

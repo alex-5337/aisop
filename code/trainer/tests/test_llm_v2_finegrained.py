@@ -56,6 +56,8 @@ class TestFineGrainedWiring(unittest.TestCase):
             self.assertIn("承载内容", p)
         self.assertIn("承载内容", llm_v2.RECHECK_BOX_PROMPT)
         self.assertIn("左向/右向", llm_v2.DETECT_PROMPT)
+        self.assertIn("软包装物", llm_v2.TRACK_NAME_PROMPT)
+        self.assertIn("软包装物", llm_v2.KIND_GROUP_MERGE_PROMPT)
 
     def test_validate_accepts_chiral_and_label_names(self):
         issues = llm_v2.validate_ontology(
@@ -86,6 +88,19 @@ class TestMergeVeto(unittest.TestCase):
         a = self._entry("带U标识弧形支架")
         b = self._entry("带U标识弧形支架")
         self.assertFalse(globalmerge._class_essence_conflict([a, b], {}))
+
+    def test_package_label_difference_not_vetoed(self):
+        pkg = {"kind": "包", "material": "22 造纸和纸制品|牛皮纸",
+               "form": "细长条状扁平包裹", "structure": "胶带封口，贴77数字标签",
+               "function": "包裹保护内部物品"}
+        a = {"name": "77标签包裹", "desc": "", "members": [], "meta": dict(pkg)}
+        b = {"name": "带77标识包", "desc": "", "members": [], "meta": dict(pkg)}
+        c = {"name": "X标签包裹", "desc": "", "members": [], "meta": dict(pkg)}
+        d = {"name": "叉号标签包裹", "desc": "", "members": [], "meta": dict(pkg)}
+        self.assertFalse(llm_v2.fine_grained_conflict(a["name"], a["meta"], b["name"], b["meta"]))
+        self.assertFalse(llm_v2.fine_grained_conflict(a["name"], a["meta"], c["name"], c["meta"]))
+        self.assertFalse(globalmerge._lenient_conflict([a, c, d], {}))
+        self.assertFalse(globalmerge._class_essence_conflict([a, c, d], {}))
 
     def test_same_content_same_material_view_invariant(self):
         # 同承载内容+同材质：视角/旋转形态差异不否决（治一物多名）
@@ -178,6 +193,41 @@ class TestFineGrainedEndToEnd(unittest.TestCase):
                               project_root=self.root, auto_add=True, workers=2)
         # 标签类豁免小样本复核：2框/2帧也自动建类
         self.assertEqual(res["names"], ["U字母标签"])
+        self.assertEqual(res["stats"]["unresolved"], 0)
+
+    def test_package_label_tracks_merge_into_one_parcel_class(self):
+        frames = self._make_seq(2)
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "detect":
+                return {"objects": [
+                    {"box": _px(BOX_A), "confidence": "high",
+                     "meta": {"kind": "包", "material": "22 造纸和纸制品|牛皮纸",
+                              "form": "细长条状扁平包裹", "structure": "贴77数字标签",
+                              "function": "包裹保护内部物品"}},
+                    {"box": _px(BOX_B), "confidence": "high",
+                     "meta": {"kind": "包", "material": "22 造纸和纸制品|牛皮纸",
+                              "form": "细长条状扁平包裹", "structure": "贴圆形77标签",
+                              "function": "包裹保护内部物品"}}]}
+            if k == "miss":
+                return {"objects": []}
+            if k == "trackname":
+                round_style = "圆形" in prompt
+                return {"usable": True,
+                        "name": "带77标识包" if round_style else "77标签包裹",
+                        "desc": "", "meta": {"kind": "包",
+                                             "material": "22 造纸和纸制品|牛皮纸",
+                                             "form": "细长条状扁平包裹",
+                                             "structure": "贴77数字标签",
+                                             "function": "包裹保护内部物品"},
+                        "aliases": []}
+            raise AssertionError(k)
+        with _patch_llm(fake):
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"}, frames,
+                              project_root=self.root, auto_add=True, workers=2)
+        self.assertEqual(res["names"], ["包裹"])
+        self.assertEqual(sum(len(v) for v in res["frames"].values()), 4)
         self.assertEqual(res["stats"]["unresolved"], 0)
 
     def test_different_marker_tracks_keep_two_classes(self):
