@@ -38,8 +38,9 @@ _PACK_MODIFIERS = ("胶带封装", "胶带封口", "胶带捆扎", "胶带缠绕
 _PAPER_MATERIALS = ("牛皮纸", "瓦楞纸", "纸质", "白纸", "黄纸")
 _COMPOUND_RE = re.compile(r"(?:内物品|内含物|内部物品|箱内物品|组合场景)")
 _PACKAGE_NOUNS = ("包裹", "纸包", "包装包", "包装袋", "纸袋", "软包")
-_PACKAGE_LABEL_WORDS = ("标签", "标识", "贴纸", "二维码", "条码", "叉号", "对勾", "箭头")
-_PACKAGE_LABEL_RE = re.compile(r"[A-Za-z0-9]+(?:字母|数字)?标(?:签识|贴)?")
+_PACKAGE_LABEL_RE = re.compile(
+    r"(?:带)?(?:(?:[A-Za-z0-9]+|叉号|对勾|箭头|字母|数字|文字|图案|二维码|条码)"
+    r"(?:字母|数字)?(?:标签|标识|标|贴纸)|标签|标识|贴纸|二维码|条码|叉号|对勾|箭头)")
 
 
 def _area(box):
@@ -172,10 +173,15 @@ def canonical_class_name(name):
                 if len(cand) >= 2:
                     n = cand
                 break
-    # 软包装物表面的标签/数字/符号只是附属标记：统一归「包裹」，不按标识拆类
-    has_label = any(w in n for w in _PACKAGE_LABEL_WORDS) or bool(_PACKAGE_LABEL_RE.search(n))
-    if has_label and (any(w in n for w in _PACKAGE_NOUNS) or n.endswith(("包", "袋"))):
-        return "包裹"
+    # 软包装物表面的标签/数字/符号只是附属标记：剥掉标识片段，保留材质/形态区分
+    if any(w in n for w in _PACKAGE_NOUNS) or n.endswith(("包", "袋")):
+        cleaned = _PACKAGE_LABEL_RE.sub("", n).strip("的-_ ")
+        if cleaned.startswith("带") and len(cleaned) > 2:
+            cleaned = cleaned[1:]
+        if cleaned != n:
+            if len(cleaned) < 2:
+                return "包装袋" if "袋" in n else "包裹"
+            return cleaned
     return n if len(n) >= 2 else orig
 
 

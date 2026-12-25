@@ -102,6 +102,24 @@ class TestMergeVeto(unittest.TestCase):
         self.assertFalse(globalmerge._lenient_conflict([a, c, d], {}))
         self.assertFalse(globalmerge._class_essence_conflict([a, c, d], {}))
 
+    def test_package_different_shape_or_material_still_vetoed(self):
+        long_pkg = {"name": "长条纸包", "desc": "", "members": [],
+                    "meta": {"kind": "包", "material": "22 造纸和纸制品|牛皮纸",
+                             "form": "长条圆柱状", "structure": "胶带封口",
+                             "function": "包裹保护内部物品"}}
+        flat_pkg = {"name": "扁平纸包", "desc": "", "members": [],
+                    "meta": {"kind": "包", "material": "22 造纸和纸制品|牛皮纸",
+                             "form": "扁平长方体包裹", "structure": "胶带封口",
+                             "function": "包裹保护内部物品"}}
+        foam_pkg = {"name": "泡沫包装", "desc": "", "members": [],
+                    "meta": {"kind": "包", "material": "29 橡胶和塑料制品|泡沫",
+                             "form": "长条圆柱状", "structure": "珍珠棉卷包",
+                             "function": "包裹保护内部物品"}}
+        self.assertTrue(globalmerge._lenient_conflict([long_pkg, flat_pkg], {}))
+        self.assertTrue(globalmerge._lenient_conflict([long_pkg, foam_pkg], {}))
+        same_shape = dict(long_pkg, name="77标签包裹")
+        self.assertFalse(globalmerge._lenient_conflict([long_pkg, same_shape], {}))
+
     def test_same_content_same_material_view_invariant(self):
         # 同承载内容+同材质：视角/旋转形态差异不否决（治一物多名）
         a = self._entry("带U标识弧形支架")

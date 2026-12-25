@@ -398,6 +398,15 @@ def _lenient_conflict(entries, obs_by_id):
             ea, eb = entries[i], entries[j]
             packaging_pair = (is_package_material(ea.get("name"), ea.get("meta"))
                               and is_package_material(eb.get("name"), eb.get("meta")))
+            if packaging_pair:
+                ma = _material_cat(ea.get("meta"))
+                mb = _material_cat(eb.get("meta"))
+                if ma != "unknown" and mb != "unknown" and ma != mb:
+                    return True
+                sa = _primary_shape((ea.get("meta") or {}).get("form", ""))
+                sb = _primary_shape((eb.get("meta") or {}).get("form", ""))
+                if sa != "unknown" and sb != "unknown" and sa != sb:
+                    return True
             la = label_content_of(ea.get("name"), ea.get("meta"))
             lb = label_content_of(eb.get("name"), eb.get("meta"))
             if not packaging_pair and (la or lb) and la != lb:
