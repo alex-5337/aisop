@@ -243,6 +243,31 @@ class TestDetectMeta(unittest.TestCase):
 
 
 class TestDetectCrops(unittest.TestCase):
+    def test_missing_source_skips_crop_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dets = [{"box": [0.1, 0.1, 0.25, 0.5]}]
+            llm_v2._save_frame_crops(root / "missing.png", "missing.png", dets, root)
+            self.assertNotIn("crop", dets[0])
+
+    def test_redetected_box_uses_current_pixels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "frame.png"
+            image = Image.new("RGB", (200, 100), "black")
+            image.paste("white", (100, 0, 200, 100))
+            image.save(path)
+            first = [{"box": [0.1, 0.1, 0.25, 0.5]}]
+            second = [{"box": [0.6, 0.1, 0.25, 0.5]}]
+            llm_v2._save_frame_crops(path, path.name, first, root)
+            llm_v2._save_frame_crops(path, path.name, second, root)
+            with Image.open(root / second[0]["crop"]) as crop:
+                self.assertEqual(crop.getpixel((10, 10)), (255, 255, 255))
+            Image.new("RGB", (200, 100), "black").save(path)
+            llm_v2._save_frame_crops(path, path.name, second, root)
+            with Image.open(root / second[0]["crop"]) as crop:
+                self.assertEqual(crop.getpixel((10, 10)), (0, 0, 0))
+
     def test_save_idempotent_and_member_inherits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

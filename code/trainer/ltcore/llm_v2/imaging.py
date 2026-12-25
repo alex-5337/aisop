@@ -99,17 +99,22 @@ def _view_images(frames, specs, img_cache=None, crop_root=None):
 
 
 def _save_frame_crops(frame_path, rel_name, dets, project_root, img_cache=None):
-    """框框环节切图存档：每个检测框即裁即存 crops/d_<rel指纹>_<序>.jpg，
+    """按源图版本和框坐标存档，避免重检后相同序号复用另一件物料的旧图。
     相对路径写回 det["crop"]，供后续轨迹/描述/定类直接复用，避免反复开整帧重裁。
     已存在的存档跳过（缓存复用/重跑幂等）；存档失败不阻断，下游回退现裁。"""
     if not dets or project_root is None:
         return
     crop_dir = Path(project_root) / "crops"
-    crop_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha1(str(rel_name).encode("utf-8")).hexdigest()[:10]
+    try:
+        stat = Path(frame_path).stat()
+        crop_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    source = (str(rel_name), stat.st_size, stat.st_mtime_ns)
     im = None
-    for i, d in enumerate(dets):
-        cp = crop_dir / ("d_%s_%d.jpg" % (key, i))
+    for d in dets:
+        key = hashlib.sha1(repr((source, tuple(d["box"]))).encode("utf-8")).hexdigest()
+        cp = crop_dir / ("d_%s.jpg" % key)
         d["crop"] = "crops/" + cp.name
         if cp.exists():
             continue
