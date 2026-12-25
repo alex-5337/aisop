@@ -389,7 +389,7 @@ class LayoutMixin:
         lf2.pack(fill="both", expand=True, padx=px(12), pady=(px(6), px(2)))
         self.class_ref_box = tk.Frame(mat, bg=theme.PANEL)
         self.class_ref_box.pack(fill="x", padx=px(12), pady=(0, px(4)))
-        tk.Label(mat, text="提示：Ctrl / Shift 点击多选；拖动可排序，拖到其他品类可改归属",
+        tk.Label(mat, text="提示：Ctrl / Shift 点击多选，Ctrl+A 全选；拖动可排序，拖到其他品类可改归属",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
                  wraplength=px(176)).pack(fill="x", padx=px(12), pady=(0, px(8)))
         sb3 = ttk.Scrollbar(lf2, style="Slim.Vertical.TScrollbar")
@@ -400,6 +400,8 @@ class LayoutMixin:
         self.class_tree.pack(fill="both", expand=True)
         sb3.config(command=self.class_tree.yview)
         self.class_tree.bind("<<TreeviewSelect>>", self._on_class_select)
+        self.class_tree.bind("<Control-a>", self._on_class_ctrl_a)
+        self.class_tree.bind("<Control-A>", self._on_class_ctrl_a)
         self.class_tree.bind("<Double-Button-1>", self._on_class_dblclick)
         self.class_tree.bind("<ButtonPress-1>", self._class_drag_press, add="+")
         self.class_tree.bind("<B1-Motion>", self._class_drag_motion, add="+")
@@ -408,7 +410,7 @@ class LayoutMixin:
         self._attach_tip(
             self.class_tree,
             "物料树（品类 → 物料）：单击选中，点品类节点选中整类，双击物料编辑属性；"
-            "按住 Ctrl / Shift 点击可多选，"
+            "按住 Ctrl / Shift 点击可多选，Ctrl+A 可全选，"
             "多选后配合上方「合并」按钮合并同物异名物料或「删除」按钮批量删除；"
             "「复制」按钮可复制选中物料；上下拖动可调整顺序，拖到其他品类分组即改归属")
 

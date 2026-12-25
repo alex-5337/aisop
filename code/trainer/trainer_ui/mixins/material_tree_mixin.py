@@ -58,6 +58,25 @@ class MaterialTreeMixin:
                 out.append(int(iid))
         return sorted(set(out))
 
+    def _on_class_ctrl_a(self, _e=None):
+        """Ctrl+A 全选物料列表的全部物料叶节点（不选品类分组节点，避免重复计数）。"""
+        tree = self.class_tree
+        leaves = []
+        for node in tree.get_children():
+            if str(node).startswith("kind:"):
+                leaves.extend(tree.get_children(node))
+            else:
+                leaves.append(node)
+        if not leaves:
+            return "break"
+        tree.selection_set(leaves)
+        self._on_class_select(None)
+        try:
+            tree.see(leaves[0])
+        except tk.TclError:
+            pass
+        return "break"
+
     def _on_class_select(self, _e):
         if getattr(self, "_cls_drag", None) and self._cls_drag.get("active"):
             return
