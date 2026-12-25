@@ -67,6 +67,11 @@ class TestV2Bench(unittest.TestCase):
         self.assertEqual(r["mapping"], {"盒子": "盒子", "线缆": "盒子"})
         self.assertEqual(r["unmapped_pred_classes"], [])
         self.assertAlmostEqual(r["class_agree_on_matched"], 1.0, places=3)
+        self.assertEqual(r["split_classes"], {"盒子": {"盒子": 1, "线缆": 1}})
+        self.assertEqual(r["mixed_classes"], {})
+        self.assertEqual(r["bcubed_precision"], 1.0)
+        self.assertEqual(r["bcubed_recall"], 0.5)
+        self.assertEqual(r["bcubed_f1"], 0.6667)
         self.assertAlmostEqual(r["overall"], 0.5, places=3)
         self.assertAlmostEqual(r["class_inflation"], 1.0, places=3)
         self.assertEqual(r["pred_class_counts"], {"盒子": 2, "线缆": 1})
@@ -74,6 +79,17 @@ class TestV2Bench(unittest.TestCase):
         self.assertEqual(r["review_tracks"], 1)
         self.assertAlmostEqual(r["review_rate"], 0.2, places=3)
         self.assertEqual(r["invalid_kind_classes"], ["线缆"])
+
+    def test_two_classes_mixed_in_one_penalizes_precision(self):
+        box = [0.1, 0.2, 0.3, 0.4]
+        ref = {"a": [["左件", *box]], "b": [["右件", *box]], "c": [["右件", *box]]}
+        res = {"names": ["支撑件"], "frames": {k: [["支撑件", *box]] for k in ref}}
+        r = v2_bench.evaluate_result(res, ["左件", "右件"], ref)
+        self.assertEqual(r["mixed_classes"], {"支撑件": {"左件": 1, "右件": 2}})
+        self.assertEqual(r["split_classes"], {})
+        self.assertEqual(r["bcubed_precision"], 0.5556)
+        self.assertEqual(r["bcubed_recall"], 1.0)
+        self.assertEqual(r["bcubed_f1"], 0.7143)
 
     def test_evaluate_unmapped_extra_class_and_missing_frame(self):
         tmp = tempfile.TemporaryDirectory(prefix="v2bench2_")
@@ -97,6 +113,7 @@ class TestV2Bench(unittest.TestCase):
         self.assertEqual(r["n_pred"], 1)
         self.assertEqual(r["n_ref"], 3)
         self.assertEqual(r["n_match"], 0)
+        self.assertEqual(r["bcubed_f1"], 0.0)
         self.assertEqual(r["unmapped_pred_classes"], ["支架"])
         self.assertAlmostEqual(r["class_inflation"], 0.5, places=3)
         self.assertEqual(r["mapping"], {})

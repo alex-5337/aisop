@@ -4,6 +4,7 @@
 指标：
 - 框级：precision / recall / f1（IoU 贪心匹配）、匹配框平均/中位 IoU；
 - 类别：预测类到参考类的主映射、匹配框类别一致率、综合类一致率；
+- 分组：已匹配框的 B³ 精确率、召回率和 F1，列出混类、拆类及对应框数；
 - 膨胀：预测类数/参考类数（class_inflation）、无匹配来源的预测类（unmapped_pred_classes）；
 - 复核：待复核框占比（review_rate）、复核条目数、失败帧数；
 - 合法性：无效 kind 的类别列表（invalid_kind_classes）。
@@ -122,6 +123,29 @@ def greedy_match(pred, ref, iou_thr=0.5):
     return pairs, up, ur
 
 
+def _grouping_metrics(conf):
+    """按匹配框平均同组纯度、同类完整度，不要求预测名与人工类名相同。"""
+    by_pred, by_ref = {}, {}
+    for (pred, ref), count in conf.items():
+        by_pred.setdefault(pred, {})[ref] = count
+        by_ref.setdefault(ref, {})[pred] = count
+    total = sum(conf.values())
+
+    def average(groups):
+        return sum(sum(n * n for n in row.values()) / sum(row.values())
+                   for row in groups.values()) / total if total else 0.0
+
+    precision, recall = average(by_pred), average(by_ref)
+    f1 = 2 * precision * recall / (precision + recall) if total else 0.0
+    return {
+        "bcubed_precision": round(precision, 4),
+        "bcubed_recall": round(recall, 4),
+        "bcubed_f1": round(f1, 4),
+        "mixed_classes": {p: row for p, row in by_pred.items() if len(row) > 1},
+        "split_classes": {r: row for r, row in by_ref.items() if len(row) > 1},
+    }
+
+
 def evaluate_result(result, gt_classes, gt_frames, iou_thr=0.5, name=""):
     """对比单个场景结果与参考标注，返回指标字典。"""
     res = load_result(result)
@@ -193,6 +217,7 @@ def evaluate_result(result, gt_classes, gt_frames, iou_thr=0.5, name=""):
         "mapping": mapping,
         "unmapped_pred_classes": unmapped,
         "class_agree_on_matched": round(class_agree, 4),
+        **_grouping_metrics(conf),
         "overall": round(overall, 4),
         "pred_class_counts": dict(pred_counts.most_common()),
         "review_items": len(review),
@@ -235,6 +260,10 @@ def format_report(results):
                          r["pred_classes"], r["ref_classes"], r["class_inflation"],
                          r["class_agree_on_matched"], r["overall"],
                          "、".join(r["unmapped_pred_classes"]) or "无"))
+        lines.append("  匹配框分组 B³：纯度=%.4f 完整度=%.4f F1=%.4f" % (
+            r["bcubed_precision"], r["bcubed_recall"], r["bcubed_f1"]))
+        lines.append("  异类混并：" + json.dumps(r["mixed_classes"], ensure_ascii=False))
+        lines.append("  同类拆分：" + json.dumps(r["split_classes"], ensure_ascii=False))
         lines.append("  复核：条目=%d 待复核框=%d/%d 比例=%.3f 失败帧=%d 无效kind=%s" % (
             r["review_items"], r["unresolved"], r["boxes_total"], r["review_rate"],
             r["failed_frames"], "、".join(r["invalid_kind_classes"]) or "无"))
