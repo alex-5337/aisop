@@ -229,6 +229,10 @@ class TestFineGrainedEndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], ["包裹"])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 4)
         self.assertEqual(res["stats"]["unresolved"], 0)
+        # 同类轨迹按类聚合为一条轨迹展示，不再按命名候选组拆成多条
+        self.assertEqual(len(res["tracks"]), 1)
+        self.assertEqual(res["tracks"][0]["class"], "包裹")
+        self.assertEqual(len(res["tracks"][0]["members"]), 4)
 
     def test_different_marker_tracks_keep_two_classes(self):
         frames = self._make_seq(2)

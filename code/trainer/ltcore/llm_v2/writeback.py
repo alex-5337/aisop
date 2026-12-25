@@ -73,36 +73,35 @@ def _pick_ref_rep(members):
 
 def _build_tracks_and_review(final_entries, tiny_entries, tiny_unresolved, obs,
                              obs_by_id, failed_frames, onto_issues):
-    """界面兼容的 tracks：只按最终类别把候选组整理成分组展示，不参与任何判断。"""
+    """界面兼容的 tracks：按最终类别聚合为一条轨迹展示（同类已合并），不参与任何判断。"""
     tracks_out = []
     review = []
     tid = 0
     for e in final_entries:
         name = e["name"]
-        for gids in (e.get("cand_members") or ([e["members"]] if e.get("members") else [])):
-            objs = [obs_by_id[i] for i in gids if i in obs_by_id]
-            if not objs:
+        objs = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
+        if not objs:
+            continue
+        objs.sort(key=lambda o: (o["fi"], o["box"][0], o["box"][1]))
+        tid += 1
+        members = [{"frame": o["frame"], "box": list(o["box"]),
+                    "confidence": o.get("confidence", "high")} for o in objs]
+        picked, seen_frames = [], set()
+        for o in sorted(objs, key=lambda o: (
+                str(o.get("confidence") or "high").lower() == "high",
+                float(o.get("sharp") or 0.0), _area(o["box"])), reverse=True):
+            if len(picked) >= 3:
+                break
+            if o["frame"] in seen_frames:
                 continue
-            objs.sort(key=lambda o: (o["fi"], o["box"][0], o["box"][1]))
-            tid += 1
-            members = [{"frame": o["frame"], "box": list(o["box"]),
-                        "confidence": o.get("confidence", "high")} for o in objs]
-            picked, seen_frames = [], set()
-            for o in sorted(objs, key=lambda o: (
-                    str(o.get("confidence") or "high").lower() == "high",
-                    float(o.get("sharp") or 0.0), _area(o["box"])), reverse=True):
-                if len(picked) >= 3:
-                    break
-                if o["frame"] in seen_frames:
-                    continue
-                picked.append(o)
-                seen_frames.add(o["frame"])
-            if not picked:
-                picked = objs[:1]
-            views = [{"frame": o["frame"], "box": list(o["box"]),
-                      "crop": o.get("crop")} for o in picked]
-            tracks_out.append({"track_id": tid, "class": name, "members": members,
-                               "views": views, "review": [], "links": []})
+            picked.append(o)
+            seen_frames.add(o["frame"])
+        if not picked:
+            picked = objs[:1]
+        views = [{"frame": o["frame"], "box": list(o["box"]),
+                  "crop": o.get("crop")} for o in picked]
+        tracks_out.append({"track_id": tid, "class": name, "members": members,
+                           "views": views, "review": [], "links": []})
 
     # 小样本类按类聚合为一条复核轨迹（不再每框一条）
     for te in tiny_entries:
