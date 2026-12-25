@@ -16,8 +16,8 @@ from collections import defaultdict
 
 import numpy as np
 
-from .dictionary import fine_grained_conflict
-from .kindmerge import _aspect_elongation, _box_aspect, _obs_emb, _unit_vec
+from .dictionary import fine_grained_conflict, same_identity_marks
+from .kindmerge import _aspect_elongation, _box_aspect, _obs_emb, _primary_shape, _unit_vec
 from .recheck import (
     _apply_member_changes,
     _confusable_groups,
@@ -36,6 +36,7 @@ PROTO_OUTLIER_SIM = 0.50    # 与所属类原型相似度低于该值视为外�
 PROTO_OUTLIER_MIN_BOXES = 4  # 类内带特征框达到该数量才做离群复核
 
 REBALANCE_LUMA_SCALE = 60.0
+REBALANCE_MIN_SAMPLES = 2    # 单个异常框不能成为全组亮度校正的依据
 REBALANCE_ASPECT_SCALE = 0.35
 REBALANCE_MOVE_FAR = 1.35
 REBALANCE_MOVE_NEAR = 0.9
@@ -61,6 +62,11 @@ def _class_prototypes(entries, obs_by_id):
     return protos
 
 
+def _elongation(obs):
+    # 归一化坐标的宽高分别除过帧宽、帧高，非正方形画面上不能直接比较旋转前后比例。
+    return _aspect_elongation(obs.get("crop_aspect") or _box_aspect(obs.get("box")))
+
+
 def _luma_prototypes(entries, obs_by_id):
     """易混组内按中心亮度 + 旋转不变长短边比中位数建原型。
 
@@ -73,9 +79,8 @@ def _luma_prototypes(entries, obs_by_id):
             nonrigid[e["name"]] = _entry_nonrigid(e)
             ms = [obs_by_id[i] for i in (e.get("members") or []) if i in obs_by_id]
             cs = sorted(float(m["cluma"]) for m in ms if m.get("cluma") is not None)
-            aps = sorted(_aspect_elongation(_box_aspect(m.get("box") or [0, 0, 1, 1]))
-                         for m in ms)
-            if cs and aps:
+            aps = sorted(_elongation(m) for m in ms)
+            if len(cs) >= REBALANCE_MIN_SAMPLES:
                 proto[e["name"]] = (cs[len(cs) // 2], aps[len(aps) // 2])
         if len(proto) < 2:
             continue
@@ -99,6 +104,7 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
         if len(protos) < 2 and not luma_of:
             break
         meta_of = {e["name"]: e.get("meta") or {} for e in entries}
+        shape_of = {n: _primary_shape(meta.get("form")) for n, meta in meta_of.items()}
         names = list(protos)
         idx_of = {n: i for i, n in enumerate(names)}
         mat = (np.stack([protos[n]["vec"] for n in names], axis=0)
@@ -114,6 +120,7 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                 if o is None:
                     continue
                 handled = False
+                sims = None
                 v = _obs_emb(o)
                 if mat is not None and cur in protos and v is not None:
                     cur_idx = idx_of[cur]
@@ -125,6 +132,8 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                     second_idx = int(order[1])
                     second_sim = float(sims[second_idx])
                     cur_sim = float(sims[cur_idx])
+                    if best == cur and cur_sim - second_sim >= PROTO_MATCH_MARGIN:
+                        handled = cur_sim >= PROTO_MATCH_SIM
                     if best != cur:
                         margin = best_sim - second_sim
                         gap = best_sim - cur_sim
@@ -163,8 +172,7 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                 if cur in luma_of and o.get("cluma") is not None:
                     gnames, proto, nonrigid = luma_of[cur]
                     cl = float(o["cluma"])
-                    le = math.log(max(_aspect_elongation(
-                        _box_aspect(o.get("box") or [0, 0, 1, 1])), 1e-6))
+                    le = math.log(_elongation(o))
                     ds = {}
                     for n in gnames:
                         luma_part = abs(cl - proto[n][0]) / REBALANCE_LUMA_SCALE
@@ -177,10 +185,18 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                     others = sorted((n for n in gnames if n != cur), key=lambda n: ds[n])
                     if others:
                         best = others[0]
+                        # 亮度不足以推翻形态证据，跨品类移动还须得到原框品类支持。
+                        if (o.get("kind") and meta_of[cur].get("kind") != meta_of[best].get("kind")
+                                and o["kind"] != meta_of[best].get("kind")):
+                            continue
+                        shape = _primary_shape((o.get("meta") or {}).get("form"))
+                        if shape != "unknown" and shape == shape_of[cur] and shape != shape_of[best]:
+                            continue
+                        if sims is not None and best in protos and sims[idx_of[best]] < cur_sim:
+                            continue
                         if (luma_susp and ds[best] < REBALANCE_MOVE_NEAR
                                 and ds[best] * REBALANCE_MOVE_RATIO < ds[cur]
-                                and not fine_grained_conflict(cur, meta_of.get(cur),
-                                                              best, meta_of.get(best))):
+                                and same_identity_marks(cur, meta_of[cur], best, meta_of[best])):
                             reb_out[cur].add(oid)
                             reb_in[best].add(oid)
                             round_reb += 1
@@ -213,15 +229,16 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
 def run_deterministic_consistency(entries, obs_by_id, auto_add=True, on_log=None,
                                   project_root=None, img_cache=None, instances=None):
     """确定性一致性兜底（零 token）：外观原型重分配/离群转复核 + 跨帧实例类别冲突处理。"""
-    stats = {"proto_reassigned": 0, "proto_reviewed": 0,
+    stats = {"proto_reassigned": 0, "proto_reviewed": 0, "recheck_rebalanced": 0,
              "entity_reassigned": 0, "entity_reviewed": 0}
     if not entries:
         return entries, stats
     try:
-        entries, moved, reviewed, _reb = _appearance_consistency(
+        entries, moved, reviewed, rebalanced = _appearance_consistency(
             entries, obs_by_id, drop_empty=auto_add, on_log=on_log)
         stats["proto_reassigned"] = moved
         stats["proto_reviewed"] = reviewed
+        stats["recheck_rebalanced"] = rebalanced
     except Exception as ex:
         if on_log:
             on_log("框级外观一致性跳过：%s" % str(ex)[:120])

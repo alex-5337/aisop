@@ -28,6 +28,56 @@ def _entry(name, ids):
 
 
 class TestAppearanceConsistency(unittest.TestCase):
+    def test_luma_change_to_third_kind_requires_other_evidence(self):
+        entries, obs, stray = self._luma_scene(with_emb=True)
+        obs[stray]["kind"] = "盒"
+        out, _, _, rebalanced = cs._appearance_consistency(entries, obs)
+        self.assertEqual(rebalanced, 0)
+        self.assertIn(stray, out[2]["members"])
+
+    def test_luma_keeps_confirmed_flat_shape_under_different_lighting(self):
+        entries, obs, stray = self._luma_scene(with_emb=False)
+        obs[stray]["meta"]["form"] = "扁平薄板"
+        out, _, _, rebalanced = cs._appearance_consistency(entries, obs)
+        self.assertEqual(rebalanced, 0)
+        self.assertIn(stray, out[2]["members"])
+
+    def test_deterministic_stats_include_luma_moves(self):
+        entries, obs, stray = self._luma_scene(with_emb=False)
+        out, stats = cs.run_deterministic_consistency(entries, obs, instances=[])
+        self.assertEqual(stats["recheck_rebalanced"], 1)
+        self.assertIn(stray, out[0]["members"])
+
+    def test_crop_aspect_uses_pixels_after_rotation(self):
+        entries, obs, _ = self._luma_scene(with_emb=False)
+        for o in obs.values():
+            o["crop_aspect"] = 3.0 if o["id"] % 2 else 1 / 3
+        _, prototypes, _ = cs._luma_prototypes(entries, obs)["长条纸包"]
+        self.assertEqual(prototypes["长条纸包"][1], 3.0)
+
+    def test_luma_cannot_override_agreeing_kind_and_name(self):
+        entries, obs, stray = self._luma_scene(with_emb=True)
+        obs[stray]["kind"] = "包"
+        out, _, _, rebalanced = cs._appearance_consistency(entries, obs)
+        self.assertEqual(rebalanced, 0)
+        self.assertIn(stray, out[2]["members"])
+
+    def test_rebalance_does_not_override_clear_embedding_evidence(self):
+        entries, obs, stray = self._luma_scene(with_emb=True)
+        for i, entry in enumerate(entries):
+            for oid in entry["members"]:
+                obs[oid]["emb"] = np.eye(len(entries), dtype="float32")[i]
+        out, moved, reviewed, rebalanced = cs._appearance_consistency(entries, obs)
+        self.assertEqual((moved, reviewed, rebalanced), (0, 0, 0))
+        self.assertIn(stray, out[2]["members"])
+
+    def test_single_sample_is_not_a_rebalance_prototype(self):
+        entries, obs, stray = self._luma_scene(with_emb=False)
+        entries[0]["members"] = entries[0]["members"][:1]
+        out, _, _, rebalanced = cs._appearance_consistency(entries, obs)
+        self.assertEqual(rebalanced, 0)
+        self.assertIn(stray, out[2]["members"])
+
     def test_prototype_reassign_moves_box_to_closer_prototype(self):
         obs_by_id = {
             1: _obs(1, [1.0, 0.0]), 2: _obs(2, [1.0, 0.0]),

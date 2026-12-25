@@ -124,9 +124,15 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["stats"]["merged_kinds"], 8)
         self.assertEqual(res["stats"]["merged_failed"], 0)
         self.assertEqual(res["names"], ["测试纸包"])
+        self.assertEqual(res["kinds"], ["包"])
         self.assertEqual(res["meta"]["测试纸包"]["kind"], "包")
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 8)
         self.assertEqual(res["stats"]["unresolved"], 0)
+
+    def test_empty_batch_only_lists_kinds_of_retained_classes(self):
+        res = annotate_v2({"model": "fake"}, [], existing_classes=["长条纸包"],
+                          existing_meta={"长条纸包": {"kind": "包"}}, kinds=["包", "线缆"])
+        self.assertEqual(res["kinds"], ["包"])
 
     def test_invalid_kind_goes_review_not_labeled(self):
         frames = self._make_seq(1, sub="vid_badkind")

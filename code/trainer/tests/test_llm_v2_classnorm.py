@@ -21,6 +21,15 @@ EX_DESC = {"长条纸包": "用牛皮纸和胶带包裹的细长圆柱状包装�
 
 
 class TestReuseExistingName(unittest.TestCase):
+    def test_similar_parts_keep_distinct_marks_and_handedness(self):
+        meta = EX_META["块状连接配件"]
+        for name, existing in [("带R标识塑料件", "带S标识塑料件"),
+                               ("左向安装卡扣", "右向安装卡扣"),
+                               ("带T标识支架", "塑料支架")]:
+            with self.subTest(name=name):
+                self.assertEqual(classnorm.match_existing_name(
+                    name, meta, "", [existing], {existing: meta}, {}), "")
+
     def test_same_essence_reuses_canonical_name(self):
         got = classnorm.match_existing_name(
             "长条包",

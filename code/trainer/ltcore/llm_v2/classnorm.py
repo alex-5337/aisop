@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 
+from .dictionary import same_identity_marks
 from .kindmerge import attr_similarity, _material_cat, _primary_shape
 
 REUSE_MIN_SCORE = 0.30        # 新类复用既有规范名的最低综合分
@@ -77,6 +78,8 @@ def match_existing_name(name, meta, desc, existing_names, existing_meta, existin
         if not en or en == name:
             continue
         em = ex_meta.get(en) or {}
+        if not same_identity_marks(name, meta, en, em):
+            continue
         mat_ex = _material_cat(em)
         shape_ex = _primary_shape(em.get("form", ""))
         if mat_new != "unknown" and mat_ex != "unknown" and mat_new != mat_ex:

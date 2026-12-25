@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
+from statistics import median
 
 import numpy as np
 from PIL import Image
@@ -14,7 +16,8 @@ from .geometry import _run_pool
 from .prompts import CLASS_MERGE_PROMPT, build_class_merge_prompt
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .dictionary import (_definition_of, normalize_kind, fine_grained_conflict,
-                         handedness_of, is_package_material, label_content_of)
+                         handedness_of, is_package_material, label_content_of,
+                         same_identity_marks)
 from .kindmerge import (
     EMB_MATCH_MIN,
     parse_kind_classes,
@@ -26,8 +29,10 @@ from .kindmerge import (
     _box_aspect,
     _aspect_bin_value,
     _aspects_compatible,
+    _aspect_elongation,
     _mean_emb,
     is_nonrigid_form,
+    material_cats,
 )
 from ._shared import (
     MAX_MERGE_IMAGES,
@@ -46,6 +51,22 @@ GLOBAL_IMG_DIST = 45
 GLOBAL_BOX_IOU = 0.35
 MAX_GLOBAL_MERGE_GROUP = 12
 GLOBAL_SAMPLES_PER_CLASS = 3
+MARK_MIN_SIM = 0.92
+MARK_MIN_VIEWS = 2
+PRINT_MIN_SIM = 0.96
+PRINT_MAX_HASH_DIST = 32
+PRINT_TYPES = ("二维码", "条码")
+STRUCTURE_MIN_FRAMES = 8
+STRUCTURE_MIN_SHARE = 0.70
+STRUCTURE_MAX_OTHER_SHARE = 0.30
+STRUCTURE_FEATURES = (
+    ("接头", "插头", "接口", "连接头", "端子", "磁环", "接线盒"),
+    ("通孔", "安装孔", "圆孔", "孔洞"),
+    ("卡槽", "凹槽", "沟槽"),
+    ("分隔", "分格", "隔层"),
+    ("把手", "提手", "手柄"),
+)
+STRUCTURE_NEGATION = re.compile(r"(?:无|不带|未见|没有|看不清)[^，,、。；]*")
 
 
 def _inherit_fine_grained(target, other):
@@ -391,11 +412,96 @@ def _class_merge_job(cfg, group, merged, obs_by_id, samples_per, img_cache,
     return obj
 
 
-def _lenient_conflict(entries, obs_by_id):
-    """同品类合并的窄否决：只拦标签/手性内容不同（含有无之别）与单根/多股成束冲突。"""
+def _distinct_structures(a, b, obs_by_id):
+    """多次同帧出现、实测长短边比不同且结构特征稳定分离，才否决同义归并。"""
+    groups = [[obs_by_id[i] for i in e["members"]
+               if i in obs_by_id and obs_by_id[i].get("crop_aspect")] for e in (a, b)]
+    frames = [{o["frame"] for o in group} for group in groups]
+    if len(frames[0] & frames[1]) < STRUCTURE_MIN_FRAMES:
+        return False
+    aspects = [median(_aspect_elongation(o["crop_aspect"]) for o in group)
+               for group in groups]
+    if _aspects_compatible(*aspects):
+        return False
+    descriptions = [[STRUCTURE_NEGATION.sub("", o["meta"].get("structure", ""))
+                     for o in group] for group in groups]
+    for words in STRUCTURE_FEATURES:
+        shares = [sum(any(w in text for w in words) for text in row) / len(row)
+                  for row in descriptions]
+        if max(shares) >= STRUCTURE_MIN_SHARE and min(shares) <= STRUCTURE_MAX_OTHER_SHARE:
+            return True
+    return False
+
+
+def _matching_print_views(generic, printed, obs_by_id):
+    """可见标签但未读出码型时，两侧至少各两帧有近重复图，且泛称类不得混入其他外观。"""
+    gm, pm = generic["meta"], printed["meta"]
+    if (not gm.get("kind") or gm["kind"] != pm.get("kind")
+            or _material_cat(gm) != _material_cat(pm)
+            or handedness_of(generic["name"], gm) != handedness_of(printed["name"], pm)):
+        return False
+    views = [[obs_by_id[i] for i in e["members"]] for e in (generic, printed)]
+    matched = set()
+    for o in views[0]:
+        close = {p["frame"] for p in views[1]
+                 if _hash_dist_safe(o.get("hash"), p.get("hash")) <= PRINT_MAX_HASH_DIST}
+        if not close:
+            return False
+        matched.update(close)
+    return len(matched) >= MARK_MIN_VIEWS
+
+
+def merge_marked_variants(entries, obs_by_id, on_log=None):
+    """对明确编号相同或漏读码型的分散类别，以多视图和逐框材质证据核对。"""
+    by_mark = defaultdict(list)
+    for e in entries:
+        mark = label_content_of(e["name"], e.get("meta"))
+        if mark and not is_package_material(e["name"], e.get("meta")):
+            by_mark[mark].append(e)
+    pairs = []
+    for mark, group in by_mark.items():
+        if mark.isascii() and mark.isalnum() and len(group) == 2:
+            a, b = sorted(group, key=lambda e: -len(e["members"]))
+            pairs.append((a, b, False))
+    printed = [e for mark in PRINT_TYPES for e in by_mark.get(mark, [])]
+    for b in by_mark.get("标签", []):
+        matches = [a for a in printed if _matching_print_views(b, a, obs_by_id)]
+        if len(matches) == 1:
+            pairs.append((matches[0], b, True))
+    absorbed = set()
+    for a, b, inferred_print in pairs:
+        if _lenient_conflict([a, b], obs_by_id, inferred_print=inferred_print):
+            continue
+        sa, sb = _class_summary(a, obs_by_id), _class_summary(b, obs_by_id)
+        if sa["shape"] == "unknown" or sa["shape"] != sb["shape"]:
+            continue
+        threshold = PRINT_MIN_SIM if inferred_print else MARK_MIN_SIM
+        if sa["emb"] is None or sb["emb"] is None or float(sa["emb"] @ sb["emb"]) < threshold:
+            continue
+        views = [[obs_by_id[i] for i in e["members"]] for e in (a, b)]
+        frames = [{o["frame"] for o in row} for row in views]
+        if frames[0] & frames[1]:
+            continue
+        if any(len({o["frame"] for o in row if o.get("emb") is not None}) < MARK_MIN_VIEWS
+               for row in views):
+            continue
+        if any(sum(sa["mat"] in material_cats(o["meta"].get("material")) for o in row)
+               <= len(row) / 2 for row in views):
+            continue
+        _absorb_entry(a, b)
+        absorbed.add(b["name"])
+        if on_log:
+            on_log("标识及裁图一致：「%s」并入「%s」" % (b["name"], a["name"]))
+    return [e for e in entries if e["name"] not in absorbed]
+
+
+def _lenient_conflict(entries, obs_by_id, *, inferred_print=False):
+    """同品类合并时核对标识、手性、包装形态和多帧稳定的结构差异。"""
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             ea, eb = entries[i], entries[j]
+            if _distinct_structures(ea, eb, obs_by_id):
+                return True
             packaging_pair = (is_package_material(ea.get("name"), ea.get("meta"))
                               and is_package_material(eb.get("name"), eb.get("meta")))
             if packaging_pair:
@@ -407,17 +513,8 @@ def _lenient_conflict(entries, obs_by_id):
                 sb = _primary_shape((eb.get("meta") or {}).get("form", ""))
                 if sa != "unknown" and sb != "unknown" and sa != sb:
                     return True
-            la = label_content_of(ea.get("name"), ea.get("meta"))
-            lb = label_content_of(eb.get("name"), eb.get("meta"))
-            if not packaging_pair and (la or lb) and la != lb:
-                ba = str(ea.get("name") or "") + " " + str((ea.get("meta") or {}).get("structure") or "")
-                bb = str(eb.get("name") or "") + " " + str((eb.get("meta") or {}).get("structure") or "")
-                # 组合/多视图标识（如 T、H 同件）与单标识兼容；清晰不同字母标签仍否决
-                if not (la and lb and (la in bb or lb in ba)):
-                    return True
-            ha = handedness_of(ea.get("name"), ea.get("meta"))
-            hb = handedness_of(eb.get("name"), eb.get("meta"))
-            if (ha or hb) and ha != hb:
+            if not inferred_print and not same_identity_marks(
+                    ea.get("name"), ea.get("meta"), eb.get("name"), eb.get("meta")):
                 return True
     singles = bundles = 0
     for e in entries:
@@ -478,6 +575,7 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
                     srcs.append(si)
             if srcs:
                 new_specs.append((cl, srcs))
+        proposed = Counter(_class_name_key(cl["name"]) for cl, _ in new_specs)
         new_entries = []
         for cl, srcs in new_specs:
             src_entries = [merged[group[si]] for si in srcs]
@@ -516,6 +614,13 @@ def _apply_global_merge(merged, group_results, groups, obs_by_id, kind_list,
                                 key=lambda e: len(e.get("members") or []), reverse=True)
             primary = src_sorted[0]
             pmeta = primary.get("meta") or {}
+            # 整组描述包含被否决的形态；重名也会让后续同名归并绕过否决。
+            key = _class_name_key(cl["name"])
+            if (len(src_entries) != len(srcs) or proposed[key] > 1
+                    or not same_identity_marks(primary["name"], pmeta, cl["name"], cl.get("meta"))
+                    or any(si not in srcs and _class_name_key(merged[j]["name"]) == key
+                           for si, j in enumerate(group))):
+                cl = primary
             default_kind = str(primary.get("bucket_kind") or pmeta.get("kind") or "").strip()
             cl_meta = cl.get("meta") or {}
             raw_kind = str(cl_meta.get("kind") or "").strip()

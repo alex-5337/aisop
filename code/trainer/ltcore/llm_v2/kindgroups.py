@@ -25,6 +25,7 @@ from .globalmerge import (
     _class_prompt_line,
     _class_summary,
     _merge_same_name,
+    merge_marked_variants,
 )
 from .imaging import _obs_crop_im, _prep_llm_crop
 from .kindmerge import EMB_MATCH_MIN, _hash_dist_safe, parse_kind_classes
@@ -280,7 +281,8 @@ def _apply_kind_group(group, obj, entries, obs_by_id, kind_list, kinds_new,
             if si in remap and remap[si] not in srcs:
                 srcs.append(remap[si])
         if srcs:
-            out_classes.append({**cl, "sources": srcs})
+            # 解析后的标准字段是 groups。另写 sources 会让二次解析仍读到剔除前的旧编号。
+            out_classes.append({**cl, "groups": srcs})
     if not out_classes:
         return [entries[i] for i in group], dropped_any
     kept_entries = [entries[group[si]] for si in kept_local]
@@ -302,6 +304,7 @@ def merge_kind_groups(cfg, entries, obs_by_id, kind_list, kinds_new, img_cache,
              "dropped_classes": 0, "dropped_boxes": 0}
     dropped_out = []
     entries = _merge_same_name(list(entries or []))
+    input_classes = len(entries)
     if len(entries) > 1:
         for _round in range(2):
             job_groups = _cross_groups(entries, obs_by_id)
@@ -361,8 +364,9 @@ def merge_kind_groups(cfg, entries, obs_by_id, kind_list, kinds_new, img_cache,
         stats["dropped_classes"] += 1
         stats["dropped_boxes"] += len(de.get("members") or [])
     entries = _merge_same_name([e for e in entries if e.get("members")])
+    entries = merge_marked_variants(entries, obs_by_id, on_log)
     if on_log and (stats["groups"] or stats["dropped_classes"]):
         on_log("定名后合并完成：%d 组调用，%d 类 → %d 类（剔除假类 %d 类/%d 框）"
-               % (stats["calls"], stats["groups"], len(entries),
+               % (stats["calls"], input_classes, len(entries),
                   stats["dropped_classes"], stats["dropped_boxes"]))
     return entries, dropped_out, stats

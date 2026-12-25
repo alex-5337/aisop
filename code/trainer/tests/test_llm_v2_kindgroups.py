@@ -6,6 +6,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 _TRAINER = Path(__file__).resolve().parent.parent  # code/trainer
 if str(_TRAINER) not in sys.path:
     sys.path.insert(0, str(_TRAINER))
@@ -62,6 +64,125 @@ class TestKindGroupPrompt(unittest.TestCase):
 
 
 class TestMergeKindGroups(unittest.TestCase):
+    def test_generic_label_needs_unique_matching_views_to_inherit_print_type(self):
+        for case in ("同图样", "缺少第二视图", "条码不同", "同帧", "多个候选", "无图"):
+            with self.subTest(case=case):
+                obs = {i: _obs(i, str(i), "线缆", "塑料", "细长条") for i in range(6)}
+                for o in obs.values():
+                    o["emb"] = [1, 0]
+                    if case != "无图":
+                        o["hash"] = np.zeros((16, 16), dtype=bool)
+                if case == "缺少第二视图":
+                    obs[1]["hash"][:] = True
+                if case == "同帧":
+                    obs[2]["frame"] = obs[0]["frame"]
+                generic = "带条码线缆" if case == "条码不同" else "带标签线缆"
+                entries = [_entry(generic, [0, 1], "线缆", "塑料", "长条"),
+                           _entry("带二维码线缆", [2, 3], "线缆", "塑料", "长条")]
+                if case == "多个候选":
+                    entries.append(_entry("带条码线缆", [4, 5], "线缆", "塑料", "长条"))
+                out, _, _ = kindgroups.merge_kind_groups(
+                    {}, entries, obs, ["线缆"], [], {}, None, lambda *_: {}, 1, _Cancel())
+                if case == "同图样":
+                    self.assertEqual([(e["name"], e["members"]) for e in out],
+                                     [("带二维码线缆", [0, 1, 2, 3])])
+                else:
+                    self.assertEqual([e["members"] for e in out],
+                                     [[0, 1], [2, 3], [4, 5]] if case == "多个候选"
+                                     else [[0, 1], [2, 3]])
+
+    def test_partial_veto_retains_only_accepted_shape_and_aliases(self):
+        entries = [_entry("扁平纸包", [1, 2]), _entry("长条纸包", [3], form="长条柱状")]
+        obs = {i: _obs(i, str(i)) for i in (1, 2, 3)}
+        reply = {"classes": [{"name": "纸包", "sources": [1, 2],
+                              "aliases": ["长条纸包"], "meta": {"form": "扁平矩形/长条柱状"}}]}
+        out, _ = kindgroups._apply_kind_group([0, 1], reply, entries, obs, ["包"], [], [])
+        flat = next(e for e in out if e["members"] == [1, 2])
+        self.assertEqual((flat["name"], flat["meta"]["form"]), ("扁平纸包", "扁平矩形"))
+        self.assertNotIn("长条纸包", flat["aliases"])
+
+    def test_duplicate_proposed_name_cannot_join_distinct_shapes(self):
+        entries = [_entry("扁平纸包", [1]), _entry("长条纸包", [2], form="长条柱状")]
+        obs = {i: _obs(i, str(i)) for i in (1, 2)}
+        reply = {"classes": [{"name": "纸包", "sources": [1]},
+                             {"name": "纸包", "sources": [2]}]}
+        out, _ = kindgroups._apply_kind_group([0, 1], reply, entries, obs, ["包"], [], [])
+        self.assertEqual({e["name"]: e["members"] for e in out},
+                         {"扁平纸包": [1], "长条纸包": [2]})
+
+    def test_repeated_structure_and_shape_difference_prevents_merge(self):
+        for structure, different in [("端部带插头", True), ("无插头", False)]:
+            obs = {}
+            for i in range(20):
+                o = _obs(i, str(i % 10), "线缆", "塑料", "细长条")
+                o["meta"]["structure"] = "单根" if i < 10 else structure
+                o["crop_aspect"] = 1 if i < 10 else 0.3
+                obs[i] = o
+            entries = [_entry("连接线", range(10), "线缆", "塑料"),
+                       _entry("带插头线缆", range(10, 20), "线缆", "塑料")]
+            reply = {"classes": [{"name": "连接线", "sources": [1, 2]}]}
+            out, _ = kindgroups._apply_kind_group([0, 1], reply, entries, obs, ["线缆"], [], [])
+            self.assertEqual([len(e["members"]) for e in out], [10, 10] if different else [20])
+
+    def test_same_mark_and_close_crops_reunite_only_compatible_fragments(self):
+        for case in ("同物", "同帧", "异形", "异材", "不同标识", "不同外观", "无特征"):
+            with self.subTest(case=case):
+                ids = [1, 2, 3, 4]
+                obs = {i: _obs(i, str(i), "支架", "塑料", "弧形长条") for i in ids}
+                for i in ids:
+                    if case != "无特征":
+                        obs[i]["emb"] = [0, 1] if case == "不同外观" and i > 2 else [1, 0]
+                if case == "同帧":
+                    obs[3]["frame"] = obs[1]["frame"]
+                if case == "异材":
+                    for i in (3, 4):
+                        obs[i]["meta"]["material"] = "金属"
+                first = _entry("带U标识弧形支架", [1, 2], "支架", "塑料", "长条弧形")
+                name = "带T标识弧形板" if case == "不同标识" else "带U标识弧形板"
+                second = _entry(name, [3, 4], "配件", "金属",
+                                "块状" if case == "异形" else "长条形")
+                out, _, _ = kindgroups.merge_kind_groups(
+                    {}, [first, second], obs, ["支架", "配件"], [], {}, None,
+                    lambda *_: {}, 1, _Cancel())
+                expected = [ids] if case == "同物" else [[1, 2], [3, 4]]
+                self.assertEqual([e["members"] for e in out], expected)
+                if case == "同物":
+                    self.assertEqual(out[0]["name"], first["name"])
+                    self.assertIn(name, out[0]["aliases"])
+
+    def test_dropped_middle_candidate_keeps_source_indices(self):
+        names = ["弧形支架", "背景碎片", "方形底座", "弧形托架"]
+        entries = [_entry(n, [i], "配件", "塑料") for i, n in enumerate(names)]
+        obs = {i: _obs(i, str(i), "配件", "塑料") for i in range(len(names))}
+        reply = {"classes": [{"name": "弧形支架", "sources": [1, 4]},
+                             {"name": "方形底座", "sources": [3]}], "dropped": [2]}
+        dropped = []
+        out, changed = kindgroups._apply_kind_group(
+            list(range(len(names))), reply, entries, obs, ["配件"], [], dropped)
+        self.assertTrue(changed)
+        self.assertEqual([e["members"] for e in dropped], [[1]])
+        self.assertEqual({e["name"]: e["members"] for e in out},
+                         {"弧形支架": [0, 3], "方形底座": [2]})
+
+    def test_rename_cannot_recombine_vetoed_marker(self):
+        entries = [_entry("带T标识支架", [1, 2], "支架", "塑料"),
+                   _entry("带U标识支架", [3], "支架", "塑料")]
+        obs = {i: _obs(i, str(i), "支架", "塑料") for i in range(1, 4)}
+        reply = {"classes": [{"name": "带U标识支架", "sources": [1, 2],
+                              "meta": {"structure": "带U标识"}}]}
+        out, _ = kindgroups._apply_kind_group([0, 1], reply, entries, obs, ["支架"], [], [])
+        self.assertEqual({e["name"]: e["members"] for e in out},
+                         {"带T标识支架": [1, 2], "带U标识支架": [3]})
+
+    def test_substring_marker_cannot_merge_different_codes(self):
+        entries = [_entry("带R标识支架", [1], "支架", "塑料"),
+                   _entry("带RS标识支架", [2], "支架", "塑料")]
+        obs = {i: _obs(i, str(i), "支架", "塑料") for i in (1, 2)}
+        reply = {"classes": [{"name": "带R标识支架", "sources": [1, 2]}]}
+        out, _ = kindgroups._apply_kind_group([0, 1], reply, entries, obs, ["支架"], [], [])
+        self.assertEqual({e["name"]: e["members"] for e in out},
+                         {"带R标识支架": [1], "带RS标识支架": [2]})
+
     def test_merges_cross_kind_same_label_white_strip_entries(self):
         obs_by_id = {1: _obs(1, "f1", kind="支架", mat="硬塑料", form="长条", func="支撑固定"),
                      2: _obs(2, "f2", kind="配件", mat="硬塑料", form="长条", func="支撑固定")}

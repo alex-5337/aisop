@@ -36,7 +36,7 @@ def _load_obs_hashes(obs_list, project_root, img_cache, w, cancel, on_log, progr
             im = _obs_crop_im(o, img_cache, project_root)
             if im is None:
                 return None, 0.0, None
-            return _ahash(im), float(_crop_sharpness(im)), _center_luma(im)
+            return _ahash(im), float(_crop_sharpness(im)), _center_luma(im), im.width / im.height
         except Exception:
             return None, 0.0, None
 
@@ -47,6 +47,7 @@ def _load_obs_hashes(obs_list, project_root, img_cache, w, cancel, on_log, progr
         if isinstance(r, tuple) and len(r) >= 2:
             o["hash"], o["sharp"] = r[0], r[1]
             o["cluma"] = r[2] if len(r) >= 3 else None
+            o["crop_aspect"] = r[3] if len(r) >= 4 else None
         else:
             o["hash"], o["sharp"], o["cluma"] = None, 0.0, None
 

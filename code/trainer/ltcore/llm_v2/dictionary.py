@@ -100,6 +100,15 @@ def label_content_of(name, meta=None):
     return ""
 
 
+def same_identity_marks(name_a, meta_a, name_b, meta_b):
+    """复用名称时不能丢掉或凭空添加手性、标识。软包装的表面标记除外。"""
+    if handedness_of(name_a, meta_a) != handedness_of(name_b, meta_b):
+        return False
+    if is_package_material(name_a, meta_a) and is_package_material(name_b, meta_b):
+        return True
+    return label_content_of(name_a, meta_a) == label_content_of(name_b, meta_b)
+
+
 def fine_grained_conflict(name_a, meta_a, name_b, meta_b):
     """细粒度物料归并/改类否决：双方均已判定且手性/标签内容不同即 True。
 

@@ -88,10 +88,11 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     existing_desc = dict(existing_desc or {})
     existing_meta = dict(existing_meta or {})
     if not images:
+        hierarchy = build_hierarchy(existing_names, existing_meta, kinds_in)
         return {"names": list(existing_names), "desc": {}, "meta": {}, "aliases": {},
                 "v2": True, "track_group_v": 2, "frames": {}, "tracks": [], "dictionary": [],
-                "review": [], "stats": {}, "keyframes": [], "kinds": kinds_in, "kinds_new": [],
-                "hierarchy": build_hierarchy(existing_names, existing_meta, kinds_in)}
+                "review": [], "stats": {}, "keyframes": [], "kinds": list(hierarchy["groups"]),
+                "kinds_new": [], "hierarchy": hierarchy}
     if progress is not None:
         progress.clear()
         progress.update({"stage": "confirm", "label": "找框与品类确认 · 找框",
@@ -443,7 +444,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         assigned_boxes += 1
 
     # 只把最终保留类别实际使用的合法品类写入项目词表（被合并/转复核的候选 kind 不再落库）
-    persist_kinds = [k for k in dict.fromkeys(used_kinds) if k and not is_invalid_kind(k)]
+    hierarchy = build_hierarchy(final_names, meta_out, kinds_final)
+    persist_kinds = list(hierarchy["groups"])
     final_kind_set = set(persist_kinds)
     final_kinds_new = [k for k in kinds_new if k in final_kind_set]
     if cache is not None and pid:
@@ -485,7 +487,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "diffusion_tracks": 0,
         "recheck_reassigned": 0,
         "recheck_reviewed": 0,
-        "recheck_rebalanced": 0,
+        "recheck_rebalanced": cons.get("recheck_rebalanced", 0),
         "entity_reassigned": cons.get("entity_reassigned", 0),
         "entity_reviewed": cons.get("entity_reviewed", 0),
         "multi_object_dropped": len(dropped_multi),
@@ -511,8 +513,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "v2": True,
         "track_group_v": 2,
         "keyframes": [],
-        "kinds": kinds_final,
+        "kinds": persist_kinds,
         "kinds_new": list(final_kinds_new),
-        "hierarchy": build_hierarchy(final_names, meta_out, kinds_final),
+        "hierarchy": hierarchy,
         "video_inventory": video_inv_mats,
     }
