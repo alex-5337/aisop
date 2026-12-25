@@ -33,7 +33,9 @@ MAX_VIEWS_KEEP = 3
 
 _ACCIDENTAL_COLORS = ("红", "橙", "黄", "绿", "青", "蓝", "紫", "白", "黑", "灰", "棕", "褐", "粉")
 _PACK_MODIFIERS = ("胶带封装", "胶带封口", "胶带捆扎", "胶带缠绕", "胶带封合",
-                   "牛皮纸胶带", "牛皮纸包装", "牛皮纸", "条纹")
+                   "牛皮纸胶带", "牛皮纸包装", "牛皮纸", "条纹",
+                   "密封", "封口", "封合", "封边", "折叠", "揉皱", "压皱", "压扁", "敞口")
+_PAPER_MATERIALS = ("牛皮纸", "瓦楞纸", "纸质", "白纸", "黄纸")
 _COMPOUND_RE = re.compile(r"(?:内物品|内含物|内部物品|箱内物品|组合场景)")
 
 
@@ -157,6 +159,15 @@ def canonical_class_name(name):
             cand = base.replace(tok, "").strip()
             if len(cand) >= 2:
                 n = cand
+                break
+    if len(n) < 2:
+        # 材质前缀 + 单字品类词（如 牛皮纸包）→ 保留「纸+品类」的简洁名（纸包）
+        for mat in _PAPER_MATERIALS:
+            if base.startswith(mat) and len(base) > len(mat):
+                rest = base[len(mat):].strip()
+                cand = ("纸" + rest) if len(rest) == 1 else rest
+                if len(cand) >= 2:
+                    n = cand
                 break
     return n if len(n) >= 2 else orig
 

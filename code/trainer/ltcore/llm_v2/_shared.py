@@ -1,6 +1,8 @@
 """跨阶段共用的类条目工具：命名匹配、代表框与样例图挑选、中位框与去重追加。"""
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 from ..config import is_invalid_kind
@@ -110,8 +112,18 @@ def _image_range_label(start, count):
     return "第%d~%d张" % (start, start + count - 1)
 
 
+_KEY_LABEL_SHIZI_RE = re.compile(r"([A-Za-z0-9]+)标识")
+_KEY_LABEL_BIAO_RE = re.compile(r"([A-Za-z0-9]+)标(?![签字识牌记志准])")
+
+
 def _class_name_key(name):
-    return canonical_class_name(name).replace("型", "")
+    """归并用的类名归一键：在规范名基础上抹平写法差异（V标/V标签、带X标识/X标识、型）。"""
+    s = canonical_class_name(name).replace("型", "")
+    s = _KEY_LABEL_SHIZI_RE.sub(r"\1标签", s)
+    s = _KEY_LABEL_BIAO_RE.sub(r"\1标签", s)
+    if s.startswith("带") and len(s) >= 3:
+        s = s[1:]
+    return s
 
 
 def _append_unique(dst, items):
