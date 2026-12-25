@@ -251,7 +251,10 @@ class LibraryMixin:
         self.list_title.configure(text=f"图片列表 {len(self.images)} 张")
 
     def load_image(self, idx):
-        # 手动切图时停掉未播完的幻灯片动画与队列，不抢用户的浏览
+        # 手动切图时停掉未播完的幻灯片动画、轨迹播放与队列，不抢用户的浏览
+        stop_play = getattr(self, "_track_play_stop", None)
+        if stop_play is not None and not getattr(self, "_track_play_nav", False):
+            stop_play()
         self._stop_slides()
         if self.dirty:
             self.save_labels(silent=True)

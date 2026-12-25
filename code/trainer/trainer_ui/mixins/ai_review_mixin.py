@@ -1,7 +1,7 @@
 """AI 浏览与词表：品类词表维护窗口与轨迹浏览窗口。"""
 
 import tkinter as tk
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 from ltcore.llm import _crop_rect, _padded_rect
 from ltcore.llm_v2 import is_invalid_kind, is_valid_new_kind, normalize_kind
 from pathlib import Path
@@ -9,6 +9,20 @@ from tkinter import messagebox, ttk
 
 from .. import theme
 from ..theme import FONT_B, FONT_H, FONT_S
+
+TRACK_PLAY_INTERVAL_MS = 300  # 轨迹逐帧播放节拍（毫秒）
+
+
+def _track_play_frames(members, fmap):
+    """按成员出现顺序提取可定位的唯一帧名（去重，过滤当前项目不存在的帧）。"""
+    out, seen = [], set()
+    for m in members or []:
+        fr = m.get("frame")
+        if not fr or fr in seen or fr not in fmap:
+            continue
+        seen.add(fr)
+        out.append(fr)
+    return out
 
 
 class AiReviewMixin:
@@ -219,7 +233,8 @@ class AiReviewMixin:
 
     def _show_tracks_win(self):
         """轨迹浏览：全部短轨列表（类/框数/帧范围/复核），选中看最佳视角与成员裁剪，
-        双击或「跳到首帧并高亮」定位到对应帧并在画布高亮该轨迹成员框。"""
+        双击或「跳到首帧并高亮」定位到对应帧并在画布高亮该轨迹成员框；
+        「播放轨迹」按成员帧顺序逐帧播放并高亮。"""
         px = self._px
         tracks = (self.ai_manifest or {}).get("tracks") or []
         if not tracks:
@@ -230,7 +245,7 @@ class AiReviewMixin:
         win = tk.Toplevel(self.root)
         win.title("轨迹浏览")
         win.configure(bg=theme.PANEL)
-        win.geometry(f"{px(900)}x{px(560)}")
+        win.geometry(f"{px(900)}x{px(640)}")
         top = tk.Frame(win, bg=theme.PANEL)
         top.pack(fill="x", padx=px(10), pady=(px(10), px(4)))
         tk.Label(top, text="筛选", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
@@ -278,18 +293,110 @@ class AiReviewMixin:
         btns = tk.Frame(right, bg=theme.PANEL)
         btns.pack(fill="x", pady=px(8))
         self._track_photos = []
+        play = {"job": None, "frames": [], "i": 0, "tr": None, "active": False,
+                "photo": None}
+
+        def show_frame_preview(rel, tr):
+            """在预览区显示当前帧缩略图并框出该轨迹成员（播放时窗口盖住主画布也能看）。"""
+            pil = getattr(self, "pil", None)
+            if pil is None:
+                return
+            pw, ph = px(336), px(190)
+            im = pil.copy()
+            im.thumbnail((pw, ph), Image.LANCZOS)
+            canvas = Image.new("RGB", (pw, ph), (24, 28, 34))
+            ox, oy = (pw - im.width) // 2, (ph - im.height) // 2
+            canvas.paste(im, (ox, oy))
+            draw = ImageDraw.Draw(canvas)
+            lw = max(1, px(2))
+            for m in tr.get("members") or []:
+                if m.get("frame") != rel:
+                    continue
+                box = m.get("box") or []
+                if len(box) < 4:
+                    continue
+                x, y, w, h = box[:4]
+                draw.rectangle([ox + x * im.width, oy + y * im.height,
+                                ox + (x + w) * im.width, oy + (y + h) * im.height],
+                               outline=theme.YELLOW, width=lw)
+            play["photo"] = ImageTk.PhotoImage(canvas)
+            preview.configure(image=play["photo"], text="")
+
+        def stop_play():
+            job = play["job"]
+            play["job"] = None
+            if job is not None:
+                try:
+                    win.after_cancel(job)
+                except Exception:
+                    pass
+            if play["active"]:
+                play["active"] = False
+                try:
+                    play_btn.configure(text="▶ 播放轨迹")
+                except tk.TclError:
+                    pass
 
         def jump(rel, tr):
-            for i, p in enumerate(self.images):
-                if self._img_display_name(p) == rel:
-                    self.load_image(i)
-                    self.track_hl = [list(m["box"]) for m in tr.get("members") or []
-                                     if m.get("frame") == rel]
-                    self._redraw()
-                    return
+            path = fmap.get(rel)
+            idx = self._img_index(path) if path is not None else None
+            if idx is None:
+                return False
+            self._track_play_nav = True
+            try:
+                self.load_image(idx)
+            finally:
+                self._track_play_nav = False
+            self.track_hl = [list(m["box"]) for m in tr.get("members") or []
+                             if m.get("frame") == rel]
+            self._redraw()
+            show_frame_preview(rel, tr)
+            return True
+
+        def step_play():
+            play["job"] = None
+            if not play["active"]:
+                return
+            tr, frames = play["tr"], play["frames"]
+            while play["i"] < len(frames):
+                rel = frames[play["i"]]
+                play["i"] += 1
+                if jump(rel, tr):
+                    break
+            if play["i"] >= len(frames):
+                stop_play()
+                return
+            try:
+                play["job"] = win.after(TRACK_PLAY_INTERVAL_MS, step_play)
+            except tk.TclError:
+                stop_play()
+
+        def play_toggle():
+            if play["active"]:
+                stop_play()
+                return
+            tr = by_id.get(tree.focus())
+            if not tr:
+                return
+            frames = _track_play_frames(tr.get("members"), fmap)
+            if not frames:
+                return
+            play.update({"frames": frames, "i": 0, "tr": tr, "active": True})
+            try:
+                play_btn.configure(text="■ 停止播放")
+            except tk.TclError:
+                play["active"] = False
+                return
+            step_play()
+
+        def open_member(rel, tr):
+            stop_play()
+            jump(rel, tr)
 
         def show(tr):
+            stop_play()
             self._track_photos = []
+            play["photo"] = None
             for w in strip.winfo_children():
                 w.destroy()
             members = tr.get("members") or []
@@ -310,13 +417,14 @@ class AiReviewMixin:
                 self._track_photos.append(mph)
                 b = tk.Button(strip, image=mph, bg=theme.FIELD, bd=0, relief="flat",
                               activebackground=theme.GREEN_DIM, cursor="hand2",
-                              command=lambda r=m.get("frame"), t=tr: jump(r, t))
+                              command=lambda r=m.get("frame"), t=tr: open_member(r, t))
                 b.grid(row=i // 3, column=i % 3, padx=px(3), pady=px(3))
             if len(members) > 12:
                 tk.Label(strip, text=f"…共{len(members)}框", bg=theme.PANEL, fg=theme.DIM,
                          font=FONT_S).grid(row=4, column=0, sticky="w", padx=px(3))
 
         def refresh():
+            stop_play()
             tree.delete(*tree.get_children())
             f = fvar.get()
             n = 0
@@ -341,15 +449,20 @@ class AiReviewMixin:
                 show(by_id[it])
 
         def locate(_e=None):
+            stop_play()
             tr = by_id.get(tree.focus())
             if tr and tr.get("members"):
                 jump(tr["members"][0].get("frame"), tr)
 
-        self._btn(btns, "跳到首帧并高亮", locate, green=True,
-                  style="Small.TButton").pack(side="left")
+        play_btn = self._btn(btns, "▶ 播放轨迹", play_toggle, green=True,
+                             style="Small.TButton")
+        play_btn.pack(side="left")
+        self._btn(btns, "跳到首帧并高亮", locate, style="Small.TButton").pack(
+            side="left", padx=(px(6), 0))
         tree.bind("<<TreeviewSelect>>", sel)
         tree.bind("<Double-Button-1>", locate)
         cb.bind("<<ComboboxSelected>>", lambda e: refresh())
+        self._track_play_stop = stop_play
         refresh()
         kids = tree.get_children()
         if kids:
@@ -358,6 +471,9 @@ class AiReviewMixin:
             sel()
 
         def close():
+            stop_play()
+            if getattr(self, "_track_play_stop", None) is stop_play:
+                self._track_play_stop = None
             self.track_hl = []
             self._redraw()
             win.destroy()
