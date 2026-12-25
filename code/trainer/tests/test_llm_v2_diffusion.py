@@ -113,8 +113,8 @@ class TestDiffusionMerge(unittest.TestCase):
         self.assertEqual(len(out[0]["cand_members"]), 3)
 
     def test_diffusion_material_categories_support_mixed_strings(self):
-        self.assertEqual(km.material_cats("塑料/金属"), {"塑料", "金属"})
-        self.assertEqual(km.material_cats("金属"), {"金属"})
+        self.assertEqual(km.material_cats("塑料/金属"), {"橡胶和塑料制品", "金属制品"})
+        self.assertEqual(km.material_cats("金属"), {"金属制品"})
         obs = {0: _o(0, 1, [0, 0, .2, .2], [1.0, 0.0])}
         a = _entry("金属管", [0], "金属", "管状", function="支撑")
         b = _entry("金属杆", [0], "塑料/金属", "柱状", function="支撑")

@@ -66,11 +66,11 @@ class TestReuseExistingName(unittest.TestCase):
 class TestClosedSetEvidence(unittest.TestCase):
     def test_essence_conflict_only_on_material(self):
         self.assertTrue(classnorm.essence_conflict(
-            ("金属", "flat", "any"), {"material": "塑料", "form": "块状"}))
+            ("金属制品", "flat", "any"), {"material": "塑料", "form": "块状"}))
         self.assertFalse(classnorm.essence_conflict(
-            ("塑料", "crumple", "any"), {"material": "塑料", "form": "长条圆柱状"}))
+            ("橡胶和塑料制品", "crumple", "any"), {"material": "塑料", "form": "长条圆柱状"}))
         self.assertFalse(classnorm.essence_conflict(
-            ("塑料", "block", "any"), {"material": "塑料", "form": "块状"}))
+            ("橡胶和塑料制品", "block", "any"), {"material": "塑料", "form": "块状"}))
         self.assertFalse(classnorm.essence_conflict(
             ("unknown", "block", "any"), {"material": "塑料", "form": "块状"}))
 

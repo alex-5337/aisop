@@ -36,18 +36,18 @@ def _entry(name, members, kind="包", mat="牛皮纸", form="扁平矩形", func
 
 
 class TestMaterialCategory(unittest.TestCase):
-    def test_material_cat_reads_gb16472_prefix_and_supports_legacy_keywords(self):
+    def test_material_cat_reads_gb4754_prefix_and_supports_legacy_keywords(self):
         from ltcore.llm_v2.kindmerge import _material_cat
-        self.assertEqual(_material_cat({"material": "塑料|白色硬质塑料"}), "塑料")
-        self.assertEqual(_material_cat({"material": "纸和纤维板|牛皮纸"}), "纸和纤维板")
-        self.assertEqual(_material_cat({"material": "2 纸和纤维板|牛皮纸"}), "纸和纤维板")
-        self.assertEqual(_material_cat({"material": "木材|实木"}), "木材")
-        self.assertEqual(_material_cat({"material": "泡沫|珍珠棉"}), "塑料")
-        self.assertEqual(_material_cat({"material": "玻璃陶瓷石制品|钢化玻璃"}), "玻璃陶瓷石制品")
-        self.assertEqual(_material_cat({"material": "纺织品|编织布"}), "纺织品")
-        self.assertEqual(_material_cat({"material": "9 其他|复合材料"}), "unknown")
-        self.assertEqual(_material_cat({"material": "硬塑料"}), "塑料")
-        self.assertEqual(_material_cat({"material": "木材"}), "木材")
+        self.assertEqual(_material_cat({"material": "橡胶和塑料制品|白色硬质塑料"}), "橡胶和塑料制品")
+        self.assertEqual(_material_cat({"material": "造纸和纸制品|牛皮纸"}), "造纸和纸制品")
+        self.assertEqual(_material_cat({"material": "22 造纸和纸制品|牛皮纸"}), "造纸和纸制品")
+        self.assertEqual(_material_cat({"material": "木材加工制品|实木"}), "木材加工制品")
+        self.assertEqual(_material_cat({"material": "泡沫|珍珠棉"}), "橡胶和塑料制品")
+        self.assertEqual(_material_cat({"material": "玻璃陶瓷石制品|钢化玻璃"}), "非金属矿物制品")
+        self.assertEqual(_material_cat({"material": "纺织品|编织布"}), "纺织制品")
+        self.assertEqual(_material_cat({"material": "其他|复合材料"}), "unknown")
+        self.assertEqual(_material_cat({"material": "硬塑料"}), "橡胶和塑料制品")
+        self.assertEqual(_material_cat({"material": "木材"}), "木材加工制品")
         self.assertEqual(_material_cat({"material": "未知物"}), "unknown")
 
 
