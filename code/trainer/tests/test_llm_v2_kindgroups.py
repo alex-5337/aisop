@@ -35,6 +35,16 @@ def _entry(name, members, kind="包", mat="牛皮纸", form="扁平矩形", func
             "fallback": False, "bucket_kind": kind}
 
 
+class TestMaterialCategory(unittest.TestCase):
+    def test_material_cat_reads_category_prefix_and_supports_wood(self):
+        from ltcore.llm_v2.kindmerge import _material_cat
+        self.assertEqual(_material_cat({"material": "塑料|白色硬质塑料"}), "塑料")
+        self.assertEqual(_material_cat({"material": "纸|牛皮纸"}), "纸")
+        self.assertEqual(_material_cat({"material": "木|实木"}), "木")
+        self.assertEqual(_material_cat({"material": "硬塑料"}), "塑料")
+        self.assertEqual(_material_cat({"material": "聚丙烯"}), "unknown")
+
+
 class TestKindGroupPrompt(unittest.TestCase):
     def test_prompt_has_kind_and_merge_drop_rules(self):
         p = build_kind_group_prompt("包", ["- 类1：name=纸包"], img_count=1, total_candidates=1)

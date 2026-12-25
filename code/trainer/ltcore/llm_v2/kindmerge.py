@@ -69,17 +69,25 @@ _MATERIAL_GROUPS = (
     ("玻璃", ("玻璃", "液晶", "屏幕")),
     ("泡沫", ("泡沫", "发泡", "海绵", "珍珠棉")),
     ("纸", ("牛皮纸", "瓦楞纸", "纸板", "纸质", "包装纸", "纸张", "硬纸", "纸")),
-    ("塑料", ("塑料", "橡胶", "硅胶", "亚克力", "树脂", "ABS", "PVC", "外皮")),
+    ("塑料", ("塑料", "塑胶", "橡胶", "硅胶", "亚克力", "树脂", "ABS", "PVC", "外皮")),
     ("金属", ("金属", "钢", "铝", "铁", "铜", "银灰", "合金")),
     ("布", ("布", "织物", "编织", "棉")),
+    ("木", ("木", "木材", "木质", "实木", "木方")),
 )
 
 
 def _material_cat(meta):
-    t = str((meta or {}).get("material", "") or "")
-    for cat, words in _MATERIAL_GROUPS:
-        if any(w in t for w in words):
-            return cat
+    """材质大类：优先读模型按「大类|具体材质」格式给出的前缀，旧数据再按关键词兜底。"""
+    t = str((meta or {}).get("material", "") or "").strip()
+    if t:
+        head = re.split(r"[|｜/／:：]", t, 1)[0].strip()
+        if head:
+            for cat, words in _MATERIAL_GROUPS:
+                if head == cat or head in words:
+                    return cat
+        for cat, words in _MATERIAL_GROUPS:
+            if any(w in t for w in words):
+                return cat
     return "unknown"
 
 
