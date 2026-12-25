@@ -10,6 +10,46 @@ from pathlib import Path
 from .. import theme
 
 
+def _aggregate_manifest_tracks(tracks):
+    """兼容旧 v2 状态：把同一最终类别的多条轨迹合并展示为一条，待复核无类轨迹保持独立。"""
+    out, by_class = [], {}
+    for tr in tracks or []:
+        if not isinstance(tr, dict):
+            continue
+        cls = tr.get("class")
+        if not cls:
+            out.append(tr)
+            continue
+        cur = by_class.get(cls)
+        if cur is None:
+            cur = {
+                "track_id": tr.get("track_id"), "class": cls,
+                "members": list(tr.get("members") or []),
+                "views": list(tr.get("views") or []),
+                "review": list(tr.get("review") or []),
+                "links": list(tr.get("links") or []),
+            }
+            by_class[cls] = cur
+            out.append(cur)
+            continue
+        cur["members"].extend(tr.get("members") or [])
+        seen_frames = {v.get("frame") for v in cur["views"] if isinstance(v, dict)}
+        for v in tr.get("views") or []:
+            if len(cur["views"]) >= 3:
+                break
+            if isinstance(v, dict) and v.get("frame") not in seen_frames:
+                cur["views"].append(v)
+                seen_frames.add(v.get("frame"))
+        for r in tr.get("review") or []:
+            if r not in cur["review"]:
+                cur["review"].append(r)
+    for tr in out:
+        if tr.get("class"):
+            tr["members"].sort(key=lambda m: (str(m.get("frame") or ""),
+                                              list(m.get("box") or [0])[0]))
+    return out
+
+
 class AiManifestMixin:
     """AI 基准盘点：基准清单加载/落库、锚点帧采样、「自动新增物料」开关与盘点调度。"""
 
@@ -37,6 +77,7 @@ class AiManifestMixin:
                                       "refs", "track_group_v"):
                                 if k in saved_v2:
                                     data[k] = saved_v2.get(k)
+                            data["tracks"] = _aggregate_manifest_tracks(data.get("tracks"))
                             data["v2"] = True
                             self.ai_manifest = data
                             self._refresh_manifest_label()
