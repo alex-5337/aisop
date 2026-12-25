@@ -57,7 +57,7 @@ def _kind(prompt):
         return "kindmerge"
     if "候选物料类" in prompt:
         return "classmerge"
-    if "同一个上位品类" in prompt:
+    if "初判品类可能相同也可能不同" in prompt:
         return "kindgroup"
     if "易混类别" in prompt:
         return "recheck"

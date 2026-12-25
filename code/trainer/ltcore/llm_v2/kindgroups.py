@@ -1,14 +1,15 @@
 # -*- coding: utf-8 -*-
-"""同品类定名后当场合并：按品类（kind）分组一次完成归并、规范命名与假类剔除。
+"""定名后当场合并：按相似度/同标识跨品类分组一次完成归并、规范命名与假类剔除。
 
 替代「逐轨迹命名 → 全局跨类归并 → 小样本单独裁决 → 易混类逐框复判」的多段串联：
-命名完成后立即按 kind 分桶，每个桶内用相似度分组（组上限 12 类、样例图上限 16 张），
+命名完成后把可能同物的候选类分组（可跨初判品类，组上限 12 类、样例图上限 16 张），
 一次调用完成同物合并、统一命名与假类剔除；之后只做确定性的外观/实例一致性兜底。
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from PIL import Image
 
@@ -16,15 +17,124 @@ from ._shared import MAX_MERGE_IMAGES, _entry_samples, _image_range_label, _obs_
 from .dictionary import handedness_of, label_content_of, normalize_kind
 from .geometry import _run_pool
 from .globalmerge import (
+    GLOBAL_BOX_IOU,
+    GLOBAL_IMG_DIST,
     MAX_GLOBAL_MERGE_GROUP,
     _apply_global_merge,
     _class_prompt_line,
-    _global_merge_groups,
+    _class_summary,
     _merge_same_name,
 )
 from .imaging import _obs_crop_im, _prep_llm_crop
-from .kindmerge import parse_kind_classes
+from .kindmerge import EMB_MATCH_MIN, _hash_dist_safe, parse_kind_classes
 from .prompts import KIND_GROUP_MERGE_PROMPT, build_kind_group_prompt
+
+
+def _name_bigrams(name):
+    s = re.sub(r"[\s\-_/]+", "", str(name or ""))
+    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else set()
+
+
+def _name_similar(a, b):
+    A, B = _name_bigrams(a), _name_bigrams(b)
+    if not A or not B:
+        return 0.0
+    return len(A & B) / float(len(A | B))
+
+
+def _labels_compatible(ea, eb):
+    """同标识或组合标识（T / T、H / T与U）兼容；清晰不同字母/内容不兼容。"""
+    la = label_content_of(ea.get("name"), ea.get("meta"))
+    lb = label_content_of(eb.get("name"), eb.get("meta"))
+    if not la or not lb:
+        return False
+    if la == lb:
+        return True
+    ba = str(ea.get("name") or "") + " " + str((ea.get("meta") or {}).get("structure") or "")
+    bb = str(eb.get("name") or "") + " " + str((eb.get("meta") or {}).get("structure") or "")
+    return la in bb or lb in ba
+
+
+def _iou_xywh(a, b):
+    ax, ay, aw, ah = [float(v) for v in a[:4]]
+    bx, by, bw, bh = [float(v) for v in b[:4]]
+    ix1, iy1 = max(ax, bx), max(ay, by)
+    ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    return inter / max(1e-12, aw * ah + bw * bh - inter)
+
+
+def _cross_groups(entries, obs_by_id, max_group=MAX_GLOBAL_MERGE_GROUP):
+    """跨初判品类找可能同物的候选组：外观/位置/属性相近，或同标识/组合标识，或名称高度相似。"""
+    n = len(entries)
+    if n < 2:
+        return []
+    sums = [_class_summary(e, obs_by_id) for e in entries]
+    edges = []
+    for i in range(n):
+        si = sums[i]
+        ei = entries[i]
+        for j in range(i + 1, n):
+            sj = sums[j]
+            ej = entries[j]
+            mat_compat = (si["mat"] == "unknown" or sj["mat"] == "unknown"
+                          or si["mat"] == sj["mat"])
+            if not mat_compat:
+                continue
+            hd = _hash_dist_safe(si["hash"], sj["hash"])
+            iv = _iou_xywh(si["box"], sj["box"])
+            score = 0.0
+            ok = False
+            if hd <= GLOBAL_IMG_DIST:
+                ok = True
+                score += float(GLOBAL_IMG_DIST - hd)
+            if iv >= GLOBAL_BOX_IOU:
+                ok = True
+                score += iv * 30.0
+            ea, eb = si.get("emb"), sj.get("emb")
+            if ea is not None and eb is not None:
+                sim = float(sum(float(x) * float(y) for x, y in zip(ea, eb)))
+                if sim >= EMB_MATCH_MIN:
+                    ok = True
+                    score += sim * 20.0
+            mat_ok = si["mat"] != "unknown" and si["mat"] == sj["mat"]
+            fg_ok = si["fg"] != "unknown" and si["fg"] == sj["fg"]
+            shape_ok = (si["shape"] == "unknown" or sj["shape"] == "unknown"
+                        or si["shape"] == sj["shape"] or si.get("nonrigid") or sj.get("nonrigid"))
+            if mat_ok and fg_ok and shape_ok:
+                ok = True
+                score += 12.0
+            if mat_compat and _labels_compatible(ei, ej):
+                ok = True
+                score += 18.0
+            nj = _name_similar(ei.get("name"), ej.get("name"))
+            if mat_compat and nj >= 0.34:
+                ok = True
+                score += nj * 15.0
+            if ok:
+                edges.append((score, i, j))
+    edges.sort(key=lambda x: -x[0])
+    parent = list(range(n))
+    size = [1] * n
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _score, i, j in edges:
+        ri, rj = find(i), find(j)
+        if ri == rj or size[ri] + size[rj] > max_group:
+            continue
+        parent[rj] = ri
+        size[ri] += size[rj]
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return sorted([sorted(g) for g in groups.values() if len(g) > 1], key=lambda g: g[0])
 
 
 def _kind_of(entry, kind_list):
@@ -187,28 +297,19 @@ def merge_kind_groups(cfg, entries, obs_by_id, kind_list, kinds_new, img_cache,
     entries = _merge_same_name(list(entries or []))
     if len(entries) > 1:
         for _round in range(2):
-            by_kind = {}
-            for idx, e in enumerate(entries):
-                by_kind.setdefault(_kind_of(e, kind_list), []).append(idx)
-            job_groups, job_kinds, job_sets = [], [], []
-            for kind_label, idxs in by_kind.items():
-                if len(idxs) < 2:
-                    continue
-                sub = [entries[i] for i in idxs]
-                rel_groups = _global_merge_groups(sub, obs_by_id)
-                for rg in rel_groups:
-                    job_groups.append([idxs[j] for j in rg])
-                    job_kinds.append(kind_label)
-                    job_sets.append(set(idxs[j] for j in rg))
+            job_groups = _cross_groups(entries, obs_by_id)
+            job_kinds = []
+            for g in job_groups:
+                ks = sorted({_kind_of(entries[i], kind_list) for i in g})
+                job_kinds.append("、".join(ks))
             if not job_groups:
                 break
             if progress is not None:
                 progress.update({"stage": "writeback",
-                                 "label": "定名并合并 · 同品类归并",
+                                 "label": "定名并合并 · 同类归并",
                                  "done": 0, "total": len(job_groups)})
             if on_log:
-                on_log("同品类合并：%d 个品类桶、%d 组候选，开始归并…"
-                       % (len({k for k in job_kinds}), len(job_groups)))
+                on_log("定名后合并：%d 组候选（可跨初判品类），开始归并…" % len(job_groups))
             stats["groups"] += len(job_groups)
 
             def _job(gi):
@@ -254,7 +355,7 @@ def merge_kind_groups(cfg, entries, obs_by_id, kind_list, kinds_new, img_cache,
         stats["dropped_boxes"] += len(de.get("members") or [])
     entries = _merge_same_name([e for e in entries if e.get("members")])
     if on_log and (stats["groups"] or stats["dropped_classes"]):
-        on_log("同品类合并完成：%d 组调用，%d 类 → %d 类（剔除假类 %d 类/%d 框）"
+        on_log("定名后合并完成：%d 组调用，%d 类 → %d 类（剔除假类 %d 类/%d 框）"
                % (stats["calls"], stats["groups"], len(entries),
                   stats["dropped_classes"], stats["dropped_boxes"]))
     return entries, dropped_out, stats

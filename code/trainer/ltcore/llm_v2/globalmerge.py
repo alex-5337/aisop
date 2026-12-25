@@ -399,7 +399,11 @@ def _lenient_conflict(entries, obs_by_id):
             la = label_content_of(ea.get("name"), ea.get("meta"))
             lb = label_content_of(eb.get("name"), eb.get("meta"))
             if (la or lb) and la != lb:
-                return True
+                ba = str(ea.get("name") or "") + " " + str((ea.get("meta") or {}).get("structure") or "")
+                bb = str(eb.get("name") or "") + " " + str((eb.get("meta") or {}).get("structure") or "")
+                # 组合/多视图标识（如 T、H 同件）与单标识兼容；清晰不同字母标签仍否决
+                if not (la and lb and (la in bb or lb in ba)):
+                    return True
             ha = handedness_of(ea.get("name"), ea.get("meta"))
             hb = handedness_of(eb.get("name"), eb.get("meta"))
             if (ha or hb) and ha != hb:
