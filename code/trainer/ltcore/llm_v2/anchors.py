@@ -1,16 +1,16 @@
-"""关键帧锚点找框与本地补框：AI 只看锚点帧，其余视频帧用本地 ViT 跟踪补齐（零 token）。
+"""关键帧锚点找框与本地补框：AI 只看关键帧，其余视频帧用本地 ViT 跟踪补齐（零 token）。
 
-- 锚点选取：视频帧按项目记录的原始视频 fps 与「AI 看图间隔」anchor_sec 抽取；独立图片、
-  小视频段（≤60 帧）与非项目目录全部直接作为锚点，保证行为不意外变化。
-- 本地补框：相邻锚点之间用现成轻量 ViT 跟踪器正/反向各跟一遍取并集（提高召回），
-  每个补出的框继承源锚点框的元数据与类别名（命名完成后调用），保证前后帧同名一致。
+- 锚点选取：按已抽好的视频帧序列，每 ANCHOR_EVERY_FRAMES 张取 1 张关键帧（并保留首尾帧），
+  不再用原始视频 fps×秒数推算；独立图片、小视频段（≤60 帧）与非项目目录全部直接作为锚点。
+- 本地补框：相邻关键帧之间用现成轻量 ViT 跟踪器正/反向各跟一遍取并集（提高召回），
+  每个补出的框继承源关键帧框的元数据与类别名（命名完成后调用），保证前后帧同名一致。
 """
 from __future__ import annotations
 
 import time
 from pathlib import Path
 
-from ..config import normalize_track_cfg
+from ..config import ANCHOR_EVERY_FRAMES, normalize_track_cfg
 from ..keyframes import split_images_by_source
 from ..llm import propagate_local_boxes
 
@@ -39,17 +39,12 @@ def _iou4(a, b):
     return inter / max(1e-12, aw * ah + bw * bh - inter)
 
 
-def select_anchor_frames(cfg, images, project_root=None, cache=None, on_log=None):
-    """按「AI 看图间隔」从项目视频帧里抽关键帧锚点；独立图片与非项目目录全部保留。"""
+def select_anchor_frames(cfg, images, project_root=None, on_log=None):
+    """在已抽好的视频帧里每 ANCHOR_EVERY_FRAMES 张取 1 张关键帧；独立图片与非项目目录全保留。"""
     images = list(images)
     info = {"total": len(images), "anchors": len(images), "sampled": False, "videos": {}}
     if project_root is None or len(images) <= ANCHOR_MIN_VIDEO_FRAMES:
         return images, info
-    try:
-        sec = float(cfg.get("anchor_sec", 0.25) or 0.25)
-    except Exception:
-        sec = 0.25
-    sec = max(0.05, min(10.0, sec))
     video_groups, photos = split_images_by_source(images, project_root)
     picked = set(photos)
     for name, grp in video_groups.items():
@@ -59,33 +54,25 @@ def select_anchor_frames(cfg, images, project_root=None, cache=None, on_log=None
         grp_sorted = sorted(grp)
         if len(grp_sorted) <= ANCHOR_MIN_VIDEO_FRAMES:
             picked.update(grp_sorted)
-            info["videos"][name] = {"frames": len(grp_sorted),
-                                    "anchors": len(grp_sorted), "stride": 1}
+            info["videos"][name] = {"frames": len(grp_sorted), "anchors": len(grp_sorted),
+                                    "every": 1}
             continue
-        fps = 0.0
-        if cache is not None:
-            try:
-                fps = float(cache.get_app_state("video_fps_%s" % name) or 0)
-            except Exception:
-                fps = 0.0
-        if fps <= 0:
-            fps = 25.0
-        stride = max(1, int(round(fps * sec)))
-        anchors = grp_sorted[::stride]
-        if anchors and anchors[-1] != grp_sorted[-1]:
-            anchors.append(grp_sorted[-1])
-        picked.update(anchors)
-        info["videos"][name] = {"frames": len(grp_sorted), "anchors": len(anchors),
-                                "stride": stride, "fps": fps, "sec": sec}
+        keys = set(grp_sorted[::ANCHOR_EVERY_FRAMES])
+        # 首尾帧必作锚点：避免开头/结尾帧无锚点可跟、本地补框漏帧
+        keys.add(grp_sorted[0])
+        keys.add(grp_sorted[-1])
+        picked.update(keys)
+        info["videos"][name] = {"frames": len(grp_sorted), "anchors": len(keys),
+                                "every": ANCHOR_EVERY_FRAMES}
     anchors = [p for p in images if p in picked]
     if not anchors:
         anchors = images
     info["anchors"] = len(anchors)
     info["sampled"] = len(anchors) < len(images)
     if on_log and info["sampled"]:
-        on_log("关键帧找框：%d/%d 帧送大模型（视频帧按每 %.2f 秒 1 个锚点抽帧），"
-               "其余 %d 帧本地跟踪补框" % (len(anchors), len(images), sec,
-                                          len(images) - len(anchors)))
+        on_log("关键帧找框：每 %d 张已抽帧取 1 张关键帧，%d/%d 帧送大模型找框/命名，"
+               "其余 %d 帧本地跟踪补框" % (ANCHOR_EVERY_FRAMES, len(anchors), len(images),
+                                         len(images) - len(anchors)))
     return anchors, info
 
 

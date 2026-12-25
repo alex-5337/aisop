@@ -145,10 +145,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}
     else:
-        # 关键帧锚点找框：只把抽出的锚点帧送大模型找框/命名，其余视频帧等命名完成后
+        # 关键帧锚点找框：按画面变化挑关键帧送大模型找框/命名，其余视频帧等命名完成后
         # 用本地 ViT 跟踪把锚点框和类别名补过去（零 token，前后帧同名）
         anchors, anchor_info = select_anchor_frames(
-            cfg, images, project_root, cache=cache, on_log=on_log)
+            cfg, images, project_root, on_log=on_log)
         work_frames = anchors
         dets, failed, sigs, detect_calls = detect_frames(
             cfg, anchors, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,

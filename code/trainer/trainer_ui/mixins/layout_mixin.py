@@ -8,6 +8,8 @@ from pathlib import Path
 from tkinter import ttk
 from types import SimpleNamespace
 
+from ltcore.config import ANCHOR_EVERY_FRAMES
+
 from .. import theme
 from ..runtime import now_hms
 from ..theme import FONT_B, FONT_S, FONT_TITLE
@@ -572,16 +574,12 @@ class LayoutMixin:
                                        style="Small.TButton")
         self.ai_tracks_btn.pack(side="right", padx=(px(6), 0))
         self.ai_tracks_btn.configure(state="disabled")
-        # 原「关键帧」手动标星 / 智能关键帧按钮已删除：视频帧现由「AI 看图间隔」自动取锚点帧，
-        # 其余帧由本地 ViT 跟踪补齐；这里只显示当前间隔提示。
+        # 原「关键帧」手动标星 / 智能关键帧按钮已删除：已抽帧序列里每 N 张取 1 个关键帧交给 AI，
+        # 其余帧由本地 ViT 跟踪补齐；这里只显示提示。
         row = tk.Frame(right, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=px(2))
-        try:
-            _asec = float(self.llm_cfg.get("anchor_sec", 0.25) or 0.25)
-        except Exception:
-            _asec = 0.25
         self.ai_anchor_label = tk.Label(
-            row, text=f"AI 看图：每 {_asec:g} 秒 1 个锚点\n其余帧本地跟踪补全",
+            row, text=f"AI 看图：每 {ANCHOR_EVERY_FRAMES} 张已抽帧取 1 个关键帧\n其余帧本地跟踪补全",
             bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
             wraplength=px(240))
         self.ai_anchor_label.pack(side="left", fill="x", expand=True)

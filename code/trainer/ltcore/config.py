@@ -14,6 +14,7 @@ NO_WINDOW = 0x08000000
 DEFAULT_LLM_BASE = "https://maas.qianwenaiapi.com/compatible-mode/v1"
 DEFAULT_LLM_MODEL = "qwen4-35b-a3b"
 DEFAULT_KEYFRAME_THR = 0.0  # 关键帧选帧的突变阈值：0=自动，0.01~0.9=固定阈值
+ANCHOR_EVERY_FRAMES = 5     # 视频帧（已抽帧）中每 N 张送 AI 看 1 张关键帧，其余帧本地跟踪补齐
 DEFAULT_WORKERS = 32  # 批量/盘点默认并发数（实测千问接口 96 并发无报错，默认给保守偏高值）
 MAX_WORKERS = 256  # 并发数上限（实测文本 256 并发全部成功）
 UNLIMITED = "UNLIMITED"  # 盘点上限的显式取值：数据库/配置直接存该词或正整数，不用 0/NULL 哨兵

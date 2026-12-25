@@ -1,7 +1,7 @@
 """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（跟踪/归并阈值）弹窗。"""
 
 import tkinter as tk
-from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
+from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, ANCHOR_EVERY_FRAMES, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import llm_chat
 from tkinter import messagebox, ttk
 
@@ -55,23 +55,13 @@ class AiSettingsMixin:
                    font=FONT_S, buttonbackground=theme.FIELD).pack(side="left", padx=(px(8), 0))
         tk.Label(wrow, text=f"（1~{MAX_WORKERS}，越大越快，受接口限流约束）", bg=theme.PANEL, fg=theme.DIM,
                  font=FONT_S).pack(side="left", padx=(px(8), 0))
-        # 原「盘点上限」「突变阈值」控件已随智能关键帧一起删除；视频帧由「AI 看图间隔」自动取锚点帧。
-        # AI 看图间隔：视频帧多时只让 AI 隔这么久看一张锚点帧（其余帧由本地跟踪补齐）
+        # 已抽好的视频帧里每 ANCHOR_EVERY_FRAMES 张取 1 张关键帧，其余帧由本地跟踪补齐
         arow = tk.Frame(win, bg=theme.PANEL)
         arow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
         tk.Label(arow, text="AI 看图间隔", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        anchor_var = tk.StringVar(value=f"{float(cfg.get('anchor_sec', 0.25)):g}")
-        tk.Entry(arow, textvariable=anchor_var, width=6, justify="center",
-                 bg=theme.FIELD, fg=theme.TEXT, insertbackground=theme.TEXT, bd=0, relief="flat",
-                 highlightthickness=1, highlightbackground=theme.BORDER, highlightcolor=theme.GREEN,
-                 font=FONT_S).pack(side="left", padx=px(8))
-        tk.Label(arow, text="秒（默认 0.25：每隔这段时间让 AI 看一张；越小越不漏、token 越多，"
-                            "中间帧本地跟踪补齐）",
-                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        krow = tk.Frame(win, bg=theme.PANEL)
-        krow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
-        tk.Label(krow, text="盘点方式", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        tk.Label(krow, text="视频帧按间隔取锚点交给 AI，其余帧本地跟踪补全；独立图片全部参与",
+        tk.Label(arow, text=f"每 {ANCHOR_EVERY_FRAMES} 张已抽帧取 1 个关键帧交给 AI"
+                            f"（2fps 下约 {ANCHOR_EVERY_FRAMES * 0.5:g} 秒；其余帧本地跟踪补齐，零 token）；"
+                            "独立图片全部参与",
                  bg=theme.PANEL, fg=theme.GREEN, font=FONT_S).pack(side="left", padx=(px(8), 0))
         pid = None
         try:
@@ -196,18 +186,13 @@ class AiSettingsMixin:
                 w = max(1, min(MAX_WORKERS, w))
             except Exception:
                 w = DEFAULT_WORKERS
-            # 旧字段 keyframe_thr / manifest_cap 已不展示也不再被流程读取，保存时原样保留
+            # 旧字段 keyframe_thr / manifest_cap / anchor_sec 已不再被新流程读取，保存时原样保留
             thr = float(self.llm_cfg.get("keyframe_thr", DEFAULT_KEYFRAME_THR) or 0)
             cap = self.llm_cfg.get("manifest_cap", UNLIMITED)
             try:
-                anchor_sec = float(anchor_var.get().strip())
-                if not (0.05 <= anchor_sec <= 10.0):
-                    raise ValueError
+                anchor_sec = float(self.llm_cfg.get("anchor_sec", 0.25) or 0.25)
             except Exception:
-                messagebox.showwarning("参数无效",
-                                       "AI 看图间隔请输入 0.05~10 之间的秒数（默认 0.25）。",
-                                       parent=win)
-                return
+                anchor_sec = 0.25
             try:
                 self.llm_store.save(
                     base, model, key,
@@ -237,8 +222,7 @@ class AiSettingsMixin:
             self.ai_model_label.configure(text=f"模型: {self.llm_cfg['model']}")
             if hasattr(self, "ai_anchor_label"):
                 self.ai_anchor_label.configure(
-                    text=f"AI 看图：每 {float(self.llm_cfg.get('anchor_sec', 0.25)):g} 秒 1 个锚点"
-                         "\n其余帧本地跟踪补全")
+                    text=f"AI 看图：每 {ANCHOR_EVERY_FRAMES} 张已抽帧取 1 个关键帧\n其余帧本地跟踪补全")
             self._refresh_list()
             self.log(f"AI 接口配置已保存（Key 加密写入 SQLite，提示词/并发数={self.ai_workers} 已更新）")
             win.destroy()

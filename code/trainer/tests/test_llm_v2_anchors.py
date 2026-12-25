@@ -58,14 +58,13 @@ class TestSelectAnchors(unittest.TestCase):
         photo.write_bytes(b"x")
         images = frames + [photo]
         anchors, info = anchors_mod.select_anchor_frames(
-            {"anchor_sec": 0.25}, images, project_root=root, cache=_FakeCache("20"))
-        # fps 20 × 0.25s = 步长 5：0,5,...,65 + 尾帧 69，共 15 个视频锚点；独立图片始终保留
-        self.assertEqual(info["videos"]["vid1"]["stride"], 5)
+            {"anchor_sec": 0.25}, images, project_root=root)
+        # 每 5 张已抽帧取 1 张：0,5,...,65 + 尾帧 69，共 15 个视频锚点；独立图片始终保留
+        self.assertEqual(info["videos"]["vid1"]["every"], 5)
         self.assertEqual(info["videos"]["vid1"]["anchors"], 15)
         self.assertEqual(len(anchors), 16)
-        self.assertIn(frames[0], anchors)
-        self.assertIn(frames[-1], anchors)
-        self.assertIn(frames[65], anchors)
+        for idx in (0, 5, 65, 69):
+            self.assertIn(frames[idx], anchors)
         self.assertNotIn(frames[1], anchors)
         self.assertIn(photo, anchors)
         self.assertTrue(info["sampled"])
@@ -82,7 +81,7 @@ class TestSelectAnchors(unittest.TestCase):
             p.write_bytes(b"x")
             frames.append(p)
         anchors, info = anchors_mod.select_anchor_frames(
-            {"anchor_sec": 0.25}, frames, project_root=root, cache=_FakeCache("20"))
+            {"anchor_sec": 0.25}, frames, project_root=root)
         self.assertEqual(anchors, frames)
         self.assertFalse(info["sampled"])
 
@@ -203,7 +202,7 @@ class TestAnchorPipelineWiring(unittest.TestCase):
             res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"},
                               frames, project_root=root, auto_add=True, workers=2,
                               cache=cache, pid="p1")
-        # 8 帧、步长 5 → 锚点 0/5/7 共 3 帧送模型，其余 5 帧本地跟踪补框
+        # 每 5 张已抽帧取 1 张：锚点 0/5/7 共 3 帧送模型，其余 5 帧本地跟踪补框
         self.assertEqual(len(detect_frames_seen), 3)  # 每个锚点帧单发一次找框
         self.assertEqual(res["stats"]["detect_calls"], 3)
         self.assertEqual(res["stats"]["anchor_frames"], 3)
