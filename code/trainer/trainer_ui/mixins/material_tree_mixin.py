@@ -2,10 +2,9 @@
 
 import tkinter as tk
 from ltcore.llm_v2 import normalize_kind
-from tkinter import font as tkfont, ttk
 
 from .. import theme
-from ..theme import FONT_S, class_color
+from ..theme import class_color
 
 
 class MaterialTreeMixin:
@@ -93,47 +92,6 @@ class MaterialTreeMixin:
             if 0 <= idx < len(self.classes):
                 self.sel_class = idx
                 self.edit_class_properties(idx)
-
-    def _on_class_click_count(self, e):
-        """点击物料行末尾的标注数量数字 → 弹出该物料全部标注框。"""
-        tree = self.class_tree
-        iid = tree.identify_row(e.y)
-        if not iid or iid.startswith("kind:"):
-            return None
-        try:
-            idx = int(iid)
-        except ValueError:
-            return None
-        if not (0 <= idx < len(self.classes)):
-            return None
-        text = str(tree.item(iid, "text") or "")
-        n = int(self.counts[idx]) if idx < len(getattr(self, "counts", [])) else 0
-        cnt = str(n)
-        rest = text.rstrip()
-        if not rest.endswith(cnt):
-            return None
-        prefix = rest[:-len(cnt)]
-        try:
-            style_name = tree.cget("style") or "Cls.Treeview"
-            fspec = ttk.Style(tree).lookup(style_name, "font") or FONT_S
-            f = tkfont.Font(font=fspec)
-            bbox = tree.bbox(iid, "#0")
-            if not bbox:
-                return None
-            x0 = bbox[0]
-            cnt_x0 = x0 + f.measure(prefix)
-            cnt_x1 = x0 + f.measure(rest)
-        except Exception:
-            return None
-        if cnt_x0 - 5 <= e.x <= cnt_x1 + 5:
-            self.sel_class = idx
-            try:
-                tree.selection_set(iid)
-            except Exception:
-                pass
-            self._refresh_class_ref()
-            self.open_all_class_boxes(self.classes[idx])
-        return None
 
     def _class_drag_press(self, e):
         """按下物料叶节点：记录起点；带 Ctrl/Shift 的多选操作与品类节点不进入拖动。"""

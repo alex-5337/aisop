@@ -404,7 +404,6 @@ class LayoutMixin:
         self.class_tree.bind("<ButtonPress-1>", self._class_drag_press, add="+")
         self.class_tree.bind("<B1-Motion>", self._class_drag_motion, add="+")
         self.class_tree.bind("<ButtonRelease-1>", self._class_drag_release, add="+")
-        self.class_tree.bind("<ButtonRelease-1>", self._on_class_click_count, add="+")
         self._attach_tip(
             self.class_tree,
             "物料树（品类 → 物料）：单击选中，点品类节点选中整类，双击物料编辑属性；"
