@@ -30,14 +30,27 @@ class TestThinkingPolicy(unittest.TestCase):
             llm_v2._ask_json({"model": "m"}, prompt, [])
         return cap
 
-    def test_critical_prompts_enable_thinking_and_longer_timeout(self):
+    def test_critical_prompts_enable_thinking_with_bounded_timeout(self):
         prompts = (build_track_name_prompt(1, "轨迹line", [], {}, True, []),
                    build_tiny_resolve_prompt("候选line", [], 1),
                    build_recheck_box_prompt([], [], 1))
         for prompt in prompts:
             cap = self._run(prompt)
             self.assertTrue(cap["cfg"].get("enable_thinking"))
-            self.assertGreaterEqual(cap["timeout"], 240)
+            self.assertEqual(cap["timeout"], llm_v2.THINKING_TIMEOUT)
+            self.assertLessEqual(cap["timeout"], 90)
+
+    def test_explicit_longer_timeout_is_not_shortened(self):
+        cap = {}
+
+        def chat(cfg, msgs, timeout=90, temperature=None):
+            cap["timeout"] = timeout
+            return '{"ok": true}'
+
+        prompt = build_track_name_prompt(1, "轨迹line", [], {}, True, [])
+        with mock.patch.object(llm_v2, "llm_chat", chat):
+            llm_v2._ask_json({"model": "m"}, prompt, [], timeout=420)
+        self.assertEqual(cap["timeout"], 420)
 
     def test_detect_prompt_keeps_thinking_off(self):
         cap = self._run(DETECT_PROMPT)

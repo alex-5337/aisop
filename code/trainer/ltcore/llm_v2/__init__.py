@@ -94,7 +94,7 @@ from .postprocess import (
 )
 from .detect import _parse_drop_indices
 
-THINKING_TIMEOUT = 240   # 关键阶段开 thinking 后的超时放宽（秒）
+THINKING_TIMEOUT = 90   # 阶段 thinking 调用的单次读超时上限（秒）；单条卡住不拖死整批
 
 
 def _drop_multi_object_boxes(entries, obs_by_id):
@@ -122,7 +122,7 @@ def _degrade_msgs(prompt, images, level):
             {"role": "user", "content": content}]
 
 
-def _ask_json(cfg, prompt, images, timeout=120, temperature=None):
+def _ask_json(cfg, prompt, images, timeout=90, temperature=None):
     """发多图问答并解析 JSON；格式错/内容审核误判会重发（最多各 3 轮，审核重试逐级降级图片）。"""
     if wants_thinking(prompt):
         cfg = dict(cfg, enable_thinking=True)
