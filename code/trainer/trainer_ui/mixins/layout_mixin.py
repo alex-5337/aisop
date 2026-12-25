@@ -8,8 +8,6 @@ from pathlib import Path
 from tkinter import ttk
 from types import SimpleNamespace
 
-from ltcore.config import ANCHOR_EVERY_FRAMES
-
 from .. import theme
 from ..runtime import now_hms
 from ..theme import FONT_B, FONT_S, FONT_TITLE
@@ -576,12 +574,11 @@ class LayoutMixin:
                                        style="Small.TButton")
         self.ai_tracks_btn.pack(side="right", padx=(px(6), 0))
         self.ai_tracks_btn.configure(state="disabled")
-        # 原「关键帧」手动标星 / 智能关键帧按钮已删除：已抽帧序列里每 N 张取 1 个关键帧交给 AI，
-        # 其余帧由本地 ViT 跟踪补齐；这里只显示提示。
+        # 原「关键帧」手动标星 / 智能关键帧按钮已删除：现在全部帧直接交给 AI（不抽关键帧）
         row = tk.Frame(right, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=px(2))
         self.ai_anchor_label = tk.Label(
-            row, text=f"AI 看图：每 {ANCHOR_EVERY_FRAMES} 张已抽帧取 1 个关键帧\n其余帧本地跟踪补全",
+            row, text="AI 看图：全部帧直接交给 AI\n（不抽关键帧）",
             bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
             wraplength=px(240))
         self.ai_anchor_label.pack(side="left", fill="x", expand=True)

@@ -298,14 +298,14 @@ class AiBatchMixin:
             self.log("所有图片都已标注，没有需要批量标注的图片")
             return
         if auto_add:
-            mode_desc = "新流程：关键帧找框（其余帧本地跟踪补框，含品类与属性）→ 轨迹命名 → 归并生成规范类别"
+            mode_desc = "新流程：全部帧找框（含品类与属性）→ 轨迹命名 → 同品类合并生成规范类别"
         else:
             mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 类）归入，不新增类别"
         if not messagebox.askyesno(
                 "批量 AI 标注（新流程）",
                 f"将对 {len(targets)} 张未标注图片用新流程自动标注"
                 f"（{self.llm_cfg['model']}，{self.ai_workers} 并发）。\n{mode_desc}。\n"
-                "新流程只在关键帧调用大模型找框、其余视频帧用本地跟踪补框，但只写入上述未标注图片；"
+                "新流程会把全部图片送大模型找框与定名（不再抽关键帧），但只写入上述未标注图片；"
                 "期间可点「停止批量标注」中断。是否继续？",
                 parent=self.root):
             return
@@ -317,7 +317,7 @@ class AiBatchMixin:
         self._batch_total = len(targets)
         self._set_ai_ui()
         self.log(f"开始 AI 批量标注 v2：{len(targets)} 张未标注图片，项目全部帧 {len(self.images)} 张"
-                 f"（关键帧找框+本地跟踪补框），{self.ai_workers} 并发（模型 {self.llm_cfg['model']}）")
+                 f"（全部帧找框，不抽关键帧），{self.ai_workers} 并发（模型 {self.llm_cfg['model']}）")
         images_snapshot = list(self.images)
         root = self.project_root
         disp = lambda q: img_display_name(q, root)
@@ -466,10 +466,10 @@ class AiBatchMixin:
         self._refresh_list()
         self._refresh_status()
         st = res.get("stats") or {}
-        self.log("新流程完成：写入 %d 张未标注图片（找框锚点 %s 帧、本次调用 %s 帧，本地补框 %s 框，"
+        self.log("新流程完成：写入 %d 张未标注图片（找框 %s 帧、本次调用 %s 帧，"
                  "轨迹 %s 条，词典 %s 类，待复核 %s 条）" % (
-                     n_written, st.get("anchor_frames", "-"), st.get("detect_calls", "-"),
-                     st.get("propagated_boxes", 0), st.get("tracks", "-"),
+                     n_written, st.get("frames", "-"), st.get("detect_calls", "-"),
+                     st.get("tracks", "-"),
                      st.get("classes", len(new_names)), st.get("review", 0)))
         for r in (res.get("review") or [])[:10]:
             reasons = "、".join(str(x) for x in (r.get("reasons") or []))

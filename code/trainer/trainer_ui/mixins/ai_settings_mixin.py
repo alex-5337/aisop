@@ -1,7 +1,7 @@
 """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（跟踪/归并阈值）弹窗。"""
 
 import tkinter as tk
-from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, ANCHOR_EVERY_FRAMES, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
+from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import llm_chat
 from tkinter import messagebox, ttk
 
@@ -55,13 +55,11 @@ class AiSettingsMixin:
                    font=FONT_S, buttonbackground=theme.FIELD).pack(side="left", padx=(px(8), 0))
         tk.Label(wrow, text=f"（1~{MAX_WORKERS}，越大越快，受接口限流约束）", bg=theme.PANEL, fg=theme.DIM,
                  font=FONT_S).pack(side="left", padx=(px(8), 0))
-        # 已抽好的视频帧里每 ANCHOR_EVERY_FRAMES 张取 1 张关键帧，其余帧由本地跟踪补齐
+        # 全帧直接交给 AI 找框/命名，不再抽关键帧
         arow = tk.Frame(win, bg=theme.PANEL)
         arow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
-        tk.Label(arow, text="AI 看图间隔", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        tk.Label(arow, text=f"每 {ANCHOR_EVERY_FRAMES} 张已抽帧取 1 个关键帧交给 AI"
-                            f"（2fps 下约 {ANCHOR_EVERY_FRAMES * 0.5:g} 秒；其余帧本地跟踪补齐，零 token）；"
-                            "独立图片全部参与",
+        tk.Label(arow, text="AI 看图", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
+        tk.Label(arow, text="全部帧直接交给 AI（不抽关键帧、不做本地补框）",
                  bg=theme.PANEL, fg=theme.GREEN, font=FONT_S).pack(side="left", padx=(px(8), 0))
         pid = None
         try:
@@ -107,8 +105,7 @@ class AiSettingsMixin:
              "用于锚点帧整图找框：只输出候选框与粗略名，供后续裁剪放大精看；"
              "改动后旧找框缓存自动失效，下次盘点重跑找框"),
             ("基准盘点提示词", "inventory_prompt", INVENTORY_PROMPT,
-             "用于逐实例裁剪放大精看：细看外形/封装/材质/标签并给出规范名"
-             "（锚点间隔与本地 ViT 跟踪为内置流程）"),
+             "用于逐实例裁剪放大精看：细看外形/封装/材质/标签并给出规范名"),
             ("同义归并提示词", "consolidate_prompt", CONSOLIDATE_PROMPT,
              "用于把多帧精看出的同物异名归并为一个规范名（外形/结构/标签不同不合并）"),
             ("标注提示词", "prompt", DEFAULT_AI_PROMPT,
@@ -221,8 +218,7 @@ class AiSettingsMixin:
             self.ai_workers = int(self.llm_cfg.get("workers", DEFAULT_WORKERS))
             self.ai_model_label.configure(text=f"模型: {self.llm_cfg['model']}")
             if hasattr(self, "ai_anchor_label"):
-                self.ai_anchor_label.configure(
-                    text=f"AI 看图：每 {ANCHOR_EVERY_FRAMES} 张已抽帧取 1 个关键帧\n其余帧本地跟踪补全")
+                self.ai_anchor_label.configure(text="AI 看图：全部帧直接交给 AI\n（不抽关键帧）")
             self._refresh_list()
             self.log(f"AI 接口配置已保存（Key 加密写入 SQLite，提示词/并发数={self.ai_workers} 已更新）")
             win.destroy()

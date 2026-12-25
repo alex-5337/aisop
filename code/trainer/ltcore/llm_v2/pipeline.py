@@ -1,9 +1,9 @@
 """大模型标注流程 v2 新主线（轨迹优先命名）。
 
 流程（3 个阶段）：
-1. 找框与品类确认：视频帧按「AI 看图间隔」抽关键帧锚点送模型找框（框 + 本质属性 + 裁剪），
-   其余帧本地 ViT 跟踪补框 → 过滤场景大框 → 合并品类（模型给的品类词归并到统一词表，
-   无法归并记复核不写标签）→ 归并结果回写缓存、同帧同品类去重；
+1. 找框与品类确认：全部帧送模型找框（框 + 本质属性 + 裁剪，不抽关键帧）→ 过滤场景大框
+   → 合并品类（模型给的品类词归并到统一词表，无法归并记复核不写标签）
+   → 归并结果回写缓存、同帧同品类去重；
 2. 轨迹多视图命名：跨帧实例关联（几何连续性+旋转鲁棒外观特征）画出全部轨迹（含单帧），
    每条轨迹先按外观纯度拆分串号视图，再采样跨帧差异最大的多张裁剪图一次喂给大模型，
    量身定制类名/本质属性/品类；命名只依据该轨迹自身的视图与属性；
@@ -47,7 +47,6 @@ from ._shared import (
     _NeverCancel,
 )
 from .detect import _dedupe_same_kind_obs
-from .anchors import propagate_anchor_dets, select_anchor_frames
 from .confirm import (
     archive_frame_crops,
     build_obs,
@@ -110,9 +109,6 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     # track=单发找框+轨迹命名（默认，写死流程）；react=ReAct 逐帧自主标注（可选）
     mode = str(cfg.get("annotate_mode") or "track")
     video_inv_mats = []
-    anchor_info = {"total": len(images), "anchors": len(images), "sampled": False}
-    prop_stats = {"propagated_frames": 0, "propagated_boxes": 0, "missed": 0}
-    work_frames = images
     if mode == "react":
         # 阶段零（可选，默认关）：整段视频采样帧直发模型盘点全片物料，作为 ReAct 类别锚定词典
         if bool(cfg.get("video_inventory", False)):
@@ -141,19 +137,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}
     else:
-        # 关键帧锚点找框：按画面变化挑关键帧送大模型找框/命名，其余视频帧等命名完成后
-        # 用本地 ViT 跟踪把锚点框和类别名补过去（零 token，前后帧同名）
-        anchors, anchor_info = select_anchor_frames(
-            cfg, images, project_root, on_log=on_log)
-        work_frames = anchors
+        # 全帧找框：不抽关键帧、不做本地补框，所有帧都送模型找框与定名
         dets, failed, sigs, detect_calls = detect_frames(
-            cfg, anchors, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,
+            cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,
             progress, miss_prompt=miss_prompt)
     if cancel.is_set():
         raise _Cancelled()
-    archive_frame_crops(work_frames, dets, rel, project_root, img_cache, w, cancel,
+    archive_frame_crops(images, dets, rel, project_root, img_cache, w, cancel,
                         on_log, progress)
-    obs = build_obs(work_frames, dets, rel)
+    obs = build_obs(images, dets, rel)
     if mode == "react":
         # ReAct 逐帧命名先去偶发颜色词再跨帧组类（同类不同颜色收敛为一类）
         for o in obs:
@@ -436,7 +428,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if progress is not None:
         progress["done"] = 2
 
-    failed_frames = [rel[p] for p in work_frames if p in failed]
+    failed_frames = [rel[p] for p in images if p in failed]
     tracks_out, review, unresolved = _build_tracks_and_review(
         final_entries, tiny_entries, tiny_unresolved, obs, obs_by_id,
         failed_frames, onto_issues)
@@ -449,33 +441,6 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             continue
         frames[o["frame"]].append([cls] + [float(v) for v in o["box"]])
         assigned_boxes += 1
-
-    # 锚点命名完成后，本地 ViT 跟踪把锚点框与类别名补到其余视频帧（正/反向并集，零 token）
-    if mode != "react" and len(work_frames) < len(images):
-        prop_dets = {p: [] for p in work_frames}
-        for o in obs:
-            cls = o.get("class")
-            if not cls or cls not in final_name_set or o.get("suppressed"):
-                continue
-            prop_dets.setdefault(o["frame_path"], []).append(
-                {"box": list(o["box"]), "meta": dict(o.get("meta") or {}), "class": cls})
-        anchor_set = set(work_frames)
-        out_dets, pinfo = propagate_anchor_dets(
-            work_frames, images, prop_dets, rel, cfg, on_log=on_log)
-        missed_mids = set(pinfo.get("missed") or [])
-        for p in images:
-            if p in anchor_set:
-                continue
-            for d in out_dets.get(p) or []:
-                cls = str(d.get("class") or "")
-                if cls and cls in final_name_set:
-                    frames[rel[p]].append([cls] + [float(v) for v in d["box"]])
-                    assigned_boxes += 1
-        prop_stats = {"propagated_frames": pinfo.get("propagated_frames", 0),
-                      "propagated_boxes": pinfo.get("propagated_boxes", 0),
-                      "missed": len(missed_mids)}
-        if on_log and missed_mids:
-            on_log("本地跟踪有 %d 帧未补出框（保持空白）" % len(missed_mids))
 
     # 只把最终保留类别实际使用的合法品类写入项目词表（被合并/转复核的候选 kind 不再落库）
     persist_kinds = [k for k in dict.fromkeys(used_kinds) if k and not is_invalid_kind(k)]
@@ -491,10 +456,6 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     stats = {
         "frames": len(images),
         "detect_calls": detect_calls,
-        "anchor_frames": anchor_info.get("anchors", len(images)),
-        "propagated_frames": prop_stats.get("propagated_frames", 0),
-        "propagated_boxes": prop_stats.get("propagated_boxes", 0),
-        "propagated_missed_frames": prop_stats.get("missed", 0),
         "tracks": len(tracks_out),
         "classes": len(final_names),
         "unresolved": unresolved,
