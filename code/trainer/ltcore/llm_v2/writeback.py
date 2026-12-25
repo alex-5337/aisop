@@ -103,15 +103,12 @@ def _build_tracks_and_review(final_entries, tiny_entries, tiny_unresolved, obs,
         tracks_out.append({"track_id": tid, "class": name, "members": members,
                            "views": views, "review": [], "links": []})
 
-    # 小样本类按类聚合为一条复核轨迹（不再每框一条）
+    # 未定类/已剔除的小样本只留在 review 记录里，不再生成无类轨迹行
     for te in tiny_entries:
         objs = [obs_by_id[i] for i in (te.get("members") or []) if i in obs_by_id]
         if not objs:
             continue
         objs.sort(key=lambda o: (o["fi"], o["box"][0], o["box"][1]))
-        tid += 1
-        members = [{"frame": o["frame"], "box": list(o["box"]),
-                    "confidence": o.get("confidence", "high")} for o in objs]
         picked, seen_frames = [], set()
         for o in sorted(objs, key=lambda o: (
                 str(o.get("confidence") or "high").lower() == "high",
@@ -126,25 +123,17 @@ def _build_tracks_and_review(final_entries, tiny_entries, tiny_unresolved, obs,
             picked = objs[:1]
         views = [{"frame": o["frame"], "box": list(o["box"]),
                   "crop": o.get("crop")} for o in picked]
-        reasons = [te["reason"]]
-        tracks_out.append({"track_id": tid, "class": None, "members": members,
-                           "views": views, "review": reasons, "links": []})
-        review.append({"track_id": tid, "kind": "track", "reasons": reasons, "views": views})
+        review.append({"track_id": None, "kind": "track", "reasons": [te["reason"]],
+                       "views": views})
 
     unresolved = tiny_unresolved
     for o in obs:
         if o.get("class") or o.get("suppressed") or o.get("review_handled"):
             continue
         unresolved += 1
-        tid += 1
         reasons = list(dict.fromkeys(o.get("review") or ["品类无法判定（修复失败）"]))
         v = [{"frame": o["frame"], "box": list(o["box"]), "crop": o.get("crop")}]
-        tracks_out.append({
-            "track_id": tid, "class": None,
-            "members": [{"frame": o["frame"], "box": list(o["box"]),
-                         "confidence": o.get("confidence", "high")}],
-            "views": v, "review": reasons, "links": []})
-        review.append({"track_id": tid, "kind": "track", "reasons": reasons, "views": v})
+        review.append({"track_id": None, "kind": "track", "reasons": reasons, "views": v})
 
     for nm in failed_frames:
         review.append({"track_id": None, "kind": "failed_frame", "frame": nm,

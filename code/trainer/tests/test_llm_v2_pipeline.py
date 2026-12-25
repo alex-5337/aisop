@@ -147,6 +147,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], [])
         item = [r for r in res["review"] if r.get("kind") == "track"][0]
         self.assertTrue(any("品类无法归并" in x for x in item["reasons"]))
+        self.assertEqual(res["tracks"], [])
         self.assertNotIn("其他", res["kinds"])
 
     def test_new_kind_is_registered_without_repair_call(self):
@@ -489,6 +490,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["stats"]["tiny_boxes"], 1)
         item = [r for r in res["review"] if r.get("kind") == "track"][0]
         self.assertTrue(any("同品类合并剔除" in x for x in item["reasons"]))
+        self.assertEqual([t["class"] for t in res["tracks"]], ["单件盒"])
 
     def test_tiny_class_keep_gets_labeled(self):
         frames = self._make_seq(1, sub="vid_tinykeep")

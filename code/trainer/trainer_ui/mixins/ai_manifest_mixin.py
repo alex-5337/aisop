@@ -11,14 +11,13 @@ from .. import theme
 
 
 def _aggregate_manifest_tracks(tracks):
-    """兼容旧 v2 状态：把同一最终类别的多条轨迹合并展示为一条，待复核无类轨迹保持独立。"""
+    """兼容旧 v2 状态：把同一最终类别的多条轨迹合并为一条；未定类孤例轨迹直接忽略。"""
     out, by_class = [], {}
     for tr in tracks or []:
         if not isinstance(tr, dict):
             continue
         cls = tr.get("class")
         if not cls:
-            out.append(tr)
             continue
         cur = by_class.get(cls)
         if cur is None:

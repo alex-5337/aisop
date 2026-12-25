@@ -35,15 +35,15 @@ class TestAggregateManifestTracks(unittest.TestCase):
              "views": [], "review": ["待人工确认"], "links": []},
         ]
         out = _aggregate_manifest_tracks(tracks)
-        self.assertEqual([t["track_id"] for t in out], [1, 3, 4])
+        self.assertEqual([t["track_id"] for t in out], [1, 3])
         pkg = out[0]
         self.assertEqual(pkg["class"], "包裹")
         self.assertEqual([m["frame"] for m in pkg["members"]],
                          ["v/00001.jpg", "v/00002.jpg", "v/00003.jpg", "v/00005.jpg"])
         self.assertEqual([v["frame"] for v in pkg["views"]],
                          ["v/00003.jpg", "v/00001.jpg"])
-        self.assertEqual(out[2]["class"], None)
-        self.assertEqual(out[2]["review"], ["待人工确认"])
+        # 未定类孤例轨迹不展示
+        self.assertTrue(all(t.get("class") for t in out))
         # 原始输入不被改坏
         self.assertEqual(len(tracks[0]["members"]), 2)
 
