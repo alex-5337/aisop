@@ -15,6 +15,26 @@ from ltcore.media import (
 from .camera_dialog_utils import merge_live_payload, open_attempts
 
 
+def _make_preview(frame, size):
+    """在工作线程完成缩放与 BGR→RGB，主线程只做 PhotoImage 粘贴，避免高分预览卡 UI。"""
+    if frame is None or not size:
+        return None
+    import cv2
+    tw, th = int(size[0]), int(size[1])
+    h, w = frame.shape[:2]
+    if w <= 0 or h <= 0 or tw <= 0 or th <= 0:
+        return None
+    scale = min(tw / float(w), th / float(h))
+    nw = max(1, int(w * scale))
+    nh = max(1, int(h * scale))
+    if (nw, nh) != (w, h):
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        small = cv2.resize(frame, (nw, nh), interpolation=interp)
+    else:
+        small = frame
+    return cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+
+
 def _apply_live(d, rec, payload):
     parts = []
     if payload.get("width") or payload.get("height"):
@@ -230,8 +250,12 @@ class CameraWorker:
                 if (rec.width, rec.height) != last_dims:
                     last_dims = (rec.width, rec.height)
                     d._set_state(width=rec.width, height=rec.height)
+                preview = _make_preview(frame, d._preview_size)
                 with d._lock:
                     d._latest = frame
+                    if preview is not None:
+                        d._preview_img = preview
+                        d._preview_seq += 1
                 if rec.is_recording:
                     rotated = rec.write_frame(frame)
                     if rotated:

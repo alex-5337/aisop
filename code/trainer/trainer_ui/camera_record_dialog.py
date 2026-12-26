@@ -42,6 +42,7 @@ class CameraRecordDialog(tk.Toplevel):
 
     PREVIEW_W = 560
     PREVIEW_H = 315
+    TICK_MS = 33
 
     @classmethod
     def show(cls, parent, app):
@@ -70,6 +71,12 @@ class CameraRecordDialog(tk.Toplevel):
         self._stop = threading.Event()
         self._rec = None
         self._latest = None
+        self._preview_img = None
+        self._preview_seq = 0
+        self._last_render_seq = -1
+        self._status_cache = None
+        self._file_cache = None
+        self._record_btn_key = None
         self._preview_photo = None
         self._img_item = None
         self._placeholder = None
@@ -259,7 +266,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._worker = threading.Thread(target=self._session.run,
                                         args=(self._initial_cfg, order), daemon=True)
         self._worker.start()
-        self._after_id = self.after(50, self._tick)
+        self._after_id = self.after(self.TICK_MS, self._tick)
 
     def _add_slider(self, grid, row, col, key, label, var, lo, hi, suffix="",
                     release_only=False):
@@ -558,21 +565,22 @@ class CameraRecordDialog(tk.Toplevel):
             self._btn_refresh.configure(state="normal" if editable else "disabled")
             self._dir_entry.configure(state="normal" if editable else "disabled")
             self._browse_btn.configure(state="normal" if editable else "disabled")
+        status_text = None
+        status_fg = theme.DIM
         if phase in ("opening", "scanning"):
             if phase == "scanning":
-                text = "正在扫描摄像头设备…"
+                status_text = "正在扫描摄像头设备…"
             else:
-                text = self._opening_msg or "正在自动查找并打开 USB 摄像头…"
-            self._status.configure(text=text, fg=theme.DIM)
-            self._record_btn.configure(text="开始录制", state="disabled")
+                status_text = self._opening_msg or "正在自动查找并打开 USB 摄像头…"
+            self._set_record_btn("开始录制", "disabled")
         elif phase == "preview":
             if self._busy_msg:
-                self._status.configure(text=self._busy_msg, fg=theme.YELLOW)
+                status_text, status_fg = self._busy_msg, theme.YELLOW
             else:
-                self._status.configure(
-                    text="摄像头就绪  %d×%d  ·  %.0f fps"
-                         % (st["width"], st["height"], st["fps"]), fg=theme.GREEN)
-            self._record_btn.configure(text="开始录制", state="normal")
+                status_text = ("摄像头就绪  %d×%d  ·  %.0f fps"
+                               % (st["width"], st["height"], st["fps"]))
+                status_fg = theme.GREEN
+            self._set_record_btn("开始录制", "normal")
             dims = (st["width"], st["height"])
             if dims[0] and dims[1]:
                 if dims != self._last_preview_dims or time.time() > self._resize_until:
@@ -582,42 +590,58 @@ class CameraRecordDialog(tk.Toplevel):
                         self._res_combo.set_value(label)
         elif phase == "recording":
             seg_idx = int(st["segments"]) + 1
-            self._status.configure(
-                text="● 录制中  %s  ·  第 %d 段  %s"
-                     % (_fmt_elapsed(st["elapsed"]), seg_idx,
-                        _fmt_size(st["current_size"])), fg=theme.GREEN)
-            self._record_btn.configure(text="停止录制", state="normal")
+            status_text = ("● 录制中  %s  ·  第 %d 段  %s"
+                           % (_fmt_elapsed(st["elapsed"]), seg_idx,
+                              _fmt_size(st["current_size"])))
+            status_fg = theme.GREEN
+            self._set_record_btn("停止录制", "normal")
         elif phase == "error":
-            self._status.configure(text="错误：" + st["error"], fg=theme.ORANGE)
-            self._record_btn.configure(text="开始录制", state="disabled")
+            status_text, status_fg = "错误：" + st["error"], theme.ORANGE
+            self._set_record_btn("开始录制", "disabled")
+        if status_text is not None:
+            key = (status_text, status_fg)
+            if key != self._status_cache:
+                self._status_cache = key
+                self._status.configure(text=status_text, fg=status_fg)
         path = st.get("path") or ""
-        self._file_label.configure(
-            text=("当前文件：" + path) if path
-            else "单段达到 2GB 自动新建下一段：record_时间戳.mp4 / _02 / _03…")
+        file_text = ("当前文件：" + path) if path \
+            else "单段达到 2GB 自动新建下一段：record_时间戳.mp4 / _02 / _03…"
+        if file_text != self._file_cache:
+            self._file_cache = file_text
+            self._file_label.configure(text=file_text)
+
+    def _set_record_btn(self, text, state):
+        key = (text, state)
+        if self._record_btn_key == key:
+            return
+        self._record_btn_key = key
+        self._record_btn.configure(text=text, state=state)
 
     def _render_preview(self):
         with self._lock:
-            frame = self._latest
-        if frame is None:
+            seq = self._preview_seq
+            img = self._preview_img
+        if img is None or seq == self._last_render_seq:
             return
+        self._last_render_seq = seq
         try:
-            rgb = frame[:, :, ::-1]
-            im = Image.fromarray(rgb)
             tw, th = self._preview_size
-            scale = min(tw / max(1, im.width), th / max(1, im.height))
-            nw, nh = max(1, int(im.width * scale)), max(1, int(im.height * scale))
-            if (nw, nh) != im.size:
-                im = im.resize((nw, nh), getattr(Image, "Resampling", Image).BILINEAR)
-            photo = ImageTk.PhotoImage(im)
-            self._preview_photo = photo
-            if self._img_item is None:
-                if self._placeholder is not None:
-                    self._canvas.delete(self._placeholder)
-                    self._placeholder = None
-                self._img_item = self._canvas.create_image(
-                    tw // 2, th // 2, image=photo, anchor="center")
+            nh, nw = img.shape[:2]
+            im = Image.fromarray(img)
+            photo = self._preview_photo
+            if photo is None or photo.width() != nw or photo.height() != nh:
+                photo = ImageTk.PhotoImage(im)
+                self._preview_photo = photo
+                if self._img_item is None:
+                    if self._placeholder is not None:
+                        self._canvas.delete(self._placeholder)
+                        self._placeholder = None
+                    self._img_item = self._canvas.create_image(
+                        tw // 2, th // 2, image=photo, anchor="center")
+                else:
+                    self._canvas.itemconfigure(self._img_item, image=photo)
             else:
-                self._canvas.itemconfigure(self._img_item, image=photo)
+                photo.paste(im)
         except Exception:
             pass
 
@@ -627,7 +651,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._drain_events()
         self._update_ui()
         self._render_preview()
-        self._after_id = self.after(50, self._tick)
+        self._after_id = self.after(self.TICK_MS, self._tick)
 
     def _choose_dir(self):
         cur = self._dir_var.get().strip()

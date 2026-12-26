@@ -571,6 +571,22 @@ class TestCameraRecorder(unittest.TestCase):
         self.assertEqual(merged, {"offsets": {"brightness": 5, "contrast": 8},
                                   "fps": 25, "focus": 500})
 
+    def test_make_preview_scales_and_converts_bgr_to_rgb(self):
+        from trainer_ui.camera_worker import _make_preview
+
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        frame[:, :, 0] = 10   # B
+        frame[:, :, 2] = 200  # R
+        small = _make_preview(frame, (560, 315))
+        self.assertIsNotNone(small)
+        self.assertEqual(small.shape, (315, 420, 3))  # 4:3 等比缩放适配 560×315
+        self.assertEqual(int(small[0, 0, 0]), 200)  # RGB 首个通道来自原 R
+        self.assertEqual(int(small[0, 0, 2]), 10)
+        wide = _make_preview(np.zeros((1080, 1920, 3), dtype=np.uint8), (560, 315))
+        self.assertEqual(wide.shape, (315, 560, 3))
+        self.assertIsNone(_make_preview(None, (560, 315)))
+        self.assertIsNone(_make_preview(frame, (0, 0)))
+
     def test_frame_is_blank_detects_black_frames(self):
         from ltcore.media import frame_is_blank
         self.assertTrue(frame_is_blank(None))
