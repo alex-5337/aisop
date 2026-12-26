@@ -10,7 +10,7 @@ from ..config import DEFAULT_WORKERS, ONTOLOGY_FIELDS, UNLIMITED
 
 from ._common import _json_obj
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 
 class Database:
@@ -94,7 +94,8 @@ class Database:
                          ("keyframe_thr", "REAL DEFAULT 0"),
                          ("auto_add", "INTEGER DEFAULT 1"),
                          ("anchor_sec", "REAL DEFAULT 0.25"),
-                         ("track_cfg", "TEXT DEFAULT '{}'")):
+                         ("track_cfg", "TEXT DEFAULT '{}'"),
+                         ("occlusion_mode", "TEXT DEFAULT 'object'")):
             if col not in cols:
                 c.execute(f"ALTER TABLE llm_config ADD COLUMN {col} {ddl}")
         # manifest_cap 为 TEXT：直接存 UNLIMITED 或正整数，不用 0/NULL 哨兵。
@@ -111,14 +112,15 @@ class Database:
                   "prompt TEXT, inventory_prompt TEXT, consolidate_prompt TEXT, locate_prompt TEXT, "
                   f"workers INTEGER DEFAULT {DEFAULT_WORKERS}, keyframe_thr REAL DEFAULT 0, "
                   "auto_add INTEGER DEFAULT 1, manifest_cap TEXT NOT NULL DEFAULT 'UNLIMITED', "
-                  "anchor_sec REAL NOT NULL DEFAULT 0.25, track_cfg TEXT NOT NULL DEFAULT '{}')")
+                  "anchor_sec REAL NOT NULL DEFAULT 0.25, track_cfg TEXT NOT NULL DEFAULT '{}', "
+                  "occlusion_mode TEXT NOT NULL DEFAULT 'object')")
         c.execute("INSERT INTO llm_config(id, base_url, model, api_key_enc, prompt, "
                   "inventory_prompt, consolidate_prompt, locate_prompt, workers, "
-                  "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg) "
+                  "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, occlusion_mode) "
                   "SELECT id, base_url, model, api_key_enc, prompt, "
                   "inventory_prompt, consolidate_prompt, COALESCE(locate_prompt, ''), workers, "
-                  "keyframe_thr, auto_add, ?, COALESCE(anchor_sec, 0.25), COALESCE(track_cfg, '{}') "
-                  "FROM llm_config_old",
+                  "keyframe_thr, auto_add, ?, COALESCE(anchor_sec, 0.25), COALESCE(track_cfg, '{}'), "
+                  "COALESCE(occlusion_mode, 'object') FROM llm_config_old",
                   (cap_text,))
         c.execute("DROP TABLE llm_config_old")
 
@@ -346,7 +348,11 @@ class Database:
         c.execute("CREATE TABLE IF NOT EXISTS project_version_classes ("
                   "version_id INTEGER NOT NULL REFERENCES project_annotation_versions(version_id), "
                   "position INTEGER NOT NULL, name TEXT NOT NULL, descr TEXT DEFAULT '', "
+                  "meta TEXT DEFAULT '{}', "
                   "PRIMARY KEY(version_id, position))")
+        vcols = [r[1] for r in c.execute("PRAGMA table_info(project_version_classes)")]
+        if "meta" not in vcols:
+            c.execute("ALTER TABLE project_version_classes ADD COLUMN meta TEXT DEFAULT '{}'")
         c.execute("CREATE TABLE IF NOT EXISTS project_version_labels ("
                   "version_id INTEGER NOT NULL REFERENCES project_annotation_versions(version_id), "
                   "path TEXT NOT NULL, content TEXT NOT NULL, "

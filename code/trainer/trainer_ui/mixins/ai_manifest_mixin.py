@@ -25,7 +25,7 @@ def _aggregate_manifest_tracks(tracks):
                 "track_id": tr.get("track_id"), "class": cls,
                 "members": list(tr.get("members") or []),
                 "views": list(tr.get("views") or []),
-                "review": list(tr.get("review") or []),
+                "review": [],
                 "links": list(tr.get("links") or []),
             }
             by_class[cls] = cur
@@ -39,9 +39,6 @@ def _aggregate_manifest_tracks(tracks):
             if isinstance(v, dict) and v.get("frame") not in seen_frames:
                 cur["views"].append(v)
                 seen_frames.add(v.get("frame"))
-        for r in tr.get("review") or []:
-            if r not in cur["review"]:
-                cur["review"].append(r)
     for tr in out:
         if tr.get("class"):
             tr["members"].sort(key=lambda m: (str(m.get("frame") or ""),
@@ -77,6 +74,12 @@ class AiManifestMixin:
                                 if k in saved_v2:
                                     data[k] = saved_v2.get(k)
                             data["tracks"] = _aggregate_manifest_tracks(data.get("tracks"))
+                            # 清理旧状态里的待确认/待复核轨迹残留
+                            data["review"] = [r for r in (data.get("review") or [])
+                                              if isinstance(r, dict) and r.get("kind") != "track"]
+                            if isinstance(data.get("stats"), dict):
+                                data["stats"] = dict(data["stats"])
+                                data["stats"]["review"] = len(data["review"])
                             data["v2"] = True
                             self.ai_manifest = data
                             self._refresh_manifest_label()
@@ -108,10 +111,7 @@ class AiManifestMixin:
                 self.ai_manifest_label.configure(text=f"基准: {n} 个物料", fg=theme.GREEN)
         else:
             self.ai_manifest_label.configure(text="基准: 未建立", fg=theme.DIM)
-        if hasattr(self, "ai_tracks_btn"):
-            nt = len((self.ai_manifest or {}).get("tracks") or []) if self.ai_manifest else 0
-            self.ai_tracks_btn.configure(text=f"轨迹 {nt}",
-                                         state="normal" if nt else "disabled")
+
 
     def _persist_v2_result(self, res):
         """把 v2 结果落库：物料清单/别名 + v2_state JSON（含 track/词典/待复核）。"""

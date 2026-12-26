@@ -182,6 +182,9 @@ def normalize_kind(raw, name="", kinds=None):
         return ""
     if r in vocab:
         return r
+    # 四级命名的品类路径（大类-中类-小类）整体保留，不能被单段预设子串拆回单层
+    if "-" in r:
+        return r if is_valid_new_kind(r) else ""
     for syn, tgt in ONTOLOGY_KIND_SYNONYMS.items():
         if tgt in vocab and (syn in r or (name and name.endswith(syn))):
             return tgt

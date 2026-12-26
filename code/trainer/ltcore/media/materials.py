@@ -13,6 +13,7 @@ MATERIAL_TEMPLATE_NAME = "物料清单模板.xlsx"
 
 ONTOLOGY_COLUMNS = (("kind", "品类"), ("material", "材质"), ("form", "形态"),
                     ("structure", "结构"), ("function", "用途"))
+KIND_LEVEL_HEADERS = (("major", "大类"), ("mid", "中类"), ("minor", "小类"))
 
 
 _ONTOLOGY_HEADER_LABELS = dict(ONTOLOGY_COLUMNS)
@@ -68,34 +69,47 @@ def _dedupe_material_entries(entries):
 
 
 def _read_sheet_rows(rows):
-    """从二维行（xlsx/csv）解析 [(名称, 说明, 元数据dict)]，兼容新旧两列格式。"""
+    """从二维行（xlsx/csv）解析 [(物料, 说明, 元数据dict)]。
+
+    支持四级表头（物料名称/物料 + 大类 + 中类 + 小类 + 材质/形态/结构/用途 + 说明）
+    及旧版（物料名称 + 品类 + …）；大类/中类/小类合并为 kind="大类-中类-小类"。
+    """
     out = []
     header_checked = False
+    name_col = 0
     col_desc = 1
     onto_cols = {}
+    level_cols = {}
     for row in rows:
         if not row:
             continue
         cells = list(row)
-        first = _clean_material(cells[0] if len(cells) > 0 else "")
-        if not first:
-            continue
         if not header_checked:
             header_checked = True
-            if first.lower() in MATERIAL_HEADERS:
-                # 表头行：按列名定位本体属性列与说明列
+            headers = [_clean_material(c) for c in cells]
+            low = [h.lower() for h in headers]
+            name_idx = next((i for i, h in enumerate(low) if h in MATERIAL_HEADERS), None)
+            if name_idx is not None:
+                name_col = name_idx
                 col_desc = None
-                for i, h in enumerate(cells):
+                for i, h in enumerate(headers):
+                    lh = h.lower()
+                    if lh in ("大类", "中类", "小类"):
+                        level_cols[lh] = i
+                        continue
                     fld = _match_ontology_field(h)
                     if fld:
                         onto_cols.setdefault(fld, i)
                     elif _is_desc_header(h):
                         col_desc = i
                 if col_desc is None:
-                    col_desc = 1 if len(cells) > 1 else None
+                    col_desc = name_col + 1 if len(cells) > name_col + 1 else None
                 continue
+        name = _clean_material(cells[name_col] if name_col < len(cells) else "")
+        if not name:
+            continue
         desc = ""
-        if col_desc is not None and len(cells) > col_desc:
+        if col_desc is not None and col_desc < len(cells):
             desc = cells[col_desc]
         meta = {}
         for fld, idx in onto_cols.items():
@@ -103,7 +117,16 @@ def _read_sheet_rows(rows):
                 v = _clean_material(cells[idx])
                 if v:
                     meta[fld] = v
-        out.append((first, desc, meta))
+        if level_cols:
+            parts = []
+            for _k, zh in KIND_LEVEL_HEADERS:
+                idx = level_cols.get(zh)
+                v = _clean_material(cells[idx]) if idx is not None and idx < len(cells) else ""
+                if v:
+                    parts.append(v)
+            if parts:
+                meta["kind"] = "-".join(parts)
+        out.append((name, desc, meta))
     return out
 
 
@@ -159,6 +182,11 @@ def read_material_entries(path):
                         v = _clean_material(it.get(key, it.get(zh, nested.get(key, ""))))
                         if v:
                             meta[key] = v
+                    if not meta.get("kind"):
+                        parts = [_clean_material(it.get(zh, nested.get(k, "")))
+                                 for k, zh in KIND_LEVEL_HEADERS]
+                        if any(parts):
+                            meta["kind"] = "-".join(p for p in parts if p)
                     entries.append((name, desc, meta))
     else:  # .txt 等纯文本，每行一个物料名
         text = None
@@ -188,20 +216,29 @@ def read_material_list(path):
 def write_material_template(path, classes=None, descs=None, metas=None):
     """导出物料清单模板（xlsx；无 openpyxl 时回退 CSV）。
 
-    主表列：物料名称 + 本体本质属性（品类/材质/形态/结构/用途）+ 说明（可选）。
-    若提供 classes 则预填现有物料、说明与本体元数据，可作为清单备份或在此增改后重新导入。
+    主表列按四级命名：物料名称 + 大类/中类/小类（合称品类）+ 材质/形态/结构/用途 + 说明。
+    若提供 classes 则预填现有物料、说明与本体元数据，可作为清单备份或导出表。
     另附“填写说明”工作表。"""
+    from ltcore.config import split_kind_path
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     classes = [c for c in (classes or []) if str(c).strip()]
     descs = descs or {}
     metas = metas or {}
-    headers = ["物料名称"] + [zh for _, zh in ONTOLOGY_COLUMNS] + ["说明（可选）"]
+    other_cols = [(k, zh) for k, zh in ONTOLOGY_COLUMNS if k != "kind"]
+    headers = (["物料名称"] + [zh for _, zh in KIND_LEVEL_HEADERS]
+               + [zh for _, zh in other_cols] + ["说明（可选）"])
     suffix = path.suffix.lower()
 
     def _row(name):
         meta = metas.get(name) or {}
-        return ([name] + [str(meta.get(k, "") or "") for k, _ in ONTOLOGY_COLUMNS]
+        parts = split_kind_path(meta.get("kind", ""))
+        if len(parts) == 1:
+            levels = ["", "", parts[0]]
+        else:
+            levels = (parts + ["", "", ""])[:3]
+        return ([name] + levels
+                + [str(meta.get(k, "") or "") for k, _ in other_cols]
                 + [descs.get(name, "") or ""])
 
     if suffix != ".csv":
@@ -221,24 +258,24 @@ def write_material_template(path, classes=None, descs=None, metas=None):
                 cell.alignment = Alignment(horizontal="center")
             for name in classes:
                 ws.append(_row(name))
-            widths = [26, 10, 12, 12, 16, 12, 40]
+            widths = [26, 14, 14, 14, 14, 14, 18, 14, 40]
             for i, w in enumerate(widths[:len(headers)], start=1):
                 ws.column_dimensions[get_column_letter(i)].width = w
             ws.freeze_panes = "A2"
             guide = wb.create_sheet("填写说明")
             guide.append(["使用说明"])
             guide["A1"].font = Font(bold=True)
-            for ln in ("1. A 列「物料名称」必填（每行一个）；首行表头请保留，第一列为空的行会被忽略。",
-                       "2. B~F 列为物料本体元数据（本质属性，跨照片稳定，用于区分物料与命名）：",
-                       "   品类（最上位类别词，如 盒/袋/板/杆/支架/标签）；材质（如 纸质/塑料/金属/泡沫）；",
-                       "   形态（如 方形/长条形/圆形/片状/袋状）；结构（如 带盖/带孔/折叠/捆扎，可空）；",
-                       "   用途（如 包装/承载/分隔/固定/标识，可空）。",
-                       "3. 元数据不要填颜色、大小、方位、动作、数量等随照片变化的偶然属性；",
-                       "4. G 列「说明（可选）」为辅助描述；",
-                       "5. 若模板已预填现有物料，可直接增改后保存；回到训练器点「导入清单」选择该文件，",
+            for ln in ("1. A 列「物料名称」必填（每行一个），叶级目标称物料、不要称为类；"
+                       "首行表头请保留。",
+                       "2. 四级命名：大类-中类-小类-物料；B~D 列分别填大类、中类、小类（三段合称品类，"
+                       "各 2~4 字，可只填小类兼容旧词）。",
+                       "3. 其余列为本体元数据：材质（大类|具体材质）、形态、结构、用途（可空）。",
+                       "4. 元数据不要填颜色、大小、方位、动作、数量等随照片变化的偶然属性；",
+                       "5. 最后一列「说明（可选）」为辅助描述；",
+                       "6. 若模板已预填现有物料，可直接增改后保存；回到训练器点「导入清单」选择该文件，",
                        "   同名物料不会重复添加，仅用非空字段更新说明与元数据；",
-                       "6. 也支持导入 .csv（同样表头）/ .txt（每行一个名称）/ .json；",
-                       "   旧版仅“物料名称+说明”两列的清单仍可直接导入。"):
+                       "7. 兼容旧版表头（物料名称 + 品类 + 材质… / 仅物料名称+说明），"
+                       "也支持 .csv / .txt / .json 导入。"):
                 guide.append([ln])
             guide.column_dimensions["A"].width = 96
             wb.save(str(path))

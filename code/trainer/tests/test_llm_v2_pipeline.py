@@ -151,8 +151,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["stats"]["merged_failed"], 1)
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["names"], [])
-        item = [r for r in res["review"] if r.get("kind") == "track"][0]
-        self.assertTrue(any("品类无法归并" in x for x in item["reasons"]))
+        self.assertFalse([r for r in res["review"] if r.get("kind") == "track"])
         self.assertEqual(res["tracks"], [])
         self.assertNotIn("其他", res["kinds"])
 
@@ -203,9 +202,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], ["测试蓝盒"])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["stats"]["unresolved"], 2)
-        reasons = [r for item in res["review"] for r in item["reasons"]]
-        self.assertTrue(any("闭集未匹配已有类别" in r for r in reasons))
-        self.assertTrue(any("测试蓝盒" in r for r in reasons))
+        self.assertFalse([r for r in res["review"] if r.get("kind") == "track"])
 
     def test_closed_set_matching_candidate_assigned(self):
         frames = self._make_seq(2, sub="vid_closed_ok")
@@ -257,8 +254,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], ["块状连接配件"])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["stats"]["unresolved"], 2)
-        reasons = [r for item in res["review"] for r in item["reasons"]]
-        self.assertTrue(any("闭集未匹配已有类别" in r and "块状连接配件" in r for r in reasons))
+        self.assertFalse([r for r in res["review"] if r.get("kind") == "track"])
 
     def test_auto_add_reuses_existing_canonical_name(self):
         frames = self._make_seq(8, sub="vid_reuse")
@@ -366,8 +362,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], [])
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["stats"]["unresolved"], 16)
-        reasons = [r for item in res["review"] for r in item["reasons"]]
-        self.assertTrue(any("未获模型归类" in r for r in reasons))
+        self.assertFalse([r for r in res["review"] if r.get("kind") == "track"])
 
     def test_track_name_audit_failure_retries_rep_only(self):
         # 同种子帧图外观一致 → 8 帧连成一条多视图轨迹，多图审核失败退代表图重试
@@ -420,8 +415,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(sum(len(v) for v in res["frames"].values()), 0)
         self.assertEqual(res["stats"]["unresolved"], 8)
         self.assertTrue(any("命名调用失败" in m for m in logs))
-        reasons = [r for item in res["review"] for r in item["reasons"]]
-        self.assertTrue(any("未获模型归类" in r for r in reasons))
+        self.assertFalse([r for r in res["review"] if r.get("kind") == "track"])
 
     def test_kind_group_merge_merges_same_kind_duplicate_classes(self):
         frames = self._make_seq(5, sub="vid_kgmerge")
@@ -494,8 +488,7 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
         self.assertEqual(res["names"], ["单件盒"])
         self.assertEqual(res["stats"]["tiny_reviewed"], 1)
         self.assertEqual(res["stats"]["tiny_boxes"], 1)
-        item = [r for r in res["review"] if r.get("kind") == "track"][0]
-        self.assertTrue(any("同品类合并剔除" in x for x in item["reasons"]))
+        self.assertFalse([r for r in res["review"] if r.get("kind") == "track"])
         self.assertEqual([t["class"] for t in res["tracks"]], ["单件盒"])
 
     def test_tiny_class_keep_gets_labeled(self):

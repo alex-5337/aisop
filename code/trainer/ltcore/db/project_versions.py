@@ -6,8 +6,11 @@ class ProjectVersionsMixin:
     """标注版本仓储。"""
 
     def version_create(self, pid, name, note, classes, labels, image_count, box_count,
-                       model_path=""):
-        """classes=[(name,descr)…]（顺序=标签索引），labels={相对labels路径: 文本}。返回版本号。"""
+                       model_path="", metas=None):
+        """classes=[(name,descr)…]（顺序=标签索引），labels={相对labels路径: 文本}。返回版本号。
+        metas 为 {name: 本体元数据 dict}（可选，保存 kind 品类路径等）。"""
+        import json as _json
+        metas = metas or {}
         with self.db.transaction() as c:
             cur = c.execute(
                 "INSERT INTO project_annotation_versions"
@@ -17,8 +20,10 @@ class ProjectVersionsMixin:
                  model_path or ""))
             vid = cur.lastrowid
             for i, (n, d) in enumerate(classes):
-                c.execute("INSERT INTO project_version_classes(version_id, position, name, descr) "
-                          "VALUES(?,?,?,?)", (vid, i, n, d or ""))
+                meta = metas.get(n) or {}
+                c.execute("INSERT INTO project_version_classes(version_id, position, name, descr, meta) "
+                          "VALUES(?,?,?,?,?)", (vid, i, n, d or "",
+                                                _json.dumps(meta, ensure_ascii=False)))
             for rel, content in labels.items():
                 c.execute("INSERT INTO project_version_labels(version_id, path, content) "
                           "VALUES(?,?,?)", (vid, str(rel), content))
@@ -42,12 +47,27 @@ class ProjectVersionsMixin:
         classes = [(r["name"], r["descr"] or "") for r in self.db.query(
             "SELECT name, descr FROM project_version_classes WHERE version_id=? ORDER BY position",
             (vid,))]
+        metas = {}
+        try:
+            for r in self.db.query(
+                    "SELECT name, meta FROM project_version_classes WHERE version_id=?",
+                    (vid,)):
+                import json as _json
+                try:
+                    mt = _json.loads(r["meta"] or "{}")
+                except Exception:
+                    mt = {}
+                if isinstance(mt, dict) and mt:
+                    metas[r["name"]] = mt
+        except Exception:
+            metas = {}
         labels = {r["path"]: r["content"] for r in self.db.query(
             "SELECT path, content FROM project_version_labels WHERE version_id=?", (vid,))}
         return {"id": h["version_id"], "name": h["name"], "note": h["note"] or "",
                 "created": h["created_at"], "image_count": h["image_count"],
                 "box_count": h["box_count"], "class_count": h["class_count"],
-                "model_path": h["model_path"] or "", "classes": classes, "labels": labels}
+                "model_path": h["model_path"] or "", "classes": classes,
+                "metas": metas, "labels": labels}
     def version_set_model(self, pid, vid, model_path):
         self.db.execute(
             "UPDATE project_annotation_versions SET model_path=? WHERE version_id=? AND project_id=?",

@@ -8,7 +8,6 @@ from pathlib import Path
 from tkinter import ttk
 from types import SimpleNamespace
 
-from ltcore.llm_v2 import OCCLUSION_MODES
 
 from .. import theme
 from ..runtime import now_hms
@@ -305,6 +304,10 @@ class LayoutMixin:
         self.list_title = tk.Label(lrow, text="图片列表", bg=theme.PANEL, fg=theme.DIM,
                                    font=FONT_S, anchor="w")
         self.list_title.pack(side="left")
+        self.img_play_btn = self._icon_btn(
+            lrow, "▶", self.toggle_img_play,
+            "播放图片列表；选中物料时同步高亮其轨迹框（再点停止）")
+        self.img_play_btn.pack(side="right", padx=(0, px(6)))
         self._icon_btn(lrow, "✕", self.delete_selected_images,
                        "删除选中的图片（含标注）；多选可批量删除（也可右键图片列表）"
                        ).pack(side="right")
@@ -563,20 +566,9 @@ class LayoutMixin:
         self.ai_auto_add_hint.pack(anchor="w", padx=px(12), pady=(0, px(2)))
         row = tk.Frame(right, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=px(2))
-        tk.Label(row, text="批量遮挡处理", bg=theme.PANEL, fg=theme.TEXT, font=FONT_S).pack(side="left")
-        self.ai_occlusion_combo = ttk.Combobox(
-            row, values=tuple(OCCLUSION_MODES), width=13, state="readonly", font=FONT_S)
-        self.ai_occlusion_combo.set("跳过被挡物体")
-        self.ai_occlusion_combo.pack(side="right")
-        row = tk.Frame(right, bg=theme.PANEL)
-        row.pack(fill="x", padx=px(12), pady=px(2))
         self.ai_manifest_label = tk.Label(row, text="基准: 未建立", bg=theme.PANEL, fg=theme.DIM,
                                           font=FONT_S, anchor="w")
         self.ai_manifest_label.pack(side="left", fill="x", expand=True)
-        self.ai_tracks_btn = self._btn(row, "轨迹 0", self._show_tracks_win,
-                                       style="Small.TButton")
-        self.ai_tracks_btn.pack(side="right", padx=(px(6), 0))
-        self.ai_tracks_btn.configure(state="disabled")
         # 原「关键帧」手动标星 / 智能关键帧按钮已删除：现在全部帧直接交给 AI（不抽关键帧）
         row = tk.Frame(right, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=px(2))

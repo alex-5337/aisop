@@ -278,7 +278,8 @@ class VerifyTrainMixin:
             note = "训练完成自动保存" + (f"，模型：{Path(model).name}" if model
                                           else "（本次未找到导出的模型文件）")
             vid = self.projects.create_version(self.project_root, self.images, self.classes,
-                                               self.material_descs, name, note, model_file=model)
+                                               self.material_descs, name, note, model_file=model,
+                                               metas=self.material_metas)
             if model:
                 self.log(f"训练完成已自动保存版本 v{vid}（含模型 {Path(model).name}）：{name}")
             else:
@@ -298,7 +299,8 @@ class VerifyTrainMixin:
             name = time.strftime("批量标注 %Y-%m-%d %H:%M:%S")
             note = f"批量标注自动保存：成功 {okc}/{total} 张" + ("（已中断）" if cancelled else "")
             vid = self.projects.create_version(self.project_root, self.images, self.classes,
-                                               self.material_descs, name, note)
+                                               self.material_descs, name, note,
+                                               metas=self.material_metas)
             self.log(f"已自动保存新版本 v{vid}：{name}（成功 {okc}/{total} 张）")
             return vid
         except Exception as e:

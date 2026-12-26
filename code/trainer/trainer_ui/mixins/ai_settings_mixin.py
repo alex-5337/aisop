@@ -3,6 +3,7 @@
 import tkinter as tk
 from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import llm_chat
+from ltcore.llm_v2 import OCCLUSION_MODES
 from tkinter import messagebox, ttk
 
 from .. import theme
@@ -55,6 +56,20 @@ class AiSettingsMixin:
                    font=FONT_S, buttonbackground=theme.FIELD).pack(side="left", padx=(px(8), 0))
         tk.Label(wrow, text=f"（1~{MAX_WORKERS}，越大越快，受接口限流约束）", bg=theme.PANEL, fg=theme.DIM,
                  font=FONT_S).pack(side="left", padx=(px(8), 0))
+        orow = tk.Frame(win, bg=theme.PANEL)
+        orow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
+        tk.Label(orow, text="批量遮挡处理", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
+        occl_labels = list(OCCLUSION_MODES)
+        cur_occl = next((lbl for lbl, val in OCCLUSION_MODES.items()
+                         if val == cfg.get("occlusion_mode", "object")), occl_labels[0])
+        occlusion_var = tk.StringVar(value=cur_occl)
+        cb_occl = ttk.Combobox(orow, textvariable=occlusion_var, values=occl_labels,
+                               width=16, state="readonly", font=FONT_S)
+        cb_occl.pack(side="left", padx=(px(8), 0))
+        tk.Label(win, text="固定机位有足够参照时识别明显遮挡：跳过被挡物体=只删被挡框；"
+                           "跳过整帧=整帧不写；全部保留=不做遮挡过滤",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(520),
+                 justify="left").pack(anchor="w", padx=px(16), pady=(px(2), 0))
         # 全帧直接交给 AI 找框/命名，不再抽关键帧
         arow = tk.Frame(win, bg=theme.PANEL)
         arow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
@@ -200,7 +215,8 @@ class AiSettingsMixin:
                     inventory_prompt=prompt_texts["inventory_prompt"].get("1.0", "end"),
                     consolidate_prompt=prompt_texts["consolidate_prompt"].get("1.0", "end"),
                     anchor_sec=anchor_sec,
-                    locate_prompt=prompt_texts["locate_prompt"].get("1.0", "end"))
+                    locate_prompt=prompt_texts["locate_prompt"].get("1.0", "end"),
+                    occlusion_mode=OCCLUSION_MODES.get(occlusion_var.get(), "object"))
             except Exception as e:
                 messagebox.showerror("保存失败", f"配置写入数据库失败：{e}", parent=win)
                 return

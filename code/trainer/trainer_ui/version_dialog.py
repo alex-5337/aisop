@@ -206,7 +206,8 @@ class VersionDialog(tk.Toplevel):
         note = self._ask("新版本", "备注（可空）：") or ""
         vid = self.app.projects.create_version(self.project, self.app.images,
                                                self.app.classes, self.app.material_descs,
-                                               name.strip(), note.strip())
+                                               name.strip(), note.strip(),
+                                               metas=self.app.material_metas)
         self.app.log(f"已保存标注版本 v{vid}：{name.strip()}")
         self._refresh()
 
@@ -281,14 +282,16 @@ class VersionDialog(tk.Toplevel):
             return
         self.app.projects.create_version(self.project, self.app.images, self.app.classes,
                                          self.app.material_descs,
-                                         time.strftime("恢复前备份 %H:%M:%S"), "自动备份")
+                                         time.strftime("恢复前备份 %H:%M:%S"), "自动备份",
+                                         metas=self.app.material_metas)
         try:
-            classes, descs = self.app.projects.restore_version(self.project, vid)
+            classes, descs, metas = self.app.projects.restore_version(self.project, vid)
         except Exception as e:
             messagebox.showerror("恢复失败", str(e), parent=self)
             return
         self.app.classes = classes
         self.app.material_descs = descs
+        self.app.material_metas = {n: dict(metas.get(n) or {}) for n in classes if metas.get(n)}
         self.app.load_directory(self.project)
         model = self.app.projects.get_version_model(self.project, vid)
         if model is not None:

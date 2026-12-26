@@ -11,6 +11,16 @@ from tkinter import messagebox, font as tkfont
 from .. import theme
 from ..theme import FONT_B, FONT_H, FONT_S
 
+IMG_LIST_PLAY_MS = 300  # 图片列表连续播放节拍（毫秒）
+
+
+def _img_play_highlight(boxes, sel_idx):
+    """当前帧里属于所选物料的框坐标（归一化 x,y,w,h），供播放时轨迹高亮。"""
+    if sel_idx is None or sel_idx < 0:
+        return []
+    return [[float(x) for x in b[1:5]] for b in (boxes or [])
+            if len(b) >= 5 and int(b[0]) == sel_idx]
+
 
 class LibraryMixin:
     """图片列表交互：超长省略与跑马灯、幻灯片播放、导航、删图、快捷键。"""
@@ -250,11 +260,56 @@ class LibraryMixin:
             self._refreshing_list = False
         self.list_title.configure(text=f"图片列表 {len(self.images)} 张")
 
+    def _stop_img_play(self):
+        job = getattr(self, "_img_play_job", None)
+        self._img_play_job = None
+        self._img_play_playing = False
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        btn = getattr(self, "img_play_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(text="▶")
+            except tk.TclError:
+                pass
+
+    def toggle_img_play(self):
+        """图片列表播放：逐帧播放全部图片；选中物料时同步高亮其标注框（轨迹整合）。"""
+        if getattr(self, "_img_play_playing", False):
+            self._stop_img_play()
+            return
+        if not self.images:
+            return
+        self._img_play_playing = True
+        if hasattr(self, "img_play_btn"):
+            self.img_play_btn.configure(text="⏸")
+        self._img_play_step()
+
+    def _img_play_step(self):
+        self._img_play_job = None
+        if not getattr(self, "_img_play_playing", False) or not self.images:
+            return
+        idx = (self.cur + 1) % len(self.images)
+        self._img_play_nav = True
+        try:
+            self.load_image(idx)
+        finally:
+            self._img_play_nav = False
+        sel = self.sel_class if 0 <= getattr(self, "sel_class", -1) < len(self.classes) else None
+        self.track_hl = _img_play_highlight(self.boxes, sel)
+        self._redraw()
+        try:
+            self._img_play_job = self.root.after(IMG_LIST_PLAY_MS, self._img_play_step)
+        except tk.TclError:
+            self._stop_img_play()
+
     def load_image(self, idx):
-        # 手动切图时停掉未播完的幻灯片动画、轨迹播放与队列，不抢用户的浏览
-        stop_play = getattr(self, "_track_play_stop", None)
-        if stop_play is not None and not getattr(self, "_track_play_nav", False):
-            stop_play()
+        # 手动切图时停掉未播完的幻灯片动画与图片播放，不抢用户的浏览
+        if getattr(self, "_img_play_playing", False) and not getattr(self, "_img_play_nav", False):
+            self._stop_img_play()
         self._stop_slides()
         if self.dirty:
             self.save_labels(silent=True)

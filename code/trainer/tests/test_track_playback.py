@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""轨迹播放回归：成员帧去重保序，过滤当前项目不存在的帧。"""
+r"""图片列表播放回归：所选物料的框高亮提取。"""
 from __future__ import annotations
 
 import sys
@@ -10,23 +10,20 @@ _TRAINER = Path(__file__).resolve().parent.parent  # code/trainer
 if str(_TRAINER) not in sys.path:
     sys.path.insert(0, str(_TRAINER))
 
-from trainer_ui.mixins.ai_review_mixin import _track_play_frames  # noqa: E402
+from trainer_ui.mixins.library_mixin import _img_play_highlight  # noqa: E402
 
 
-class TestTrackPlayFrames(unittest.TestCase):
-    def test_keeps_member_order_and_dedupes_frames(self):
-        members = [{"frame": "video/v1/0003.jpg"}, {"frame": "video/v1/0001.jpg"},
-                   {"frame": "video/v1/0003.jpg"}, {"frame": "video/v1/0002.jpg"}]
-        fmap = {"video/v1/0001.jpg": Path("a"), "video/v1/0002.jpg": Path("b"),
-                "video/v1/0003.jpg": Path("c")}
-        self.assertEqual(_track_play_frames(members, fmap),
-                         ["video/v1/0003.jpg", "video/v1/0001.jpg", "video/v1/0002.jpg"])
+class TestImgPlayHighlight(unittest.TestCase):
+    def test_extract_boxes_of_selected_material(self):
+        boxes = [[0, .1, .2, .3, .4], [1, .5, .6, .1, .1], [0, .2, .1, .1, .1]]
+        self.assertEqual(_img_play_highlight(boxes, 0),
+                         [[.1, .2, .3, .4], [.2, .1, .1, .1]])
+        self.assertEqual(_img_play_highlight(boxes, 1), [[.5, .6, .1, .1]])
+        self.assertEqual(_img_play_highlight(boxes, None), [])
+        self.assertEqual(_img_play_highlight(boxes, 9), [])
 
-    def test_skips_missing_frames_and_empty_members(self):
-        fmap = {"f1": Path("a")}
-        self.assertEqual(_track_play_frames(
-            [{"frame": "gone"}, {"frame": "f1"}, {"frame": ""}, {}], fmap), ["f1"])
-        self.assertEqual(_track_play_frames([], fmap), [])
+    def test_ignores_bad_box_shapes(self):
+        self.assertEqual(_img_play_highlight([[0, .1, .2]], 0), [])
 
 
 if __name__ == "__main__":

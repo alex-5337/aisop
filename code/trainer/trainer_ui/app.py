@@ -66,9 +66,10 @@ class App(ThemeMixin, LayoutMixin, LibraryMixin, ReferenceMixin, MaterialMixin, 
         self.verify = False
         self.onnx_path = None
         self.verify_boxes = []
-        self.track_hl = []      # 轨迹浏览高亮：当前帧内该轨迹成员框（归一化 x,y,w,h）
-        self._track_play_stop = None  # 轨迹播放中停止回调（窗口关闭时清除）
-        self._track_play_nav = False  # 轨迹播放自身切帧标记：load_image 不打断播放
+        self.track_hl = []      # 图片列表播放时高亮的所选物料框（归一化 x,y,w,h）
+        self._img_play_job = None
+        self._img_play_playing = False
+        self._img_play_nav = False  # 播放自身切帧标记：load_image 不打断播放
         self.verify_busy = False
         self._vmodel = {}
         self.cfg = {"epochs": 100, "imgsz": 640, "batch": 16,

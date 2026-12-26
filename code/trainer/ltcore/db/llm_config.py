@@ -14,8 +14,8 @@ class LlmConfigStore:
     def load(self):
         row = self.db.query_one(
             "SELECT base_url, model, api_key_enc, prompt, inventory_prompt, consolidate_prompt, "
-            "locate_prompt, workers, keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg "
-            "FROM llm_config WHERE id=1")
+            "locate_prompt, workers, keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, "
+            "occlusion_mode FROM llm_config WHERE id=1")
         if row is None:
             cfg = {"base_url": DEFAULT_LLM_BASE, "model": DEFAULT_LLM_MODEL,
                    "api_key": "", "prompt": DEFAULT_AI_PROMPT,
@@ -24,7 +24,8 @@ class LlmConfigStore:
                    "locate_prompt": LOCATE_PROMPT, "workers": DEFAULT_WORKERS,
                    "keyframe_thr": DEFAULT_KEYFRAME_THR, "auto_add": True,
                    "manifest_cap": UNLIMITED, "anchor_sec": 0.25,
-                   "track_cfg": dict(TRACK_TUNING_DEFAULTS)}
+                   "track_cfg": dict(TRACK_TUNING_DEFAULTS),
+                   "occlusion_mode": "object"}
             self._insert(cfg["base_url"], cfg["model"], "", cfg["prompt"],
                          cfg["inventory_prompt"], cfg["consolidate_prompt"],
                          cfg["workers"], cfg["keyframe_thr"], 1, UNLIMITED, 0.25,
@@ -51,33 +52,39 @@ class LlmConfigStore:
             "manifest_cap": UNLIMITED if row["manifest_cap"] == UNLIMITED else int(row["manifest_cap"]),
             "anchor_sec": anchor_sec,
             "track_cfg": normalize_track_cfg(row["track_cfg"]),
+            "occlusion_mode": (str(row["occlusion_mode"] or "object").strip()
+                               if str(row["occlusion_mode"] or "object").strip() in ("object", "frame", "keep")
+                               else "object"),
         }
 
     def _insert(self, base_url, model, enc, prompt, inventory_prompt, consolidate_prompt,
-                workers, thr, auto_add, cap, anchor_sec=0.25, locate_prompt="", track_cfg=None):
+                workers, thr, auto_add, cap, anchor_sec=0.25, locate_prompt="", track_cfg=None,
+                occlusion_mode="object"):
         cap_text = UNLIMITED if cap == UNLIMITED else str(max(1, int(cap)))
         locate_prompt = (locate_prompt or "").strip() or LOCATE_PROMPT
         track_json = json.dumps(normalize_track_cfg(track_cfg), ensure_ascii=False)
+        occl = occlusion_mode if occlusion_mode in ("object", "frame", "keep") else "object"
         with self.db.transaction() as c:
             c.execute(
                 "INSERT INTO llm_config(id, base_url, model, api_key_enc, prompt, "
                 "inventory_prompt, consolidate_prompt, locate_prompt, workers, "
-                "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg) "
-                "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, occlusion_mode) "
+                "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url, "
                 "model=excluded.model, api_key_enc=excluded.api_key_enc, "
                 "prompt=excluded.prompt, inventory_prompt=excluded.inventory_prompt, "
                 "consolidate_prompt=excluded.consolidate_prompt, locate_prompt=excluded.locate_prompt, "
                 "workers=excluded.workers, keyframe_thr=excluded.keyframe_thr, "
                 "auto_add=excluded.auto_add, manifest_cap=excluded.manifest_cap, "
-                "anchor_sec=excluded.anchor_sec, track_cfg=excluded.track_cfg",
+                "anchor_sec=excluded.anchor_sec, track_cfg=excluded.track_cfg, "
+                "occlusion_mode=excluded.occlusion_mode",
                 (base_url.strip().rstrip("/"), model.strip(), enc, prompt, inventory_prompt,
                  consolidate_prompt, locate_prompt, workers, thr, 1 if auto_add else 0,
-                 cap_text, float(anchor_sec), track_json))
+                 cap_text, float(anchor_sec), track_json, occl))
 
     def save(self, base_url, model, api_key, prompt, workers, keyframe_thr, auto_add, manifest_cap,
              inventory_prompt=None, consolidate_prompt=None, anchor_sec=0.25,
-             locate_prompt=None, track_cfg=None):
+             locate_prompt=None, track_cfg=None, occlusion_mode=None):
         """全字段必传，无哨兵值；manifest_cap 取 UNLIMITED 或正整数。
         盘点/归并/找框提示词留空时回落为内置预制提示词。anchor_sec 为 AI 锚点帧间隔（秒，默认 0.25）。
         track_cfg 为跨帧串轨迹/本地跟踪/归并等高级参数（缺省用内置默认值）。"""
@@ -100,9 +107,14 @@ class LlmConfigStore:
                 track_cfg = self.load().get("track_cfg")
             except Exception:
                 track_cfg = None
+        if occlusion_mode is None:
+            try:
+                occlusion_mode = self.load().get("occlusion_mode")
+            except Exception:
+                occlusion_mode = "object"
         self._insert(base_url, model, encrypt_secret(api_key), prompt, inventory_prompt,
                      consolidate_prompt, workers, keyframe_thr, bool(auto_add), manifest_cap,
-                     anchor_sec, locate_prompt, track_cfg)
+                     anchor_sec, locate_prompt, track_cfg, occlusion_mode)
 
     def set_auto_add(self, enabled):
         """「自动新增物料」开关（勾选=抽帧盘点识别新物料；不勾选=按现有物料清单标注）。"""

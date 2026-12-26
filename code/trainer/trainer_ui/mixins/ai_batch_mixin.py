@@ -25,8 +25,6 @@ class AiBatchMixin:
             self.ai_batch_btn.configure(text="批量未标注", state="normal")
         if hasattr(self, "ai_auto_add_chk"):
             self.ai_auto_add_chk.configure(state="disabled" if self._ai_busy else "normal")
-        if hasattr(self, "ai_occlusion_combo"):
-            self.ai_occlusion_combo.configure(state="disabled" if self._ai_busy else "readonly")
 
     def _ai_boxes_for(self, img_path, manifest=None):
         """单图检测（核心逻辑在 ltcore.llm.detect_boxes）。"""
@@ -300,11 +298,13 @@ class AiBatchMixin:
             self.log("所有图片都已标注，没有需要批量标注的图片")
             return
         if auto_add:
-            mode_desc = "新流程：全部帧找框（含品类与属性）→ 轨迹命名 → 同品类合并生成规范物料"
+            mode_desc = "新流程：全部帧找框（含大类-中类-小类品类路径与属性）→ 轨迹命名 → 同品类合并生成规范物料"
         else:
             mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 个物料）归入，不新增物料"
-        choice = self.ai_occlusion_combo.get()
-        batch_cfg = dict(self.llm_cfg, occlusion_mode=OCCLUSION_MODES[choice])
+        occl_mode = self.llm_cfg.get("occlusion_mode", "object")
+        choice = next((lbl for lbl, val in OCCLUSION_MODES.items() if val == occl_mode),
+                      "跳过被挡物体")
+        batch_cfg = dict(self.llm_cfg, occlusion_mode=occl_mode)
         if not messagebox.askyesno(
                 "批量 AI 标注（新流程）",
                 f"将对 {len(targets)} 张未标注图片用新流程自动标注"
@@ -475,13 +475,10 @@ class AiBatchMixin:
         self._refresh_status()
         st = res.get("stats") or {}
         self.log("新流程完成：写入 %d 张未标注图片（找框 %s 帧、本次调用 %s 帧，"
-                 "轨迹 %s 条，物料 %s 个，待复核 %s 条）" % (
+                 "轨迹 %s 条，物料 %s 个，未定 %s 框）" % (
                      n_written, st.get("frames", "-"), st.get("detect_calls", "-"),
                      st.get("tracks", "-"),
-                     st.get("classes", len(new_names)), st.get("review", 0)))
-        for r in (res.get("review") or [])[:10]:
-            reasons = "、".join(str(x) for x in (r.get("reasons") or []))
-            self.log("待复核 track %s：%s" % (r.get("track_id"), reasons))
+                     st.get("classes", len(new_names)), st.get("unresolved", 0)))
         if 0 <= self.cur < len(self.images) and self.images[self.cur] in targets:
             self.dirty = False
             self.load_image(self.cur)

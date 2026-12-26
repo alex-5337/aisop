@@ -11,8 +11,9 @@ from ..paths import safe_dir_name
 class ProjectVersionsMixin:
     """项目标注版本创建、恢复与导出。"""
 
-    def create_version(self, project_dir, images, classes, descs, name, note="", model_file=None):
-        """把当前工作区（全部标注+物料清单）固化为不可变快照，返回版本号。
+    def create_version(self, project_dir, images, classes, descs, name, note="", model_file=None,
+                       metas=None):
+        """把当前工作区（全部标注+物料清单+本体元数据）固化为不可变快照，返回版本号。
         model_file 存在时把该 ONNX 模型复制归档到项目 models/ 下并关联到版本。"""
         root = Path(project_dir)
         labels, box_count = {}, 0
@@ -31,7 +32,7 @@ class ProjectVersionsMixin:
             box_count += sum(1 for ln in txt.splitlines() if ln.strip())
         cls = [(c, descs.get(c, "")) for c in classes]
         vid = self.store.version_create(root.name, name, note, cls, labels,
-                                        len(images), box_count)
+                                        len(images), box_count, metas=metas)
         if model_file:
             src = Path(model_file)
             if src.is_file():
@@ -97,10 +98,12 @@ class ProjectVersionsMixin:
             lp.write_text(content, "utf-8")
         classes = [n for n, _ in v["classes"]]
         descs = {n: d for n, d in v["classes"]}
-        self.store.save_materials(root.name, [(n, descs.get(n, "")) for n in classes])
+        metas = dict(v.get("metas") or {})
+        self.store.save_materials(
+            root.name, [(n, descs.get(n, ""), dict(metas.get(n) or {})) for n in classes])
         write_classes(root, classes)
         write_data_yaml(root, root / "images", classes)
-        return classes, descs
+        return classes, descs, metas
     def export_version(self, project_dir, vid, dest_zip, include_images=True):
         """导出标准 YOLO 数据集 zip：图片取当前项目，标注/类别取版本快照。"""
         root = Path(project_dir)
