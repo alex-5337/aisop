@@ -108,6 +108,22 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             self.assertEqual(store.load()["v2_track_name_prompt"], "CUSTOM_TRACK")
             db.close()
 
+    def test_v2_prompts_seeded_in_database_on_first_load(self):
+        from ltcore.llm_v2 import prompts as PR
+        with tempfile.TemporaryDirectory(prefix="v2db_") as td:
+            db = Database(Path(td) / "t.db")
+            store = LlmConfigStore(db)
+            cfg = store.load()
+            self.assertEqual(cfg["v2_detect_prompt"], PR.DETECT_PROMPT)
+            self.assertEqual(cfg["v2_miss_prompt"], PR.DETECT_MISS_PROMPT)
+            self.assertEqual(cfg["v2_track_name_prompt"], PR.TRACK_NAME_PROMPT)
+            self.assertEqual(cfg["v2_kind_merge_prompt"], PR.KIND_GROUP_MERGE_PROMPT)
+            row = db.query_one(
+                "SELECT v2_detect_prompt, v2_miss_prompt, v2_track_name_prompt, "
+                "v2_kind_merge_prompt FROM llm_config WHERE id=1")
+            self.assertTrue(all(str(v or "").strip() for v in row))
+            db.close()
+
     def test_v2_prompt_builders_and_pipeline_use_custom_prompt(self):
         from unittest import mock
         from ltcore.llm_v2 import pipeline as P

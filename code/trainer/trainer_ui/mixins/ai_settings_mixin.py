@@ -217,9 +217,8 @@ class AiSettingsMixin:
                 anchor_sec = float(self.llm_cfg.get("anchor_sec", 0.25) or 0.25)
             except Exception:
                 anchor_sec = 0.25
-            def _v2_prompt_val(k_, default_):
-                txt = prompt_texts[k_].get("1.0", "end").strip()
-                return "" if txt == str(default_).strip() else txt
+            def _v2_prompt_val(k_):
+                return prompt_texts[k_].get("1.0", "end").strip()
 
             try:
                 self.llm_store.save(
@@ -233,10 +232,10 @@ class AiSettingsMixin:
                     anchor_sec=anchor_sec,
                     locate_prompt=self.llm_cfg.get("locate_prompt", ""),
                     ai_view_mode=view_var.get(),
-                    v2_detect_prompt=_v2_prompt_val("v2_detect_prompt", DETECT_PROMPT),
-                    v2_miss_prompt=_v2_prompt_val("v2_miss_prompt", DETECT_MISS_PROMPT),
-                    v2_track_name_prompt=_v2_prompt_val("v2_track_name_prompt", TRACK_NAME_PROMPT),
-                    v2_kind_merge_prompt=_v2_prompt_val("v2_kind_merge_prompt", KIND_GROUP_MERGE_PROMPT))
+                    v2_detect_prompt=_v2_prompt_val("v2_detect_prompt"),
+                    v2_miss_prompt=_v2_prompt_val("v2_miss_prompt"),
+                    v2_track_name_prompt=_v2_prompt_val("v2_track_name_prompt"),
+                    v2_kind_merge_prompt=_v2_prompt_val("v2_kind_merge_prompt"))
             except Exception as e:
                 messagebox.showerror("保存失败", f"配置写入数据库失败：{e}", parent=win)
                 return

@@ -5,6 +5,23 @@ import json
 from ..config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_LLM_BASE, DEFAULT_LLM_MODEL, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ..security import decrypt_secret, encrypt_secret
 
+
+def _v2_prompt_defaults():
+    """v2 四类当前生效提示词的代码内置默认（首次加载时写入数据库）。"""
+    from ..llm_v2.prompts import (
+        DETECT_MISS_PROMPT,
+        DETECT_PROMPT,
+        KIND_GROUP_MERGE_PROMPT,
+        TRACK_NAME_PROMPT,
+    )
+    return {
+        "v2_detect_prompt": DETECT_PROMPT,
+        "v2_miss_prompt": DETECT_MISS_PROMPT,
+        "v2_track_name_prompt": TRACK_NAME_PROMPT,
+        "v2_kind_merge_prompt": KIND_GROUP_MERGE_PROMPT,
+    }
+
+
 class LlmConfigStore:
     """大模型接口配置（单行表）：API Key 以 DPAPI 加密存储。"""
 
@@ -17,6 +34,7 @@ class LlmConfigStore:
             "locate_prompt, workers, keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, "
             "occlusion_mode, ai_view_mode, v2_detect_prompt, v2_miss_prompt, "
             "v2_track_name_prompt, v2_kind_merge_prompt FROM llm_config WHERE id=1")
+        v2_defaults = _v2_prompt_defaults()
         if row is None:
             cfg = {"base_url": DEFAULT_LLM_BASE, "model": DEFAULT_LLM_MODEL,
                    "api_key": "", "prompt": DEFAULT_AI_PROMPT,
@@ -28,12 +46,12 @@ class LlmConfigStore:
                    "track_cfg": dict(TRACK_TUNING_DEFAULTS),
                    "occlusion_mode": "object",
                    "ai_view_mode": "keyframes",
-                   "v2_detect_prompt": "", "v2_miss_prompt": "",
-                   "v2_track_name_prompt": "", "v2_kind_merge_prompt": ""}
+                   **v2_defaults}
             self._insert(cfg["base_url"], cfg["model"], "", cfg["prompt"],
                          cfg["inventory_prompt"], cfg["consolidate_prompt"],
                          cfg["workers"], cfg["keyframe_thr"], 1, UNLIMITED, 0.25,
-                         locate_prompt=LOCATE_PROMPT, track_cfg=cfg["track_cfg"])
+                         locate_prompt=LOCATE_PROMPT, track_cfg=cfg["track_cfg"],
+                         **v2_defaults)
             return cfg
         try:
             anchor_sec = float(row["anchor_sec"] if row["anchor_sec"] is not None else 0.25)
@@ -41,6 +59,20 @@ class LlmConfigStore:
             anchor_sec = 0.25
         if not (0.05 <= anchor_sec <= 10.0):
             anchor_sec = 0.25
+        v2_vals = {k: str(row[k] or "").strip() for k in v2_defaults}
+        missing = [k for k, v in v2_vals.items() if not v]
+        if missing:
+            # v2 提示词以数据库为存放地：老库/空值首次加载时写入代码内置默认
+            for k in missing:
+                v2_vals[k] = v2_defaults[k]
+            try:
+                self.db.execute(
+                    "UPDATE llm_config SET v2_detect_prompt=?, v2_miss_prompt=?, "
+                    "v2_track_name_prompt=?, v2_kind_merge_prompt=? WHERE id=1",
+                    (v2_vals["v2_detect_prompt"], v2_vals["v2_miss_prompt"],
+                     v2_vals["v2_track_name_prompt"], v2_vals["v2_kind_merge_prompt"]))
+            except Exception:
+                pass
         return {
             "base_url": row["base_url"] or DEFAULT_LLM_BASE,
             "model": row["model"] or DEFAULT_LLM_MODEL,
@@ -62,10 +94,7 @@ class LlmConfigStore:
             "ai_view_mode": (str(row["ai_view_mode"] or "keyframes").strip()
                              if str(row["ai_view_mode"] or "keyframes").strip() in ("keyframes", "all")
                              else "keyframes"),
-            "v2_detect_prompt": str(row["v2_detect_prompt"] or "").strip(),
-            "v2_miss_prompt": str(row["v2_miss_prompt"] or "").strip(),
-            "v2_track_name_prompt": str(row["v2_track_name_prompt"] or "").strip(),
-            "v2_kind_merge_prompt": str(row["v2_kind_merge_prompt"] or "").strip(),
+            **v2_vals,
         }
 
     def _insert(self, base_url, model, enc, prompt, inventory_prompt, consolidate_prompt,
