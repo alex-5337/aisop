@@ -82,6 +82,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._suppress_live = False
         self._pending_live = {}
         self._busy_msg = ""
+        self._opening_msg = ""
         self._resize_until = 0.0
         self._last_preview_dims = (0, 0)
         self._setting_widgets = []
@@ -383,6 +384,7 @@ class CameraRecordDialog(tk.Toplevel):
                 return
             if kind in ("opened", "reopened"):
                 self._error_shown = False
+                self._opening_msg = ""
                 self._suppress_live = True
                 try:
                     self._apply_cfg_fields(payload.get("cfg") or {})
@@ -496,7 +498,10 @@ class CameraRecordDialog(tk.Toplevel):
             self._dir_entry.configure(state="normal" if editable else "disabled")
             self._browse_btn.configure(state="normal" if editable else "disabled")
         if phase in ("opening", "scanning"):
-            text = "正在扫描摄像头设备…" if phase == "scanning" else "正在自动查找并打开 USB 摄像头…"
+            if phase == "scanning":
+                text = "正在扫描摄像头设备…"
+            else:
+                text = self._opening_msg or "正在自动查找并打开 USB 摄像头…"
             self._status.configure(text=text, fg=theme.DIM)
             self._record_btn.configure(text="开始录制", state="disabled")
         elif phase == "preview":
@@ -571,17 +576,23 @@ class CameraRecordDialog(tk.Toplevel):
         if picked:
             self._dir_var.set(picked)
 
+    def _fast_cfg(self, idx):
+        """切换设备用快速裸开配置：不带宽高/帧率/像素格式，避免逐项 cap.set 等待数秒。"""
+        backend = self._backend_map.get(self._backend_var.get().strip(), "auto") or "auto"
+        return {"camera_index": idx, "backend": backend, "width": 0, "height": 0,
+                "fps": 0, "fourcc": "", "props": {}}
+
     def _on_device_pick(self):
         if self._snap()["phase"] not in ("preview", "error"):
             return
-        try:
-            cfg = self._read_cfg()
-        except ValueError as e:
-            messagebox.showwarning("摄像头参数", str(e), parent=self)
+        idx = self._device_index()
+        if idx is None:
+            messagebox.showwarning("摄像头参数", "请从下拉列表选择摄像头设备", parent=self)
             return
         self._error_shown = False
+        self._opening_msg = "正在切换摄像头…"
         self._set_state(phase="opening", error="")
-        self._cmd_q.put(("reopen", cfg, False))
+        self._cmd_q.put(("reopen", self._fast_cfg(idx), False))
 
     def _on_setting_pick(self):
         if self._snap()["phase"] not in ("preview", "error"):

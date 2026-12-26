@@ -163,6 +163,10 @@ class CameraWorker:
                             except Exception:
                                 devices = []
                             d._events.put(("scanned", devices))
+                            cfg = {"camera_index": cfg.get("camera_index", 0),
+                                   "backend": cfg.get("backend", "auto"),
+                                   "width": 0, "height": 0, "fps": 0,
+                                   "fourcc": "", "props": {}}
                             new_rec = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
                             try:
                                 used = open_attempts(new_rec, cfg, True)

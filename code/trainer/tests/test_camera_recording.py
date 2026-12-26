@@ -329,6 +329,41 @@ class TestCameraRecorder(unittest.TestCase):
         self.assertTrue(frame_is_blank(np.zeros((4, 4, 3), dtype=np.uint8)))
         self.assertFalse(frame_is_blank(np.full((4, 4, 3), 128, dtype=np.uint8)))
 
+    def test_dialog_device_pick_uses_fast_bare_config(self):
+        import queue
+
+        from trainer_ui.camera_record_dialog import CameraRecordDialog
+
+        class _Var:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        dlg = object.__new__(CameraRecordDialog)
+        dlg._devices = [{"index": 0, "name": "USB Live camera", "kind": "外接 USB",
+                         "label": "USB Live camera（外接 USB）"},
+                        {"index": 2, "name": "GESOBYTE C950", "kind": "外接 USB",
+                         "label": "GESOBYTE C950（外接 USB）"}]
+        dlg._idx_var = _Var("GESOBYTE C950（外接 USB）")
+        dlg._backend_var = _Var("自动（DirectShow → Media Foundation）")
+        dlg._backend_map = {"自动（DirectShow → Media Foundation）": "auto"}
+        dlg._cmd_q = queue.Queue()
+        dlg._error_shown = True
+        dlg._opening_msg = ""
+        dlg._set_state = lambda **kw: None
+        dlg._snap = lambda: {"phase": "preview"}
+        dlg._on_device_pick()
+        kind, cfg, strict = dlg._cmd_q.get_nowait()
+        self.assertEqual(kind, "reopen")
+        self.assertFalse(strict)
+        self.assertEqual(cfg["camera_index"], 2)
+        self.assertEqual((cfg["width"], cfg["height"], cfg["fps"], cfg["fourcc"]),
+                         (0, 0, 0, ""))
+        self.assertEqual(cfg["props"], {})
+        self.assertEqual(dlg._opening_msg, "正在切换摄像头…")
+
     def test_dialog_resolution_pick_sends_live_resize(self):
         import queue
 
