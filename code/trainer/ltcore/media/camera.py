@@ -131,24 +131,6 @@ class CameraRecorder:
                     pass
                 continue
             try:
-                if fourcc:
-                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
-                if width and int(width) > 0:
-                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-                if height and int(height) > 0:
-                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-                if fps and float(fps) > 0:
-                    cap.set(cv2.CAP_PROP_FPS, float(fps))
-                for key, value in props.items():
-                    if value is None or str(value).strip() == "":
-                        continue
-                    prop = getattr(cv2, "CAP_PROP_" + str(key).upper(), None)
-                    if prop is None:
-                        continue
-                    try:
-                        cap.set(prop, float(value))
-                    except Exception:
-                        pass
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             except Exception:
                 pass
@@ -172,6 +154,28 @@ class CameraRecorder:
         self._pending = frame
         self.backend_used = str(code)
         self.ranges = ranges or {}
+        if width or height or fourcc or fps or props:
+            self._apply_format(cv2, width=width, height=height, fourcc=fourcc, fps=fps)
+            for key, value in props.items():
+                if value is None or str(value).strip() == "":
+                    continue
+                prop = getattr(cv2, "CAP_PROP_" + str(key).upper(), None)
+                if prop is None:
+                    continue
+                try:
+                    cap.set(prop, float(value))
+                except Exception:
+                    pass
+            latest = None
+            for _ in range(4):
+                ok2, f2 = cap.read()
+                if ok2 and f2 is not None:
+                    latest = f2
+                    if not frame_is_blank(f2):
+                        break
+            if latest is not None:
+                frame = latest
+                self._pending = frame
         self.height, self.width = frame.shape[:2]
         try:
             actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
@@ -237,6 +241,162 @@ class CameraRecorder:
             return int(focus_range["min"]), int(focus_range["max"])
         return 0, CAMERA_FOCUS_MAX
 
+    def _apply_format(self, cv2, width=None, height=None, fourcc=None, fps=None):
+        """按 DirectShow 实测可靠的顺序设置采集格式：先宽高，再像素格式，最后帧率。
+        默认像素格式下提升到 800×600 以上时自动改用 MJPG，否则 USB 带宽不足会严重掉帧。"""
+        w = int(width) if width and int(width) > 0 else 0
+        h = int(height) if height and int(height) > 0 else 0
+        if w:
+            try:
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+            except Exception:
+                pass
+        if h:
+            try:
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+            except Exception:
+                pass
+        if fps is not None:
+            try:
+                target = float(fps)
+            except (TypeError, ValueError):
+                target = 0.0
+            if 1.0 <= target <= CAMERA_MAX_FPS:
+                try:
+                    self.cap.set(cv2.CAP_PROP_FPS, target)
+                except Exception:
+                    pass
+                try:
+                    actual = float(self.cap.get(cv2.CAP_PROP_FPS) or 0)
+                    self.fps = actual if 1.0 <= actual <= CAMERA_MAX_FPS else target
+                except Exception:
+                    self.fps = target
+        fmt = str(fourcc or "").strip()
+        if not fmt and w and h and w * h >= 800 * 600:
+            fmt = "MJPG"
+        if fmt:
+            # 必须放在帧率之后设置：部分 USB 摄像头在设 FPS 时会把像素格式重置回 YUY2
+            try:
+                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fmt))
+            except Exception:
+                pass
+
+    def _focus_read(self, cv2, lo, hi):
+        prop = getattr(cv2, "CAP_PROP_FOCUS", None)
+        if prop is None or self.cap is None:
+            return None
+        try:
+            value = float(self.cap.get(prop))
+        except Exception:
+            return None
+        if value < 0:
+            return None
+        return max(lo, min(hi, int(round(value))))
+
+    def _software_autofocus(self, cv2, lo, hi):
+        """扫描对焦区间，按画面清晰度（拉普拉斯方差）选择最佳焦点；对焦写入过慢时跳过。"""
+        prop = getattr(cv2, "CAP_PROP_FOCUS", None)
+        if prop is None:
+            return None
+        try:
+            started = time.time()
+            self.cap.set(prop, float(max(lo, min(hi, self.focus))))
+            if time.time() - started > 0.4:
+                return None
+        except Exception:
+            return None
+        for _ in range(2):
+            self.read()
+
+        def measure(pos):
+            try:
+                self.cap.set(prop, float(pos))
+            except Exception:
+                return -1.0
+            # 镜头马达移动与帧缓冲刷新需要约 0.2 秒，等待不足会读到上一位置的旧帧
+            time.sleep(0.18)
+            best = -1.0
+            for _ in range(3):
+                frame = self.read()
+                if frame is None or frame_is_blank(frame):
+                    continue
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                value = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                if value > best:
+                    best = value
+            return best
+
+        span = hi - lo
+        if span <= 0:
+            return self.focus
+        scored = []
+        for i in range(5):
+            pos = lo + int(round(span * i / 4.0))
+            value = measure(pos)
+            if value >= 0:
+                scored.append((value, pos))
+        if not scored:
+            return None
+        best_value, best_pos = max(scored, key=lambda item: item[0])
+        for step in (max(1, span // 8), max(1, span // 16)):
+            for delta in (-1, 1):
+                pos = max(lo, min(hi, best_pos + delta * step))
+                value = measure(pos)
+                if value > best_value:
+                    best_value, best_pos = value, pos
+        try:
+            self.cap.set(prop, float(best_pos))
+            time.sleep(0.1)
+        except Exception:
+            pass
+        return best_pos
+
+    def auto_focus(self):
+        """自动对焦：优先硬件自动对焦；硬件无响应时改用清晰度扫描定位最佳焦点。"""
+        if self.cap is None:
+            raise RuntimeError("摄像头尚未打开")
+        import cv2
+        lo, hi = self._focus_bounds()
+        focus_range = self.ranges.get("focus")
+        if self.ranges and not focus_range:
+            self.autofocus = False
+            return False
+        prop_af = getattr(cv2, "CAP_PROP_AUTOFOCUS", None)
+        prop_focus = getattr(cv2, "CAP_PROP_FOCUS", None)
+        if prop_af is not None and (not self.ranges or self.ranges.get("autofocus")):
+            before = self._focus_read(cv2, lo, hi)
+            try:
+                self.cap.set(prop_af, 1)
+            except Exception:
+                pass
+            deadline = time.time() + 0.8
+            while time.time() < deadline:
+                self.read()
+                time.sleep(0.08)
+                now = self._focus_read(cv2, lo, hi)
+                if now is not None and before is not None and abs(now - before) > 2:
+                    # 已确认硬件自动对焦生效，再等片刻读取更接近稳定的焦点
+                    settle = time.time() + 0.4
+                    while time.time() < settle:
+                        self.read()
+                        time.sleep(0.08)
+                        latest = self._focus_read(cv2, lo, hi)
+                        if latest is not None:
+                            now = latest
+                    self.autofocus = True
+                    self.focus = now
+                    return True
+            try:
+                self.cap.set(prop_af, 0)
+            except Exception:
+                pass
+        self.autofocus = True
+        if prop_focus is not None:
+            best = self._software_autofocus(cv2, lo, hi)
+            if best is not None:
+                self.focus = best
+        return True
+
     def _apply_digital_zoom(self, frame):
         """数字变焦：按变焦值居中裁剪后放大回原尺寸（硬件变焦无效时仍可见效果）。"""
         if frame is None or self.zoom <= 0:
@@ -268,37 +428,24 @@ class CameraRecorder:
         return None
 
     def apply_live(self, width=None, height=None, fps=None, offsets=None,
-                   focus=None, zoom=None, autofocus=None):
-        """不重连直接调整预览与录制参数：分辨率/硬件帧率绝对值、图像参数相对基准偏移、
-        硬件对焦/自动对焦与数字变焦；只应用调用方给出的项。"""
+                   focus=None, zoom=None, autofocus=None, fourcc=None):
+        """不重连直接调整预览与录制参数：分辨率/像素格式/硬件帧率绝对值、图像参数相对
+        基准偏移、硬件对焦/自动对焦与数字变焦；只应用调用方给出的项。"""
         if self.cap is None:
             raise RuntimeError("摄像头尚未打开")
         import cv2
-        if width and int(width) > 0:
-            try:
-                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-            except Exception:
-                pass
-        if height and int(height) > 0:
-            try:
-                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-            except Exception:
-                pass
-        if fps is not None:
-            try:
-                target = float(fps)
-            except (TypeError, ValueError):
-                target = 0.0
-            if 1.0 <= target <= CAMERA_MAX_FPS:
-                try:
-                    self.cap.set(cv2.CAP_PROP_FPS, target)
-                except Exception:
-                    pass
+        if width or height or fourcc or fps is not None:
+            before_fps = self.fps
+            self._apply_format(cv2, width=width, height=height, fourcc=fourcc, fps=fps)
+            if width or height or fourcc:
                 try:
                     actual = float(self.cap.get(cv2.CAP_PROP_FPS) or 0)
-                    self.fps = actual if 1.0 <= actual <= CAMERA_MAX_FPS else target
+                    if 1.0 <= actual <= CAMERA_MAX_FPS:
+                        self.fps = actual
+                    elif before_fps:
+                        self.fps = before_fps
                 except Exception:
-                    self.fps = target
+                    pass
         for key, offset in (offsets or {}).items():
             prop = getattr(cv2, "CAP_PROP_" + str(key).upper(), None)
             if prop is None:
@@ -313,25 +460,20 @@ class CameraRecorder:
             except Exception:
                 pass
         if autofocus is not None:
-            prop = getattr(cv2, "CAP_PROP_AUTOFOCUS", None)
-            if prop is not None:
-                try:
-                    self.cap.set(prop, 1 if autofocus else 0)
-                    got = float(self.cap.get(prop) or 0)
-                    self.autofocus = abs(got - 1.0) < 0.5
-                except Exception:
-                    self.autofocus = bool(autofocus)
+            if autofocus:
+                self.auto_focus()
             else:
-                self.autofocus = bool(autofocus)
-            fp = getattr(cv2, "CAP_PROP_FOCUS", None)
-            if fp is not None:
-                try:
-                    gotf = float(self.cap.get(fp))
-                    if gotf >= 0:
-                        lo, hi = self._focus_bounds()
-                        self.focus = max(lo, min(hi, int(round(gotf))))
-                except Exception:
-                    pass
+                prop = getattr(cv2, "CAP_PROP_AUTOFOCUS", None)
+                if prop is not None:
+                    try:
+                        self.cap.set(prop, 0)
+                    except Exception:
+                        pass
+                self.autofocus = False
+            lo, hi = self._focus_bounds()
+            now = self._focus_read(cv2, lo, hi)
+            if now is not None:
+                self.focus = now
         if focus is not None and not self.autofocus:
             prop = getattr(cv2, "CAP_PROP_FOCUS", None)
             if prop is not None:

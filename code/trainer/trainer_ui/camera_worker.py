@@ -16,22 +16,36 @@ from .camera_dialog_utils import merge_live_payload, open_attempts
 
 
 def _apply_live(d, rec, payload):
-    slow = [label for key, label in (("fps", "帧率"), ("focus", "对焦"),
-                                     ("autofocus", "对焦"))
-            if payload.get(key) is not None]
-    if slow:
-        d._events.put(("busy", "正在调整" + "/".join(dict.fromkeys(slow)) + "…"))
+    parts = []
+    if payload.get("width") or payload.get("height"):
+        parts.append("分辨率")
+    if payload.get("fps") is not None:
+        parts.append("帧率")
+    if payload.get("autofocus"):
+        parts.append("自动对焦")
+    elif payload.get("focus") is not None:
+        parts.append("对焦")
+    if parts:
+        if parts == ["自动对焦"]:
+            text = "正在自动对焦…"
+        elif parts == ["分辨率"]:
+            text = "正在切换分辨率…"
+        else:
+            text = "正在调整" + "/".join(parts) + "…"
+        d._events.put(("busy", text))
     try:
         rec.apply_live(width=payload.get("width"), height=payload.get("height"),
                        fps=payload.get("fps"), offsets=payload.get("offsets"),
                        focus=payload.get("focus"), zoom=payload.get("zoom"),
-                       autofocus=payload.get("autofocus"))
+                       autofocus=payload.get("autofocus"),
+                       fourcc=payload.get("fourcc"))
         d._set_state(width=rec.width, height=rec.height, fps=rec.fps,
                      focus=rec.focus, zoom=rec.zoom, autofocus=rec.autofocus)
+        d._events.put(("live_done", {"focus": rec.focus, "autofocus": rec.autofocus}))
     except Exception:
         pass
     finally:
-        if slow:
+        if parts:
             d._events.put(("idle", None))
 
 

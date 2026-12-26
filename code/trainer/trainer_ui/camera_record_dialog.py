@@ -436,6 +436,17 @@ class CameraRecordDialog(tk.Toplevel):
                     self.app.log("检测到摄像头：" + "、".join(labels))
                 else:
                     self.app.log("未检测到摄像头（可检查 USB 连接或系统相机权限后重试）")
+            elif kind == "live_done":
+                data = payload or {}
+                self._suppress_live = True
+                try:
+                    if data.get("focus") is not None:
+                        self._focus_var.set(int(data["focus"]))
+                    if data.get("autofocus") is not None:
+                        self._autofocus_var.set(bool(data["autofocus"]))
+                finally:
+                    self._suppress_live = False
+                self._sync_control_states()
             elif kind == "busy":
                 self._busy_msg = str(payload or "正在应用摄像头参数…")
             elif kind == "idle":
@@ -669,8 +680,12 @@ class CameraRecordDialog(tk.Toplevel):
             self._set_state(phase="opening", error="")
             self._cmd_q.put(("reopen", cfg, False))
             return
-        self._resize_until = time.time() + 2.0
-        self._cmd_q.put(("live", {"width": width, "height": height}))
+        self._resize_until = time.time() + 3.0
+        payload = {"width": width, "height": height}
+        fmt = self._fmt_var.get().strip()
+        if fmt and fmt != "默认":
+            payload["fourcc"] = fmt
+        self._cmd_q.put(("live", payload))
 
     def _on_slider_change(self, key, value):
         if self._suppress_live:

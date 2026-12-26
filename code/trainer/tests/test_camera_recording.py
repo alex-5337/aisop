@@ -209,10 +209,11 @@ class TestCameraRecorder(unittest.TestCase):
 
             def set(self, prop, value):
                 self.calls[prop] = value
-                if prop == cv2.CAP_PROP_AUTOFOCUS and value == 0:
-                    self.values[prop] = 2.0
-                elif prop == cv2.CAP_PROP_AUTOFOCUS and value == 1:
-                    self.values[prop] = 1.0
+                if prop == cv2.CAP_PROP_AUTOFOCUS:
+                    self.values[prop] = 1.0 if value else 2.0
+                    if value:
+                        # 模拟硬件自动对焦动作：焦点发生变化
+                        self.values[cv2.CAP_PROP_FOCUS] = 450.0
                 else:
                     self.values[prop] = float(value)
                 return True
@@ -248,6 +249,93 @@ class TestCameraRecorder(unittest.TestCase):
             self.assertFalse(rec.autofocus)
             rec.apply_live(focus=123)
             self.assertEqual(rec.focus, 123)
+            rec.close()
+
+    def test_apply_live_resolution_uses_mjpg_after_width_height(self):
+        import cv2
+
+        class OrderCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.order = []
+                self.calls = {}
+
+            def set(self, prop, value):
+                self.order.append(prop)
+                self.calls[prop] = value
+                return True
+
+        cap = OrderCap()
+        with mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(0)
+            cap.order.clear()
+            cap.calls.clear()
+            rec.apply_live(width=1920, height=1080)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_WIDTH], 1920)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_HEIGHT], 1080)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FOURCC],
+                             cv2.VideoWriter_fourcc(*"MJPG"))
+            self.assertLess(cap.order.index(cv2.CAP_PROP_FRAME_WIDTH),
+                            cap.order.index(cv2.CAP_PROP_FOURCC))
+            self.assertLess(cap.order.index(cv2.CAP_PROP_FRAME_HEIGHT),
+                            cap.order.index(cv2.CAP_PROP_FOURCC))
+            cap.calls.clear()
+            rec.apply_live(width=1280, height=720, fourcc="YUY2")
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FOURCC],
+                             cv2.VideoWriter_fourcc(*"YUY2"))
+            rec.close()
+
+    def test_auto_focus_falls_back_to_software_sweep(self):
+        import cv2
+
+        class SoftFocusCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.calls = {}
+                self.focus_val = 100.0
+                self.af_val = 2.0
+                self.target = 500
+
+            def set(self, prop, value):
+                self.calls[prop] = value
+                if prop == cv2.CAP_PROP_FOCUS:
+                    self.focus_val = float(value)
+                elif prop == cv2.CAP_PROP_AUTOFOCUS:
+                    self.af_val = 1.0 if value else 2.0
+                return True
+
+            def get(self, prop):
+                if prop == cv2.CAP_PROP_FOCUS:
+                    return self.focus_val
+                if prop == cv2.CAP_PROP_AUTOFOCUS:
+                    return self.af_val
+                return super().get(prop)
+
+            def read(self):
+                frame = np.full((48, 64, 3), 128, dtype=np.uint8)
+                if abs(self.focus_val - self.target) <= 60:
+                    frame[::2, ::2] = 255
+                    frame[1::2, 1::2] = 0
+                return True, frame
+
+        ranges = {
+            "focus": {"min": 0, "max": 1000, "step": 1, "default": 510, "auto": True},
+            "autofocus": True,
+        }
+        cap = SoftFocusCap()
+        with mock.patch.object(cam, "probe_camera_controls", return_value=ranges), \
+                mock.patch.object(cam.time, "sleep", lambda *_a: None), \
+                mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(0)
+            rec.apply_live(autofocus=True)
+            self.assertTrue(rec.autofocus)
+            self.assertLessEqual(abs(rec.focus - 500), 70)
+            self.assertEqual(int(cap.calls[cv2.CAP_PROP_FOCUS]), rec.focus)
+            self.assertEqual(cap.af_val, 2.0)  # 软件扫描时已关闭硬件自动对焦
             rec.close()
 
     def test_open_uses_probed_ranges_and_clamps_focus_and_offsets(self):
@@ -440,7 +528,9 @@ class TestCameraRecorder(unittest.TestCase):
             cap.calls.clear()
             rec.apply_live(width=1280, height=720)
             self.assertEqual(cap.calls, {cv2.CAP_PROP_FRAME_WIDTH: 1280,
-                                         cv2.CAP_PROP_FRAME_HEIGHT: 720})
+                                         cv2.CAP_PROP_FRAME_HEIGHT: 720,
+                                         cv2.CAP_PROP_FOURCC:
+                                             cv2.VideoWriter_fourcc(*"MJPG")})
             rec.close()
 
     def test_dialog_slider_live_only_sends_changed_keys(self):
@@ -536,6 +626,7 @@ class TestCameraRecorder(unittest.TestCase):
 
         dlg = object.__new__(CameraRecordDialog)
         dlg._res_var = _Var("1280×720")
+        dlg._fmt_var = _Var("默认")
         dlg._cmd_q = queue.Queue()
         dlg._resize_until = 0.0
         dlg._snap = lambda: {"phase": "preview"}
@@ -543,6 +634,48 @@ class TestCameraRecorder(unittest.TestCase):
         self.assertEqual(dlg._cmd_q.get_nowait(),
                          ("live", {"width": 1280, "height": 720}))
         self.assertGreater(dlg._resize_until, 0.0)
+        dlg._fmt_var = _Var("MJPG")
+        dlg._on_resolution_pick()
+        self.assertEqual(dlg._cmd_q.get_nowait(),
+                         ("live", {"width": 1280, "height": 720, "fourcc": "MJPG"}))
+
+    def test_dialog_live_done_updates_focus_and_autofocus_ui(self):
+        import queue
+
+        from trainer_ui.camera_record_dialog import CameraRecordDialog
+
+        class _Var:
+            def __init__(self, value=False):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+            def set(self, value):
+                self.value = value
+
+        class _Slider:
+            def __init__(self):
+                self.state = "normal"
+
+            def configure(self, **kw):
+                self.state = kw.get("state", self.state)
+
+        dlg = object.__new__(CameraRecordDialog)
+        dlg._events = queue.Queue()
+        dlg._suppress_live = False
+        dlg._focus_var = _Var(100)
+        dlg._autofocus_var = _Var(True)
+        dlg._sliders = {"focus": _Slider()}
+        dlg._autofocus_check = _Slider()
+        dlg._supported = {"focus": True, "autofocus": True}
+        dlg._snap = lambda: {"phase": "preview"}
+        dlg._events.put(("live_done", {"focus": 500, "autofocus": True}))
+        dlg._drain_events()
+        self.assertEqual(dlg._focus_var.get(), 500)
+        self.assertTrue(dlg._autofocus_var.get())
+        self.assertEqual(dlg._sliders["focus"].state, "disabled")
+        self.assertFalse(dlg._suppress_live)
 
     def test_resolution_parse_and_label(self):
         from trainer_ui.camera_dialog_utils import parse_resolution, resolution_label
