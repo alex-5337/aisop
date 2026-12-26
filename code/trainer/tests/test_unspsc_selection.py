@@ -7,6 +7,7 @@ from pathlib import Path
 from v2_fixtures import _kind, _make_image, _patch_llm
 from ltcore.db import Database, ProjectStore
 from ltcore.llm_v2 import annotate_v2
+from ltcore.llm_v2.standard import StandardSelection
 
 
 class TestStandardKinds(unittest.TestCase):
@@ -116,3 +117,52 @@ class TestStandardKinds(unittest.TestCase):
         candidates = self.store.standard_candidates(["flange"])
         self.assertIn(("31163020", "Hardware / Couplings / Flange coupling", "法兰联轴器"),
                       candidates)
+
+    def _verify_mixed(self, name, members, old_kind=None, baseline=()):
+        sel = StandardSelection(self.store, self.pid)
+        sel.labels.update({"31171609": "衬套套筒", "31163020": "法兰联轴器"})
+        if old_kind:
+            sel.terms[old_kind] = ("31163020", old_kind)
+        by_id = {i: {"id": i, "meta": {"kind": kind}, "unspsc": code, "review": []}
+                 for i, (code, kind) in enumerate(members)}
+        e = {"name": name, "meta": {"kind": "套筒"}, "bucket_kind": "套筒",
+             "members": list(by_id), "cand_members": [list(by_id)]}
+        old = {name: {"kind": old_kind}} if old_kind else {}
+        return sel.verify([e], by_id, list(baseline), old), by_id
+
+    def test_verify_mixed_codes_keeps_majority_and_reviews_outlier(self):
+        out, by_id = self._verify_mixed(
+            "厚壁金属套筒",
+            [("31171609", "衬套套筒")] * 3 + [("31163020", "法兰联轴器")])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["unspsc"], "31171609")
+        self.assertEqual(out[0]["meta"]["kind"], "衬套套筒")
+        self.assertEqual(out[0]["members"], [0, 1, 2])
+        self.assertEqual(out[0]["cand_members"], [[0, 1, 2]])
+        self.assertNotIn("standard_issue", by_id[0])
+        self.assertEqual(by_id[3]["standard_issue"], "标准品类冲突")
+        self.assertIn("法兰联轴器", by_id[3]["review"][-1])
+
+    def test_verify_existing_material_code_beats_member_majority(self):
+        out, by_id = self._verify_mixed(
+            "旧法兰",
+            [("31171609", "衬套套筒")] * 3 + [("31163020", "法兰联轴器")],
+            old_kind="法兰联轴器")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["unspsc"], "31163020")
+        self.assertEqual(out[0]["meta"]["kind"], "法兰联轴器")
+        self.assertEqual(out[0]["members"], [3])
+        self.assertEqual(out[0]["cand_members"], [[3]])
+        for i in (0, 1, 2):
+            self.assertEqual(by_id[i]["standard_issue"], "标准品类冲突")
+
+    def test_verify_code_tie_reviews_all_and_keeps_baseline_entry(self):
+        out, by_id = self._verify_mixed(
+            "旧物料",
+            [("31171609", "衬套套筒"), ("31163020", "法兰联轴器")],
+            baseline=["旧物料"])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["members"], [])
+        self.assertEqual(out[0]["meta"], {})
+        for i in (0, 1):
+            self.assertEqual(by_id[i]["standard_issue"], "标准品类冲突")

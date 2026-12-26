@@ -1,5 +1,5 @@
 """用本地 UNSPSC 候选约束品类，物料命名和归并不得改写核验结果。"""
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from ..config import is_valid_new_kind, single_kind
 from ._shared import _Cancelled
@@ -113,17 +113,44 @@ class StandardSelection:
         o["standard_issue"] = reason
         o["review"].append(f"{reason}（{o['meta'].get('kind') or '空'}），待人工确认")
 
+    @staticmethod
+    def _keep_code(members, known):
+        codes = Counter(o.get("unspsc") for o in members if o.get("unspsc"))
+        if known:
+            return known[0] if codes.get(known[0]) else None
+        if not codes:
+            return None
+        top = codes.most_common(2)
+        return top[0][0] if len(top) == 1 or top[0][1] > top[1][1] else None
+
     def verify(self, entries, by_id, baseline, existing_meta):
         """异码合并或与原物料绑定冲突时禁止多数覆盖少数，保留原类序号。"""
         kept = []
         for e in entries:
-            members = [by_id[i] for i in e["members"]]
-            codes = {o.get("unspsc") for o in members}
             name = e["name"]
             old = existing_meta.get(name, {})
             known = self.terms.get(old.get("kind"))
-            if len(codes) == 1 and None not in codes and (not known or known[0] in codes):
-                code = codes.pop()
+            member_ids = [i for i in e.get("members") or [] if i in by_id]
+            members = [by_id[i] for i in member_ids]
+            if not members:
+                if name in baseline:
+                    e.update(members=[], cand_members=[], meta=dict(old), bucket_kind="")
+                    kept.append(e)
+                continue
+            code = self._keep_code(members, known)
+            if code:
+                ids = [i for i in member_ids if by_id[i].get("unspsc") == code]
+                keep_set = set(ids)
+                for i in member_ids:
+                    if i not in keep_set:
+                        self._reject(by_id[i], "标准品类冲突")
+                e["members"] = ids
+                cands = []
+                for grp in e.get("cand_members") or []:
+                    ng = [i for i in grp if i in keep_set]
+                    if ng:
+                        cands.append(ng)
+                e["cand_members"] = cands
                 e["meta"]["kind"] = e["bucket_kind"] = self.labels[code]
                 e["unspsc"] = code
                 kept.append(e)

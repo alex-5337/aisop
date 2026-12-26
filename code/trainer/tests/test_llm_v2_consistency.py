@@ -96,6 +96,23 @@ class TestAppearanceConsistency(unittest.TestCase):
         self.assertEqual(by_name["乙类"]["members"], [3, 4])
         self.assertTrue(any("视觉原型重分配" in m for m in logs))
 
+    def test_prototype_reassign_blocks_cross_standard_code_move(self):
+        obs_by_id = {
+            1: _obs(1, [1.0, 0.0]), 2: _obs(2, [1.0, 0.0]),
+            3: _obs(3, [0.0, 1.0]), 4: _obs(4, [0.0, 1.0]),
+            5: _obs(5, [0.99, 0.14]),
+        }
+        for i in (1, 2):
+            obs_by_id[i]["unspsc"] = "31171609"
+        for i in (3, 4, 5):
+            obs_by_id[i]["unspsc"] = "31163020"
+        entries = [_entry("衬套套筒", [1, 2]), _entry("法兰联轴器", [3, 4, 5])]
+        out, moved, reviewed, rebalanced = cs._appearance_consistency(
+            entries, obs_by_id, rounds=1)
+        self.assertEqual((moved, reviewed, rebalanced), (0, 0, 0))
+        by_name = {e["name"]: e for e in out}
+        self.assertEqual(by_name["法兰联轴器"]["members"], [3, 4, 5])
+
     def test_prototype_reassign_flags_ambiguous_box(self):
         obs_by_id = {
             1: _obs(1, [0.8, 0.6]), 2: _obs(2, [0.8, 0.6]),
@@ -182,6 +199,18 @@ class TestAppearanceConsistency(unittest.TestCase):
              "cand_members": [ids["扁平矩形纸包"]]},
         ]
         return entries, obs_by_id, k - 1
+
+    def test_luma_rebalance_blocks_cross_standard_code_move(self):
+        entries, obs_by_id, stray = self._luma_scene(with_emb=False)
+        for oid in entries[0]["members"]:
+            obs_by_id[oid]["unspsc"] = "31171609"
+        for oid in entries[2]["members"]:
+            obs_by_id[oid]["unspsc"] = "31163020"
+        obs_by_id[stray]["unspsc"] = "31163020"
+        out, _moved, _reviewed, rebalanced = cs._appearance_consistency(entries, obs_by_id)
+        self.assertEqual(rebalanced, 0)
+        by_name = {e["name"]: e for e in out}
+        self.assertIn(stray, by_name["扁平矩形纸包"]["members"])
 
     def test_luma_rebalance_moves_visual_mismatch_without_emb(self):
         entries, obs_by_id, stray = self._luma_scene(with_emb=False)

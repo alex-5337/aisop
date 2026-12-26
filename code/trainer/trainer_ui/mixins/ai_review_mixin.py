@@ -1,5 +1,6 @@
 """AI 词表维护窗口：项目品类词表增删改合并。"""
 
+import json
 import tkinter as tk
 from ltcore.llm_v2 import is_invalid_kind, is_valid_new_kind, normalize_kind
 from tkinter import messagebox, ttk
@@ -21,11 +22,56 @@ class AiReviewMixin:
         win = tk.Toplevel(parent)
         win.title("品类维护")
         win.configure(bg=theme.PANEL)
-        win.geometry(f"{px(420)}x{px(480)}")
+        win.geometry(f"{px(540)}x{px(600)}")
         win.transient(parent)
-        tk.Label(win, text="品类词表（物料列表按品类树形分组；删/改/合并时在用物料同步改归）",
-                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(380),
-                 justify="left").pack(anchor="w", padx=px(10), pady=(px(10), px(6)))
+        tk.Label(win, text="标准编码查询（UNSPSC 可选商品类，支持 8 位编码 / 中文 / 英文）",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(500),
+                 justify="left").pack(anchor="w", padx=px(10), pady=(px(10), px(4)))
+        qrow = tk.Frame(win, bg=theme.PANEL)
+        qrow.pack(fill="x", padx=px(10))
+        qvar = tk.StringVar()
+        qent = tk.Entry(qrow, textvariable=qvar, bg=theme.FIELD, fg=theme.TEXT,
+                        insertbackground=theme.TEXT, bd=0, relief="flat", highlightthickness=1,
+                        highlightbackground=theme.BORDER, highlightcolor=theme.GREEN, font=FONT_S)
+        qent.pack(side="left", fill="x", expand=True, ipady=px(4))
+        qres = tk.Listbox(win, height=4, bg=theme.FIELD, fg=theme.TEXT, font=FONT_S,
+                          bd=0, highlightthickness=1, highlightbackground=theme.BORDER,
+                          selectbackground=theme.GREEN_DIM, selectforeground=theme.GREEN,
+                          activestyle="none")
+        qres.pack(fill="x", padx=px(10), pady=(px(4), px(8)))
+        qstate = {"rows": []}
+
+        def search(_e=None):
+            text = qvar.get().strip()
+            rows = self.project_store.standard_search(text) if text else []
+            qstate["rows"] = rows
+            qres.delete(0, "end")
+            if not text:
+                qres.insert("end", "输入编码、中文品名或英文关键词后回车查询")
+                return
+            if not rows:
+                qres.insert("end", "未找到匹配的可选标准品类")
+                return
+            for code, title, zh in rows:
+                qres.insert("end", f"{code}  {zh or '（无中文名）'}  {title}")
+
+        def copy_code(_e=None):
+            sel = qres.curselection()
+            rows = qstate["rows"]
+            if not sel or sel[0] >= len(rows):
+                return
+            code, title, zh = rows[sel[0]]
+            self.root.clipboard_clear()
+            self.root.clipboard_append(code)
+            self.root.update_idletasks()
+            self.log(f"已复制标准编码：{code} {zh or title}")
+
+        self._btn(qrow, "查询", search, style="Small.TButton").pack(side="left", padx=(px(6), 0))
+        qent.bind("<Return>", search)
+        qres.bind("<Double-Button-1>", copy_code)
+        tk.Label(win, text="双击查询结果可复制编码；品类词表（删/改/合并时在用物料同步改归）",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(500),
+                 justify="left").pack(anchor="w", padx=px(10), pady=(0, px(4)))
         lb = tk.Listbox(win, selectmode="extended", bg=theme.FIELD, fg=theme.TEXT, font=FONT_S,
                         bd=0, highlightthickness=1, highlightbackground=theme.BORDER,
                         selectbackground=theme.GREEN_DIM, selectforeground=theme.GREEN,
@@ -46,13 +92,72 @@ class AiReviewMixin:
                     cnt[k] += 1
             return cnt
 
+        def reviews():
+            try:
+                raw = self.project_store.get_app_state(f"v2_state_{pid}")
+                data = json.loads(raw) if raw else (getattr(self, "ai_manifest", None) or {})
+            except Exception:
+                data = getattr(self, "ai_manifest", None) or {}
+            return [r for r in (data.get("review") or []) if isinstance(r, dict)]
+
         def refresh():
             words = vocab()
             cnt = counts(words)
+            try:
+                terms = self.project_store.standard_terms(pid)
+            except Exception:
+                terms = {}
             lb.delete(0, "end")
             for w in words:
-                lb.insert("end", f"{w}（{cnt.get(w, 0)} 个物料）")
+                code = (terms.get(w) or (None, ""))[0]
+                suffix = f" · {code}" if code else ""
+                lb.insert("end", f"{w}（{cnt.get(w, 0)} 个物料）{suffix}")
+            review_btn.configure(text=f"待复核框（{len(reviews())}）")
             on_change()
+
+        def show_reviews():
+            items = reviews()
+            if not items:
+                messagebox.showinfo("待复核框", "当前项目没有待复核框。", parent=win)
+                return
+            rw = tk.Toplevel(win)
+            rw.title(f"待复核框（{len(items)}）")
+            rw.configure(bg=theme.PANEL)
+            rw.geometry(f"{px(620)}x{px(380)}")
+            rw.transient(win)
+            tk.Label(rw, text="AI 标注中未确认标准品类/冲突的框；双击条目跳到所在帧人工处理。",
+                     bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(580),
+                     justify="left").pack(anchor="w", padx=px(10), pady=(px(10), px(6)))
+            rlb = tk.Listbox(rw, bg=theme.FIELD, fg=theme.TEXT, font=FONT_S, bd=0,
+                             highlightthickness=1, highlightbackground=theme.BORDER,
+                             selectbackground=theme.GREEN_DIM, selectforeground=theme.GREEN,
+                             activestyle="none")
+            rlb.pack(fill="both", expand=True, padx=px(10), pady=(0, px(4)))
+            for r in items:
+                reason = "；".join(str(x) for x in (r.get("reasons") or []))
+                frame = r.get("frame") or r.get("name") or ""
+                rlb.insert("end", f"{frame} | {reason}")
+
+            def jump(_e=None):
+                sel = rlb.curselection()
+                if not sel:
+                    return
+                frame = items[sel[0]].get("frame")
+                if not frame:
+                    return
+                for i, p in enumerate(self.images):
+                    if self._img_display_name(p) == frame:
+                        self.load_image(i)
+                        self.log(f"待复核框：已跳到 {frame}")
+                        rw.destroy()
+                        return
+                messagebox.showinfo("待复核框", f"当前数据集未找到帧：{frame}", parent=rw)
+
+            rfoot = tk.Frame(rw, bg=theme.PANEL)
+            rfoot.pack(fill="x", padx=px(10), pady=(0, px(10)))
+            self._btn(rfoot, "跳到该帧", jump, green=True).pack(side="right")
+            rlb.bind("<Double-Button-1>", jump)
+            rw.bind("<Escape>", lambda e: rw.destroy())
 
         def selected():
             words = vocab()
@@ -190,5 +295,8 @@ class AiReviewMixin:
 
         for txt, fn in (("新增", add), ("改名", rename), ("删除", remove), ("合并", merge)):
             self._btn(bar, txt, fn, style="Small.TButton").pack(side="left", padx=(0, px(6)))
+        review_btn = self._btn(bar, "待复核框（0）", show_reviews, style="Small.TButton")
+        review_btn.pack(side="right")
+        qres.insert("end", "输入编码、中文品名或英文关键词后回车查询")
         refresh()
         win.bind("<Escape>", lambda e: win.destroy())

@@ -104,6 +104,12 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
         if len(protos) < 2 and not luma_of:
             break
         meta_of = {e["name"]: e.get("meta") or {} for e in entries}
+        code_of = {}
+        for e in entries:
+            code_of[e["name"]] = {
+                obs_by_id[i].get("unspsc")
+                for i in e.get("members") or []
+                if i in obs_by_id and obs_by_id[i].get("unspsc")}
         shape_of = {n: _primary_shape(meta.get("form")) for n, meta in meta_of.items()}
         names = list(protos)
         idx_of = {n: i for i, n in enumerate(names)}
@@ -138,8 +144,12 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                         margin = best_sim - second_sim
                         gap = best_sim - cur_sim
                         if best_sim >= PROTO_MATCH_SIM and margin >= PROTO_MATCH_MARGIN:
-                            if fine_grained_conflict(cur, meta_of.get(cur),
-                                                     best, meta_of.get(best)):
+                            best_codes = code_of.get(best) or set()
+                            if (o.get("unspsc") and best_codes
+                                    and o["unspsc"] not in best_codes):
+                                handled = True
+                            elif fine_grained_conflict(cur, meta_of.get(cur),
+                                                       best, meta_of.get(best)):
                                 # 手性/标识内容不同：不得改类，转人工复核
                                 flagged_out[cur].add(oid)
                                 o.setdefault("review", []).append(
@@ -188,6 +198,10 @@ def _appearance_consistency(entries, obs_by_id, rounds=PROTO_ROUNDS,
                         # 亮度不足以推翻形态证据，跨品类移动还须得到原框品类支持。
                         if (o.get("kind") and meta_of[cur].get("kind") != meta_of[best].get("kind")
                                 and o["kind"] != meta_of[best].get("kind")):
+                            continue
+                        best_codes = code_of.get(best) or set()
+                        if (o.get("unspsc") and best_codes
+                                and o["unspsc"] not in best_codes):
                             continue
                         shape = _primary_shape((o.get("meta") or {}).get("form"))
                         if shape != "unknown" and shape == shape_of[cur] and shape != shape_of[best]:

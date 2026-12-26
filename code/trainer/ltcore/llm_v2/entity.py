@@ -434,9 +434,14 @@ def _correct_instance_consistency(entries, obs_by_id, drop_empty=True, on_log=No
     """
     cls_of = {}
     meta_of = {}
+    code_of = {}
     for e in entries:
         meta_of[e["name"]] = e.get("meta") or {}
-        for oid in e.get("members") or []:
+        entries_members = e.get("members") or []
+        code_of[e["name"]] = {
+            obs_by_id[i].get("unspsc") for i in entries_members
+            if i in obs_by_id and obs_by_id[i].get("unspsc")}
+        for oid in entries_members:
             cls_of[oid] = e["name"]
     if not cls_of:
         return entries, 0, 0
@@ -459,8 +464,19 @@ def _correct_instance_consistency(entries, obs_by_id, drop_empty=True, on_log=No
         dominant, dom_n = counts.most_common(1)[0]
         share = dom_n / float(len(assigned))
         if share >= ENTITY_DOMINANT_SHARE and dom_n >= 2:
+            dom_codes = code_of.get(dominant) or set()
             for oid, c in assigned:
                 if c != dominant:
+                    o = obs_by_id.get(oid)
+                    o_code = o.get("unspsc") if o is not None else None
+                    if o_code and dom_codes and o_code not in dom_codes:
+                        moved_out[c].add(oid)
+                        if o is not None:
+                            o["standard_issue"] = "标准品类冲突"
+                            o.setdefault("review", []).append(
+                                "同实例但标准品类与主导类不同，待人工确认")
+                        reviewed += 1
+                        continue
                     if fine_grained_conflict(c, meta_of.get(c),
                                              dominant, meta_of.get(dominant)):
                         # 手性/标识内容与主导类不同：不并入，转人工复核

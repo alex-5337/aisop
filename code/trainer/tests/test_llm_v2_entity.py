@@ -169,6 +169,23 @@ class TestCorrectInstanceConsistency(unittest.TestCase):
         self.assertEqual(out[0]["cand_members"], [[0, 1, 2], [3]])
         self.assertTrue(any("并入主导类 1 框" in m for m in logs))
 
+    def test_correct_instance_consistency_keeps_different_standard_code_for_review(self):
+        obs_by_id = self._obs_map(4)
+        for i in (0, 1, 2):
+            obs_by_id[i]["unspsc"] = "31171609"
+        obs_by_id[3]["unspsc"] = "31163020"
+        entries = [
+            {"name": "厚壁金属套筒", "members": [0, 1, 2], "cand_members": [[0, 1, 2]]},
+            {"name": "法兰联轴器", "members": [3], "cand_members": [[3]]},
+        ]
+        out, reassigned, reviewed = en._correct_instance_consistency(
+            entries, obs_by_id, drop_empty=True)
+        self.assertEqual((reassigned, reviewed), (0, 1))
+        self.assertEqual([(e["name"], e["members"]) for e in out],
+                         [("厚壁金属套筒", [0, 1, 2])])
+        self.assertEqual(obs_by_id[3]["standard_issue"], "标准品类冲突")
+        self.assertTrue(any("标准品类" in r for r in obs_by_id[3]["review"]))
+
     def test_correct_instance_consistency_conflict_goes_review(self):
         obs_by_id = self._obs_map(4)
         entries = [
