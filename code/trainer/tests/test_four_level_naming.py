@@ -93,7 +93,55 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
                        UNLIMITED)
             self.assertEqual(store.load()["ai_view_mode"], "all")  # 接口设置保存保留原值
             self.assertEqual(store.set_ai_view_mode("bogus"), "keyframes")
+            # v2 四个实际提示词：可保存/读取，未传时保留原值
+            store.save(cfg2["base_url"], cfg2["model"], "k", DEFAULT_AI_PROMPT, 8, 0, True,
+                       UNLIMITED, v2_detect_prompt="CUSTOM_DETECT",
+                       v2_miss_prompt="CUSTOM_MISS", v2_track_name_prompt="CUSTOM_TRACK",
+                       v2_kind_merge_prompt="CUSTOM_KIND")
+            c3 = store.load()
+            self.assertEqual(c3["v2_detect_prompt"], "CUSTOM_DETECT")
+            self.assertEqual(c3["v2_miss_prompt"], "CUSTOM_MISS")
+            self.assertEqual(c3["v2_track_name_prompt"], "CUSTOM_TRACK")
+            self.assertEqual(c3["v2_kind_merge_prompt"], "CUSTOM_KIND")
+            store.save(c3["base_url"], c3["model"], "k", DEFAULT_AI_PROMPT, 8, 0, True,
+                       UNLIMITED)
+            self.assertEqual(store.load()["v2_track_name_prompt"], "CUSTOM_TRACK")
             db.close()
+
+    def test_v2_prompt_builders_and_pipeline_use_custom_prompt(self):
+        from unittest import mock
+        from ltcore.llm_v2 import pipeline as P
+        from ltcore.llm_v2 import prompts as PR
+
+        class _Img:
+            def save(self, p, **_k):
+                from PIL import Image
+                Image.new("RGB", (32, 32), (100, 100, 100)).save(p)
+
+        with tempfile.TemporaryDirectory(prefix="v2prompt_") as td:
+            root = Path(td)
+            img = root / "0.jpg"
+            _Img().save(img)
+            seen = {}
+
+            def fake_detect(cfg, images, rel, detect_prompt, ask, cache, pid, w, cancel,
+                            on_log, progress=None, miss_prompt=None):
+                seen["detect"] = detect_prompt
+                seen["miss"] = miss_prompt
+                return ({p: [] for p in images}, set(), {p: "" for p in images}, 0)
+
+            cfg = {"model": "fake", "v2_detect_prompt": "我的找框词",
+                   "v2_miss_prompt": "我的补漏词"}
+            with mock.patch.object(P, "detect_frames", side_effect=fake_detect):
+                P.annotate_v2_pipeline(cfg, [img], lambda *a, **k: "", project_root=root,
+                                       display_name=lambda p: Path(p).name,
+                                       on_log=lambda m: None)
+        self.assertIn("我的找框词", seen["detect"])
+        self.assertEqual(seen["miss"], "我的补漏词")
+        self.assertIn("我的轨迹词", PR.build_track_name_prompt(
+            2, "轨迹说明", ["已有"], {}, True, ["盒"], base_prompt="我的轨迹词"))
+        self.assertIn("我的合并词", PR.build_kind_group_prompt(
+            "盒", ["- 类1"], base_prompt="我的合并词"))
 
     def test_ai_view_mode_all_sends_every_image_not_only_keyframes(self):
         from trainer_ui.mixins.ai_manifest_mixin import AiManifestMixin
@@ -202,7 +250,7 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
         # 占位词仍留未定，等待人工/AI 判定
         self.assertEqual(normalize_kind(f.material_metas["L5"]["kind"], "L5",
                                         f.project_store.vocab), "")
-        self.assertEqual(self._schema_version(), 25)
+        self.assertEqual(self._schema_version(), 26)
 
     @staticmethod
     def _schema_version():

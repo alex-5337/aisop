@@ -81,7 +81,7 @@ def _track_ref_names(dom_kind, auto_add, existing_names, existing_meta, kind_lis
 def track_name_sig(ids, obs_by_id, ref_names, auto_add, cfg, rotations):
     payload = {"auto_add": bool(auto_add), "ref": list(ref_names),
                "model": cfg.get("model"), "rot": int(rotations),
-               "prompt": TRACK_NAME_PROMPT,
+               "prompt": (cfg.get("v2_track_name_prompt") or "").strip() or TRACK_NAME_PROMPT,
                "crop_side": _crop_side(ids, obs_by_id),
                "obs": [_obs_sig_part(obs_by_id[i]) for i in ids if i in obs_by_id]}
     return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
@@ -135,7 +135,8 @@ def name_track_job(ids, *, cfg, ask_json, obs_by_id, img_cache, project_root,
     crop_side = _crop_side(ids, obs_by_id)
     prompt = build_track_name_prompt(
         len(views), _track_line(objs, dom_kind), ref_names,
-        {n: existing_desc.get(n, "") for n in ref_names}, auto_add, kind_list)
+        {n: existing_desc.get(n, "") for n in ref_names}, auto_add, kind_list,
+        base_prompt=(cfg.get("v2_track_name_prompt") or "").strip() or TRACK_NAME_PROMPT)
 
     def _call(view_list):
         imgs = []

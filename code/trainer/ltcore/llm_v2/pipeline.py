@@ -28,6 +28,7 @@ from ..config import (
 )
 from .prompts import (
     DETECT_MISS_PROMPT,
+    DETECT_PROMPT,
     build_detect_prompt,
     build_react_prompt,
     build_react_batch_prompt,
@@ -118,8 +119,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                       else "找框与品类确认 · 找框"),
             "done": 0, "total": len(anchors)})
     anchor_set = set(anchors)
-    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list)
-    miss_prompt = DETECT_MISS_PROMPT
+    detect_prompt = build_detect_prompt(
+        existing_classes, auto_add, existing_desc, kind_list,
+        base_prompt=(cfg.get("v2_detect_prompt") or "").strip() or DETECT_PROMPT)
+    miss_prompt = (cfg.get("v2_miss_prompt") or "").strip() or DETECT_MISS_PROMPT
     img_cache = {}
 
     # ---------------- 阶段一：找框与品类确认 ----------------

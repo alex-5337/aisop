@@ -15,7 +15,8 @@ class LlmConfigStore:
         row = self.db.query_one(
             "SELECT base_url, model, api_key_enc, prompt, inventory_prompt, consolidate_prompt, "
             "locate_prompt, workers, keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, "
-            "occlusion_mode, ai_view_mode FROM llm_config WHERE id=1")
+            "occlusion_mode, ai_view_mode, v2_detect_prompt, v2_miss_prompt, "
+            "v2_track_name_prompt, v2_kind_merge_prompt FROM llm_config WHERE id=1")
         if row is None:
             cfg = {"base_url": DEFAULT_LLM_BASE, "model": DEFAULT_LLM_MODEL,
                    "api_key": "", "prompt": DEFAULT_AI_PROMPT,
@@ -26,7 +27,9 @@ class LlmConfigStore:
                    "manifest_cap": UNLIMITED, "anchor_sec": 0.25,
                    "track_cfg": dict(TRACK_TUNING_DEFAULTS),
                    "occlusion_mode": "object",
-                   "ai_view_mode": "keyframes"}
+                   "ai_view_mode": "keyframes",
+                   "v2_detect_prompt": "", "v2_miss_prompt": "",
+                   "v2_track_name_prompt": "", "v2_kind_merge_prompt": ""}
             self._insert(cfg["base_url"], cfg["model"], "", cfg["prompt"],
                          cfg["inventory_prompt"], cfg["consolidate_prompt"],
                          cfg["workers"], cfg["keyframe_thr"], 1, UNLIMITED, 0.25,
@@ -59,11 +62,17 @@ class LlmConfigStore:
             "ai_view_mode": (str(row["ai_view_mode"] or "keyframes").strip()
                              if str(row["ai_view_mode"] or "keyframes").strip() in ("keyframes", "all")
                              else "keyframes"),
+            "v2_detect_prompt": str(row["v2_detect_prompt"] or "").strip(),
+            "v2_miss_prompt": str(row["v2_miss_prompt"] or "").strip(),
+            "v2_track_name_prompt": str(row["v2_track_name_prompt"] or "").strip(),
+            "v2_kind_merge_prompt": str(row["v2_kind_merge_prompt"] or "").strip(),
         }
 
     def _insert(self, base_url, model, enc, prompt, inventory_prompt, consolidate_prompt,
                 workers, thr, auto_add, cap, anchor_sec=0.25, locate_prompt="", track_cfg=None,
-                occlusion_mode="object", ai_view_mode="keyframes"):
+                occlusion_mode="object", ai_view_mode="keyframes",
+                v2_detect_prompt="", v2_miss_prompt="", v2_track_name_prompt="",
+                v2_kind_merge_prompt=""):
         cap_text = UNLIMITED if cap == UNLIMITED else str(max(1, int(cap)))
         locate_prompt = (locate_prompt or "").strip() or LOCATE_PROMPT
         track_json = json.dumps(normalize_track_cfg(track_cfg), ensure_ascii=False)
@@ -74,8 +83,9 @@ class LlmConfigStore:
                 "INSERT INTO llm_config(id, base_url, model, api_key_enc, prompt, "
                 "inventory_prompt, consolidate_prompt, locate_prompt, workers, "
                 "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, occlusion_mode, "
-                "ai_view_mode) "
-                "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ai_view_mode, v2_detect_prompt, v2_miss_prompt, v2_track_name_prompt, "
+                "v2_kind_merge_prompt) "
+                "VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url, "
                 "model=excluded.model, api_key_enc=excluded.api_key_enc, "
                 "prompt=excluded.prompt, inventory_prompt=excluded.inventory_prompt, "
@@ -83,14 +93,21 @@ class LlmConfigStore:
                 "workers=excluded.workers, keyframe_thr=excluded.keyframe_thr, "
                 "auto_add=excluded.auto_add, manifest_cap=excluded.manifest_cap, "
                 "anchor_sec=excluded.anchor_sec, track_cfg=excluded.track_cfg, "
-                "occlusion_mode=excluded.occlusion_mode, ai_view_mode=excluded.ai_view_mode",
+                "occlusion_mode=excluded.occlusion_mode, ai_view_mode=excluded.ai_view_mode, "
+                "v2_detect_prompt=excluded.v2_detect_prompt, v2_miss_prompt=excluded.v2_miss_prompt, "
+                "v2_track_name_prompt=excluded.v2_track_name_prompt, "
+                "v2_kind_merge_prompt=excluded.v2_kind_merge_prompt",
                 (base_url.strip().rstrip("/"), model.strip(), enc, prompt, inventory_prompt,
                  consolidate_prompt, locate_prompt, workers, thr, 1 if auto_add else 0,
-                 cap_text, float(anchor_sec), track_json, occl, view))
+                 cap_text, float(anchor_sec), track_json, occl, view,
+                 str(v2_detect_prompt or "").strip(), str(v2_miss_prompt or "").strip(),
+                 str(v2_track_name_prompt or "").strip(), str(v2_kind_merge_prompt or "").strip()))
 
     def save(self, base_url, model, api_key, prompt, workers, keyframe_thr, auto_add, manifest_cap,
              inventory_prompt=None, consolidate_prompt=None, anchor_sec=0.25,
-             locate_prompt=None, track_cfg=None, occlusion_mode=None, ai_view_mode=None):
+             locate_prompt=None, track_cfg=None, occlusion_mode=None, ai_view_mode=None,
+             v2_detect_prompt=None, v2_miss_prompt=None, v2_track_name_prompt=None,
+             v2_kind_merge_prompt=None):
         """全字段必传，无哨兵值；manifest_cap 取 UNLIMITED 或正整数。
         盘点/归并/找框提示词留空时回落为内置预制提示词。anchor_sec 为 AI 锚点帧间隔（秒，默认 0.25）。
         track_cfg 为跨帧串轨迹/本地跟踪/归并等高级参数（缺省用内置默认值）。"""
@@ -123,9 +140,19 @@ class LlmConfigStore:
                 ai_view_mode = self.load().get("ai_view_mode")
             except Exception:
                 ai_view_mode = "keyframes"
+        v2_keys = ("v2_detect_prompt", "v2_miss_prompt",
+                   "v2_track_name_prompt", "v2_kind_merge_prompt")
+        v2_vals = [v2_detect_prompt, v2_miss_prompt, v2_track_name_prompt, v2_kind_merge_prompt]
+        if any(v is None for v in v2_vals):
+            try:
+                old = self.load()
+            except Exception:
+                old = {}
+            v2_vals = [old.get(k, "") if v is None else v for k, v in zip(v2_keys, v2_vals)]
         self._insert(base_url, model, encrypt_secret(api_key), prompt, inventory_prompt,
                      consolidate_prompt, workers, keyframe_thr, bool(auto_add), manifest_cap,
-                     anchor_sec, locate_prompt, track_cfg, occlusion_mode, ai_view_mode)
+                     anchor_sec, locate_prompt, track_cfg, occlusion_mode, ai_view_mode,
+                     *v2_vals)
 
     def set_auto_add(self, enabled):
         """「自动新增物料」开关（勾选=抽帧盘点识别新物料；不勾选=按现有物料清单标注）。"""

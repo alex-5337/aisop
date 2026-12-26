@@ -1,9 +1,15 @@
 """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/补帧/外观）弹窗。"""
 
 import tkinter as tk
-from ltcore.config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
+from ltcore.config import DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import llm_chat
 from ltcore.llm_v2 import OCCLUSION_MODES
+from ltcore.llm_v2.prompts import (
+    DETECT_MISS_PROMPT,
+    DETECT_PROMPT,
+    KIND_GROUP_MERGE_PROMPT,
+    TRACK_NAME_PROMPT,
+)
 from tkinter import messagebox, ttk
 
 from .. import theme
@@ -122,18 +128,16 @@ class AiSettingsMixin:
         tk.Label(prow, text="提示词", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
         self._btn(prow, "恢复预制", lambda: _restore_prompt(),
                   style="Small.TButton").pack(side="right")
-        # 四类提示词分页共用同一编辑区：找框（锚点整图）/ 精看（盘点核心）/ 同义归并 / 自由标注重命名（兜底）
+        # 当前 v2 流程实际生效的四类提示词（留空保存时回落代码内置默认）
         prompt_defs = [
-            ("找框提示词", "locate_prompt", LOCATE_PROMPT,
-             "用于锚点帧整图找框：只输出候选框与粗略名，供后续裁剪放大精看；"
-             "改动后旧找框缓存自动失效，下次盘点重跑找框"),
-            ("基准盘点提示词", "inventory_prompt", INVENTORY_PROMPT,
-             "用于逐实例裁剪放大精看：细看外形/封装/材质/标签并给出规范名"),
-            ("同义归并提示词", "consolidate_prompt", CONSOLIDATE_PROMPT,
-             "用于把多帧精看出的同物异名归并为一个规范名（外形/结构/标签不同不合并）"),
-            ("标注提示词", "prompt", DEFAULT_AI_PROMPT,
-             "仅在不勾选「自动新增物料」或没有基准清单时用于逐图自由命名检测；"
-             "正常盘点走基准清单，不使用本提示词"),
+            ("找框提示词", "v2_detect_prompt", DETECT_PROMPT,
+             "当前 v2 流程实际生效：关键帧/全部帧找框提示词；系统会自动追加品类词表与已有物料约束"),
+            ("漏框补查提示词", "v2_miss_prompt", DETECT_MISS_PROMPT,
+             "当前 v2 流程实际生效：对已有框画面补漏与纠错提示词"),
+            ("轨迹定名提示词", "v2_track_name_prompt", TRACK_NAME_PROMPT,
+             "当前 v2 流程实际生效：同一实例多视图定名/属性/品类；支持占位符 {nr} {track_line} {extra} {vocab}"),
+            ("同品类合并提示词", "v2_kind_merge_prompt", KIND_GROUP_MERGE_PROMPT,
+             "当前 v2 流程实际生效：按品类分组合并/规范命名/剔除假类；支持占位符 {kind} {nr} {img_nr} {items}"),
         ]
         tabrow = tk.Frame(win, bg=theme.PANEL)
         tabrow.pack(fill="x", padx=px(16), pady=(px(4), px(2)))
@@ -159,8 +163,8 @@ class AiSettingsMixin:
             self._prompt_tab = key
 
         def _restore_prompt():
-            key = getattr(self, "_prompt_tab", "prompt")
-            default_txt = {d[1]: d[2] for d in prompt_defs}.get(key, DEFAULT_AI_PROMPT)
+            key = getattr(self, "_prompt_tab", "v2_detect_prompt")
+            default_txt = {d[1]: d[2] for d in prompt_defs}.get(key, DETECT_PROMPT)
             t = prompt_texts[key]
             t.delete("1.0", "end")
             t.insert("1.0", default_txt)
@@ -181,7 +185,7 @@ class AiSettingsMixin:
             t.pack(side="left", fill="both", expand=True)
             t.insert("1.0", cfg.get(_key) or _default_txt)
             prompt_texts[_key] = t
-        _show_prompt_tab("prompt")
+        _show_prompt_tab("v2_detect_prompt")
         status = tk.Label(win, text="", bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w",
                           wraplength=px(500), justify="left")
         status.pack(fill="x", padx=px(16), pady=(px(8), 0))
@@ -213,18 +217,26 @@ class AiSettingsMixin:
                 anchor_sec = float(self.llm_cfg.get("anchor_sec", 0.25) or 0.25)
             except Exception:
                 anchor_sec = 0.25
+            def _v2_prompt_val(k_, default_):
+                txt = prompt_texts[k_].get("1.0", "end").strip()
+                return "" if txt == str(default_).strip() else txt
+
             try:
                 self.llm_store.save(
                     base, model, key,
-                    prompt_texts["prompt"].get("1.0", "end"),
+                    self.llm_cfg.get("prompt", ""),
                     workers=w, keyframe_thr=thr,
                     auto_add=bool(self.llm_cfg.get("auto_add", True)),
                     manifest_cap=cap,
-                    inventory_prompt=prompt_texts["inventory_prompt"].get("1.0", "end"),
-                    consolidate_prompt=prompt_texts["consolidate_prompt"].get("1.0", "end"),
+                    inventory_prompt=self.llm_cfg.get("inventory_prompt", ""),
+                    consolidate_prompt=self.llm_cfg.get("consolidate_prompt", ""),
                     anchor_sec=anchor_sec,
-                    locate_prompt=prompt_texts["locate_prompt"].get("1.0", "end"),
-                    ai_view_mode=view_var.get())
+                    locate_prompt=self.llm_cfg.get("locate_prompt", ""),
+                    ai_view_mode=view_var.get(),
+                    v2_detect_prompt=_v2_prompt_val("v2_detect_prompt", DETECT_PROMPT),
+                    v2_miss_prompt=_v2_prompt_val("v2_miss_prompt", DETECT_MISS_PROMPT),
+                    v2_track_name_prompt=_v2_prompt_val("v2_track_name_prompt", TRACK_NAME_PROMPT),
+                    v2_kind_merge_prompt=_v2_prompt_val("v2_kind_merge_prompt", KIND_GROUP_MERGE_PROMPT))
             except Exception as e:
                 messagebox.showerror("保存失败", f"配置写入数据库失败：{e}", parent=win)
                 return

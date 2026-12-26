@@ -66,10 +66,11 @@ DETECT_PROMPT = (
 )
 
 
-def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None):
+def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None,
+                        base_prompt=None):
     """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）
-    与本项目品类词表（供 meta.kind 初判选词）。"""
-    base = DETECT_PROMPT
+    与本项目品类词表（供 meta.kind 初判选词）；base_prompt 可传入配置覆盖的提示词。"""
+    base = str(base_prompt or "").strip() or DETECT_PROMPT
     vocab = effective_kind_vocab(kinds)
     if vocab:
         base += ("\nmeta.kind 必须输出「大类-中类-小类」三级品类路径（每段2~8字，如 机械件-紧固件-螺钉），"
@@ -270,7 +271,7 @@ TRACK_NAME_PROMPT = (
 
 
 def build_track_name_prompt(n_views, track_line, existing_names=None,
-                            existing_desc=None, auto_add=True, kinds=None):
+                            existing_desc=None, auto_add=True, kinds=None, base_prompt=None):
     names = [str(x).strip() for x in (existing_names or []) if str(x).strip()]
     extra = ""
     if names:
@@ -289,7 +290,8 @@ def build_track_name_prompt(n_views, track_line, existing_names=None,
                      "若该物体与以上所有已有类别的本质属性（尤其材质大类）明显不符，"
                      "或视图完全无法判断，name 留空并在 reason 说明（系统转人工复核）；"
                      "不要因朝向、角度、旋转、揉皱或遮挡不同就留空。\n")
-    return (TRACK_NAME_PROMPT.replace("{nr}", str(int(n_views)))
+    template = str(base_prompt or "").strip() or TRACK_NAME_PROMPT
+    return (template.replace("{nr}", str(int(n_views)))
             .replace("{track_line}", str(track_line))
             .replace("{extra}", extra)
             .replace("{vocab}", "、".join(effective_kind_vocab(kinds))))
@@ -382,12 +384,14 @@ KIND_GROUP_MERGE_PROMPT = (
 )
 
 
-def build_kind_group_prompt(kind, class_lines, img_count=None, total_candidates=None):
+def build_kind_group_prompt(kind, class_lines, img_count=None, total_candidates=None,
+                            base_prompt=None):
     """候选类合并提示词（可跨初判品类）；class_lines 已含每类说明与样例图编号。"""
     kind = str(kind or "未定")
     n = total_candidates if total_candidates is not None else len(class_lines)
     img_n = int(img_count) if img_count else max(1, len(class_lines))
-    return (KIND_GROUP_MERGE_PROMPT.replace("{kind}", kind)
+    template = str(base_prompt or "").strip() or KIND_GROUP_MERGE_PROMPT
+    return (template.replace("{kind}", kind)
             .replace("{nr}", str(int(n)))
             .replace("{img_nr}", str(img_n))
             .replace("{items}", "\n".join(class_lines)))
@@ -587,5 +591,9 @@ def pipeline_signature_v2(cfg=None):
                       VIDEO_INVENTORY_PROMPT,
                       DESCRIBE_PROMPT, LEXICON_PROMPT, CLASSIFY_PROMPT,
                       CLASS_CONFIRM_PROMPT, GAP_CHECK_PROMPT,
+                      str((cfg or {}).get("v2_detect_prompt", "")),
+                      str((cfg or {}).get("v2_miss_prompt", "")),
+                      str((cfg or {}).get("v2_track_name_prompt", "")),
+                      str((cfg or {}).get("v2_kind_merge_prompt", "")),
                       str((cfg or {}).get("model", ""))])
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]

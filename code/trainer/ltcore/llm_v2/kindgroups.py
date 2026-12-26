@@ -166,7 +166,8 @@ def _kg_sig(cfg, group, entries, obs_by_id, samples_per, kind_label):
         parts.append({"name": ent.get("name"), "meta": ent.get("meta"),
                       "aliases": ent.get("aliases"), "members": ent.get("members"),
                       "samples": [_obs_sig_part(s) for s in samples]})
-    payload = {"model": cfg.get("model"), "prompt": KIND_GROUP_MERGE_PROMPT,
+    payload = {"model": cfg.get("model"),
+               "prompt": (cfg.get("v2_kind_merge_prompt") or "").strip() or KIND_GROUP_MERGE_PROMPT,
                "kind": kind_label, "samples_per": samples_per, "classes": parts}
     return hashlib.md5(json.dumps(payload, ensure_ascii=False, sort_keys=True,
                                   default=str).encode("utf-8")).hexdigest()
@@ -194,8 +195,9 @@ def _kg_job(cfg, kind_label, group, entries, obs_by_id, samples_per, img_cache,
         lines.append(_class_prompt_line(k + 1, ent, obs_by_id)
                      + "；样例图=" + _image_range_label(img_no, n_imgs))
         img_no += n_imgs
-    prompt = build_kind_group_prompt(kind_label, lines, img_count=max(1, img_no - 1),
-                                     total_candidates=len(group))
+    prompt = build_kind_group_prompt(
+        kind_label, lines, img_count=max(1, img_no - 1), total_candidates=len(group),
+        base_prompt=(cfg.get("v2_kind_merge_prompt") or "").strip() or KIND_GROUP_MERGE_PROMPT)
     imgs = []
     for samples in sample_lists:
         if not samples:
