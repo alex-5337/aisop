@@ -17,10 +17,34 @@ import shutil
 import sys
 from pathlib import Path
 
+# 离线优先：禁止 Ultralytics 启动时做联网检查/自动安装/事件上报，预训练权重用随包本地文件
+os.environ.setdefault("YOLO_OFFLINE", "true")
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+
 
 def emit(line):
     sys.stdout.write(line + "\n")
     sys.stdout.flush()
+
+
+def resolve_local_model(model_arg, base_dir=None):
+    """训练模型路径优先用本地文件（绝对路径或训练器目录随包权重），找不到返回 None。"""
+    here = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parent
+    raw = str(model_arg or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute():
+        candidates = [p]
+    else:
+        candidates = [here / raw, here / "models" / p.name, here / "weights" / p.name, p]
+    for c in candidates:
+        try:
+            if c.is_file():
+                return str(c.resolve())
+        except OSError:
+            continue
+    return None
 
 
 # 国内 GitHub 加速源（按优先级尝试）：{path} 为 github.com 后的路径（以 / 开头）
@@ -79,9 +103,8 @@ def enable_github_mirror():
             raise last_err
 
         dl.safe_download = _safe_download
-        emit("LOG 已启用国内 GitHub 加速源（失败自动回退 GitHub 原地址）")
     except Exception as e:
-        emit("LOG 启用国内加速源失败（将使用 GitHub 默认路径）：%s" % e)
+        emit("LOG 启用下载兜底失败：%s" % e)
 
 
 def prepare_offline_font():
@@ -158,11 +181,12 @@ def main():
          % (device, args.model, args.epochs, args.imgsz, args.batch))
 
     try:
-        model_arg = args.model
-        if not Path(model_arg).is_file():
-            bundled = Path(__file__).resolve().parent / model_arg
-            if bundled.is_file():
-                model_arg = str(bundled)
+        model_arg = resolve_local_model(args.model)
+        if model_arg is None:
+            emit("FAIL 本地未找到模型权重：%s（请把权重放到训练器目录，离线训练不会联网下载）"
+                 % args.model)
+            return 1
+        emit("LOG 使用本地权重（离线）：%s" % model_arg)
         model = YOLO(model_arg)
         model.add_callback(
             "on_train_epoch_end",
