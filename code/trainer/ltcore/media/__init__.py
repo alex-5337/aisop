@@ -37,6 +37,12 @@ from .video import (
     smart_extract_frames,
     video_frames_dir,
 )
+from .camera import (
+    CAMERA_FOURCC,
+    CAMERA_FALLBACK_FPS,
+    CAMERA_MAX_SEGMENT_BYTES,
+    CameraRecorder,
+)
 from .materials import (
     MATERIAL_HEADERS,
     MATERIAL_TEMPLATE_NAME,
@@ -85,6 +91,10 @@ __all__ = [
     "probe_video",
     "smart_extract_frames",
     "video_frames_dir",
+    "CAMERA_FOURCC",
+    "CAMERA_FALLBACK_FPS",
+    "CAMERA_MAX_SEGMENT_BYTES",
+    "CameraRecorder",
     "MATERIAL_HEADERS",
     "MATERIAL_TEMPLATE_NAME",
     "ONTOLOGY_COLUMNS",

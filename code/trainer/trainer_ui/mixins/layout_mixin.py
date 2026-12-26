@@ -298,6 +298,8 @@ class LayoutMixin:
         row = tk.Frame(left, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=(px(6), 0))
         self._btn(row, "导入文件夹", self.import_folder).pack(side="left", expand=True, fill="x")
+        self._btn(row, "录制视频", self.record_video).pack(
+            side="left", expand=True, fill="x", padx=(px(6), 0))
         self._divider(left)
         lrow = tk.Frame(left, bg=theme.PANEL)
         lrow.pack(fill="x", padx=px(12), pady=(px(6), 0))

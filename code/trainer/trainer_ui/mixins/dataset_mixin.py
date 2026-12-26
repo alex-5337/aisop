@@ -406,6 +406,11 @@ class DatasetMixin:
             self.log("导入已取消，此前已复制的文件保留")
         self._refresh_status()
 
+    def record_video(self):
+        """打开摄像头录像窗口：开始/停止录制，单段超过 2GB 自动切片。"""
+        from ..camera_record_dialog import CameraRecordDialog
+        CameraRecordDialog.show(self.root, self)
+
     def choose_video(self):
         if self._vext is not None:
             self.log("已有抽帧任务在进行")
