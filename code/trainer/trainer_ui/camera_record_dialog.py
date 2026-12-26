@@ -339,7 +339,7 @@ class CameraRecordDialog(tk.Toplevel):
             raise ValueError("请从下拉列表选择摄像头设备")
         backend = self._backend_map.get(self._backend_var.get().strip(), "auto")
         fmt = self._fmt_var.get().strip()
-        fourcc = "" if fmt in ("", "默认") else fmt
+        fourcc = fmt
         width, height = _parse_resolution(self._res_var.get())
         fps = _parse_number(self._fps_var.get(), "帧率")
         return {"camera_index": idx, "backend": backend, "width": width, "height": height,
@@ -352,7 +352,7 @@ class CameraRecordDialog(tk.Toplevel):
             self._backend_combo.set_value(
                 self._backend_label.get(cfg.get("backend"), BACKEND_LABELS[0][0]))
         if "fourcc" in cfg:
-            self._fmt_combo.set_value(cfg.get("fourcc") or "默认")
+            self._fmt_combo.set_value(cfg.get("fourcc") or "MJPG")
         if "width" in cfg or "height" in cfg:
             self._res_combo.set_value(_resolution_label(cfg.get("width"), cfg.get("height")))
         if "camera_index" in cfg:
@@ -640,8 +640,7 @@ class CameraRecordDialog(tk.Toplevel):
     def _fast_cfg(self, idx):
         """切换设备用快速裸开配置：不带宽高/帧率，按当前下拉保留像素格式。"""
         backend = self._backend_map.get(self._backend_var.get().strip(), "auto") or "auto"
-        fmt = self._fmt_var.get().strip()
-        fourcc = "" if fmt in ("", "默认") else fmt
+        fourcc = self._fmt_var.get().strip()
         return {"camera_index": idx, "backend": backend, "width": 0, "height": 0,
                 "fps": 0, "fourcc": fourcc, "props": {}}
 
@@ -686,7 +685,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._resize_until = time.time() + 3.0
         payload = {"width": width, "height": height}
         fmt = self._fmt_var.get().strip()
-        if fmt and fmt != "默认":
+        if fmt:
             payload["fourcc"] = fmt
         self._cmd_q.put(("live", payload))
 

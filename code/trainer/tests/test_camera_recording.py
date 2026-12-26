@@ -612,8 +612,6 @@ class TestCameraRecorder(unittest.TestCase):
                          (0, 0, 0, "MJPG"))
         self.assertEqual(cfg["props"], {})
         self.assertEqual(dlg._opening_msg, "正在切换摄像头…")
-        dlg._fmt_var = _Var("默认")
-        self.assertEqual(dlg._fast_cfg(1)["fourcc"], "")
         dlg._fmt_var = _Var("YUY2")
         self.assertEqual(dlg._fast_cfg(1)["fourcc"], "YUY2")
 
@@ -631,18 +629,22 @@ class TestCameraRecorder(unittest.TestCase):
 
         dlg = object.__new__(CameraRecordDialog)
         dlg._res_var = _Var("1280×720")
-        dlg._fmt_var = _Var("默认")
+        dlg._fmt_var = _Var("MJPG")
         dlg._cmd_q = queue.Queue()
         dlg._resize_until = 0.0
         dlg._snap = lambda: {"phase": "preview"}
         dlg._on_resolution_pick()
         self.assertEqual(dlg._cmd_q.get_nowait(),
-                         ("live", {"width": 1280, "height": 720}))
+                         ("live", {"width": 1280, "height": 720, "fourcc": "MJPG"}))
         self.assertGreater(dlg._resize_until, 0.0)
-        dlg._fmt_var = _Var("MJPG")
+        dlg._fmt_var = _Var("YUY2")
         dlg._on_resolution_pick()
         self.assertEqual(dlg._cmd_q.get_nowait(),
-                         ("live", {"width": 1280, "height": 720, "fourcc": "MJPG"}))
+                         ("live", {"width": 1280, "height": 720, "fourcc": "YUY2"}))
+        dlg._fmt_var = _Var("")
+        dlg._on_resolution_pick()
+        self.assertEqual(dlg._cmd_q.get_nowait(),
+                         ("live", {"width": 1280, "height": 720}))
 
     def test_dialog_live_done_updates_focus_and_autofocus_ui(self):
         import queue
