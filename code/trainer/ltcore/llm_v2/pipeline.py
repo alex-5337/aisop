@@ -68,6 +68,7 @@ from .react import react_frames, react_frames_batch, REACT_MAX_TURNS
 from .videoinv import video_inventory
 from .consistency import run_deterministic_consistency
 from .entity import link_instances
+from .anchors import propagate_anchor_dets
 from .visemb import load_obs_embeddings
 from .writeback import (
     _build_tracks_and_review,
@@ -79,7 +80,8 @@ from .writeback import (
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
                          existing_classes=None, existing_desc=None, existing_meta=None,
                          auto_add=True, workers=None, cancel=None, on_log=None,
-                         cache=None, pid=None, progress=None, kinds=None, scope_note=None):
+                         cache=None, pid=None, progress=None, kinds=None, scope_note=None,
+                         keyframes=None):
     kinds_in = effective_kind_vocab(kinds)
     kind_list = list(kinds_in)
     kinds_new = []
@@ -102,6 +104,14 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     w = max(1, min(MAX_WORKERS, int(workers or cfg.get("workers") or 32)))
     cancel = cancel or _NeverCancel()
     rel = {p: _safe_rel(display_name, p) for p in images}
+    if keyframes is not None:
+        key_set = set(Path(p) for p in keyframes)
+        anchors = [p for p in images if p in key_set]
+    else:
+        anchors = list(images)
+    if not anchors and keyframes is not None:
+        anchors = list(images)
+    anchor_set = set(anchors)
     detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list,
                                         scope_note=scope_note)
     miss_prompt = build_miss_prompt(scope_note)
@@ -136,15 +146,26 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS, kinds=kind_list,
                                               existing_classes=existing_names)
             dets, failed, detect_calls = react_frames(
-                cfg, images, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
+                cfg, anchors, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}
     else:
-        # 全帧找框：不抽关键帧、不做本地补框，所有帧都送模型找框与定名
+        # 只让大模型看关键帧找框；非关键帧随后用本地跟踪自动补框（零 token）
         dets, failed, sigs, detect_calls = detect_frames(
-            cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,
+            cfg, anchors, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,
             progress, miss_prompt=miss_prompt)
     if cancel.is_set():
         raise _Cancelled()
+    if len(anchors) < len(images):
+        if on_log:
+            progress_txt = ""
+            if progress is not None:
+                progress["label"] = "非关键帧本地跟踪补框"
+            on_log("关键帧找框：%d/%d 帧送大模型，其余 %d 帧本地跟踪自动补框%s"
+                   % (len(anchors), len(images), len(images) - len(anchors), progress_txt))
+        dets, _prop_info = propagate_anchor_dets(
+            anchors, images, dets, rel, cfg, on_log=on_log)
+    for p in images:
+        dets.setdefault(p, [])
     archive_frame_crops(images, dets, rel, project_root, img_cache, w, cancel,
                         on_log, progress)
     obs = build_obs(images, dets, rel)
@@ -533,7 +554,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "stats": stats,
         "v2": True,
         "track_group_v": 2,
-        "keyframes": [],
+        "keyframes": [rel[p] for p in anchors],
         "kinds": persist_kinds,
         "kinds_new": list(final_kinds_new),
         "hierarchy": hierarchy,

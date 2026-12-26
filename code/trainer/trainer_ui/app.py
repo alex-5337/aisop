@@ -73,7 +73,8 @@ class App(ThemeMixin, LayoutMixin, LibraryMixin, ReferenceMixin, MaterialMixin, 
         self.verify_busy = False
         self._vmodel = {}
         self.cfg = {"epochs": 100, "imgsz": 640, "batch": 16,
-                    "model": "yolo11m.pt", "device": "auto"}
+                    "model": "yolo11m.pt", "device": "auto",
+                    "keyframes_only": False}
         self.train_proc = None
         self._train_model_exported = False
         self.train_stage = "等待开始训练..."

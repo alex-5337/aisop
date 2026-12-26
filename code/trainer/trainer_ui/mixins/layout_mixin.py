@@ -308,6 +308,12 @@ class LayoutMixin:
             lrow, "▶", self.toggle_img_play,
             "播放图片列表；选中物料时同步高亮其轨迹框（再点停止）")
         self.img_play_btn.pack(side="right", padx=(0, px(6)))
+        self._icon_btn(lrow, "自动", self.auto_keyframes,
+                       "自动选择关键帧（按画面变化挑稳定清晰帧；独立图片全保留）"
+                       ).pack(side="right", padx=(0, px(4)))
+        self._icon_btn(lrow, "★", self.toggle_selected_keyframe,
+                       "标记/取消选中图片的关键帧（也可直接点行首 ★）"
+                       ).pack(side="right", padx=(0, px(4)))
         self._icon_btn(lrow, "✕", self.delete_selected_images,
                        "删除选中的图片（含标注）；多选可批量删除（也可右键图片列表）"
                        ).pack(side="right")
@@ -569,11 +575,10 @@ class LayoutMixin:
         self.ai_manifest_label = tk.Label(row, text="基准: 未建立", bg=theme.PANEL, fg=theme.DIM,
                                           font=FONT_S, anchor="w")
         self.ai_manifest_label.pack(side="left", fill="x", expand=True)
-        # 原「关键帧」手动标星 / 智能关键帧按钮已删除：现在全部帧直接交给 AI（不抽关键帧）
         row = tk.Frame(right, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=px(2))
         self.ai_anchor_label = tk.Label(
-            row, text="AI 看图：全部帧直接交给 AI\n（不抽关键帧）",
+            row, text="AI 只看关键帧（左侧「自动」选帧，\n行首 ★ 手动标记；其余本地跟踪补框）",
             bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
             wraplength=px(240))
         self.ai_anchor_label.pack(side="left", fill="x", expand=True)

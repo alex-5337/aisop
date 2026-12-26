@@ -70,6 +70,27 @@ def write_classes(dataset_root, classes):
         "".join(c + "\n" for c in classes), "utf-8")
 
 
+def write_subset_data_yaml(dataset_root, images, classes):
+    """只训练关键帧：生成图片清单与 data.yaml（train/val 同用该关键帧清单）。"""
+    root = Path(dataset_root)
+    root.mkdir(parents=True, exist_ok=True)
+    list_file = root / "keyframes_train.txt"
+    lines = []
+    for p in images:
+        try:
+            rel = Path(p).relative_to(root)
+            lines.append("./" + str(rel).replace("\\", "/"))
+        except ValueError:
+            lines.append(str(Path(p).resolve()).replace("\\", "/"))
+    list_file.write_text("".join(ln + "\n" for ln in lines), "utf-8")
+    lines = [f"path: {str(root).replace(chr(92), '/')}",
+             "train: keyframes_train.txt", "val: keyframes_train.txt", "names:"]
+    lines += [f"  {i}: {c}" for i, c in enumerate(classes)]
+    out = root / "keyframes_data.yaml"
+    out.write_text("\n".join(lines) + "\n", "utf-8")
+    return out
+
+
 def write_data_yaml(dataset_root, image_dir, classes):
     """写 ultralytics 训练用 data.yaml：train/val 指向 images，自动匹配 labels。"""
     root = Path(dataset_root)

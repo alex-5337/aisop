@@ -14,7 +14,7 @@ import time
 import tkinter as tk
 from PIL import Image
 from ltcore.config import NO_WINDOW
-from ltcore.media import write_label_file
+from ltcore.media import write_label_file, write_subset_data_yaml
 from ltcore.paths import find_runtime_root
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -192,6 +192,12 @@ class VerifyTrainMixin:
                      bd=0, highlightthickness=1, highlightbackground=theme.BORDER,
                      width=24).grid(row=i, column=1, padx=10, pady=4)
             vars_[key] = v
+        kf_var = tk.BooleanVar(value=bool(self.cfg.get("keyframes_only", False)))
+        tk.Checkbutton(win, text="只训练关键帧（训练与验证只用关键帧，缩短训练时长）",
+                       variable=kf_var, bg=theme.PANEL, fg=theme.TEXT,
+                       selectcolor=theme.FIELD, activebackground=theme.PANEL,
+                       activeforeground=theme.TEXT, font=FONT_S, anchor="w"
+                       ).grid(row=5, column=0, columnspan=2, sticky="w", padx=10, pady=4)
 
         def ok():
             try:
@@ -199,13 +205,14 @@ class VerifyTrainMixin:
                             "epochs": int(vars_["epochs"].get()),
                             "imgsz": int(vars_["imgsz"].get()),
                             "batch": int(vars_["batch"].get()),
-                            "device": vars_["device"].get().strip()}
+                            "device": vars_["device"].get().strip(),
+                            "keyframes_only": bool(kf_var.get())}
             except ValueError:
                 messagebox.showerror("参数错误", "轮数/尺寸/批大小须为整数", parent=win)
                 return
             win.destroy()
             self.log(f"训练参数：{self.cfg}")
-        self._btn(win, "保存", ok, green=True).grid(row=5, column=0, columnspan=2,
+        self._btn(win, "保存", ok, green=True).grid(row=6, column=0, columnspan=2,
                                                    pady=10)
 
     def start_train(self):
@@ -221,8 +228,22 @@ class VerifyTrainMixin:
         if self.dirty:
             self.save_labels(silent=True)
         self.save_classes()
+        data_yaml = self.dataset_root / "data.yaml"
+        if self.cfg.get("keyframes_only"):
+            keys = []
+            if self.project_root is not None:
+                keys = self.projects.keyframes_for_project(
+                    self.project_root, list(self.images),
+                    thr=self.llm_cfg.get("keyframe_thr"))
+            keys = [p for p in keys if Path(p).is_file()]
+            if not keys:
+                messagebox.showwarning("无法训练", "没有可用的关键帧，请先自动选择或手动标记关键帧。",
+                                       parent=self.root)
+                return
+            data_yaml = write_subset_data_yaml(self.dataset_root, keys, self.classes)
+            self.log(f"只训练关键帧：{len(keys)}/{len(self.images)} 张（关键帧清单 data.yaml）")
         cmd = [sys.executable, "-u", str(BACKEND),
-               "--data", str(self.dataset_root / "data.yaml"),
+               "--data", str(data_yaml),
                "--model", self.cfg["model"], "--epochs", str(self.cfg["epochs"]),
                "--imgsz", str(self.cfg["imgsz"]), "--batch", str(self.cfg["batch"]),
                "--device", self.cfg["device"],

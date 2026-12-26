@@ -197,12 +197,6 @@ class DatasetMixin:
                          "（旧版框整体偏左上问题，内部显示不变）")
         except Exception as e:
             self.log(f"标注坐标格式迁移失败：{e}")
-        try:
-            cleared = self.projects.migrate_keyframes_to_all()
-            if cleared:
-                self.log(f"已清除旧版关键帧标记 {cleared} 条（该功能已移除，视频改按间隔自动取锚点帧）")
-        except Exception as e:
-            self.log(f"关键帧默认全量迁移失败：{e}")
         display = None
         if self._is_project_dir(d):
             d = self.projects.open(d)  # 旧目录自动迁移为 UUID 并登记
@@ -514,17 +508,15 @@ class DatasetMixin:
                             f"video_fps_{Path(dest).name}", f"{vid_fps:.3f}")
                 except Exception:
                     pass
-            # 导入时预选关键帧已停用（注释保留）：默认全部帧都是关键帧，
-            # 智能关键帧改由右侧面板按钮显式触发。
-            # nkeys = 0
-            # if saved and not err and proj_str:
-            #     try:
-            #         frames = sorted(Path(dest).glob("*.jpg"))
-            #         nkeys = len(self.projects.keyframes_for_project(
-            #             Path(proj_str), frames, thr=self.llm_cfg.get("keyframe_thr")))
-            #     except Exception:
-            #         nkeys = 0
+            # 导入后按画面变化自动选关键帧（独立图片全保留，可再手动★微调）
             nkeys = 0
+            if saved and not err and proj_str:
+                try:
+                    frames = sorted(Path(dest).glob("*.jpg"))
+                    nkeys = len(self.projects.keyframes_for_project(
+                        Path(proj_str), frames, thr=self.llm_cfg.get("keyframe_thr")))
+                except Exception:
+                    nkeys = 0
             self.q.put(("vext_done", (saved, str(dest), err, cancel.is_set(), desc_out, nkeys)))
 
         threading.Thread(target=worker, daemon=True).start()

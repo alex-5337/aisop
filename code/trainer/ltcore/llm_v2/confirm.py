@@ -145,10 +145,12 @@ def writeback_merged_kinds(obs, dets, rel, sigs, cache, pid):
                 d["meta"] = mt
                 changed.add(o["frame_path"])
         for fp in changed:
+            if fp not in sigs:
+                continue
             try:
                 boxes = [{k: v for k, v in d.items() if k != "crop"}
                          for d in dets[fp]]
-                cache.inv_cache_put(pid, "v2detect:" + rel[fp], sigs.get(fp, ""),
+                cache.inv_cache_put(pid, "v2detect:" + rel[fp], sigs[fp],
                                     [], {}, {"boxes": boxes})
             except Exception:
                 pass

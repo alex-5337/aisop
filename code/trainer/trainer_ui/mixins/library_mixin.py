@@ -4,6 +4,7 @@
 """
 
 import tkinter as tk
+from pathlib import Path
 from PIL import Image
 from ltcore.media import read_label_file
 from tkinter import messagebox, font as tkfont
@@ -229,12 +230,85 @@ class LibraryMixin:
         if more:
             self._ensure_marquee_tick()
 
+    def _keyframe_set(self):
+        """当前生效的关键帧集合（自动选帧 + 手动★覆盖）。"""
+        if not self.images:
+            return set()
+        if self.project_root is None:
+            return set(self.images)
+        try:
+            return set(self.projects.keyframes_for_project(
+                self.project_root, list(self.images),
+                thr=self.llm_cfg.get("keyframe_thr")))
+        except Exception:
+            return set(self.images)
+
+    def _refresh_keyframe_label(self):
+        lbl = getattr(self, "ai_anchor_label", None)
+        if lbl is None:
+            return
+        try:
+            n = len(self._keyframe_set())
+            lbl.configure(
+                text=f"AI 只看关键帧：{n}/{len(self.images)} 张\n"
+                     "（左侧「自动」算法选帧，行首 ★ 手动标记；\n"
+                     "其余非关键帧由本地跟踪自动补框）")
+        except tk.TclError:
+            pass
+
+    def toggle_keyframe(self, idx=None):
+        """手动标记/取消关键帧（写入项目关键帧覆盖记录，立即刷新列表）。"""
+        if self.project_root is None or not self.images:
+            self.log("仅项目模式支持关键帧标记")
+            return
+        if idx is None:
+            idx = self.cur
+        if not (0 <= idx < len(self.images)):
+            return
+        p = self.images[idx]
+        try:
+            rel = str(Path(p).relative_to(Path(self.project_root) / "images"))
+        except ValueError:
+            self.log("该图片不在项目图片目录内，无法标记关键帧")
+            return
+        keys = self._keyframe_set()
+        new_flag = p not in keys
+        self.projects.set_keyframe_override(self.project_root, rel, new_flag)
+        self.log(f"{'已设为关键帧 ★' if new_flag else '已取消关键帧 ☆'}：{self._img_display_name(p)}")
+        self._refresh_list()
+        self._refresh_keyframe_label()
+
+    def toggle_selected_keyframe(self):
+        """星形按钮：切换选中图片的关键帧；未选中时切换当前图。"""
+        sel = list(self.img_list.curselection()) if hasattr(self, "img_list") else []
+        if len(sel) == 1:
+            self.toggle_keyframe(sel[0])
+        else:
+            self.toggle_keyframe(self.cur)
+
+    def auto_keyframes(self):
+        """按钮「自动」：按画面变化自动挑选关键帧并写入覆盖表。"""
+        if self.project_root is None or not self.images:
+            self.log("仅项目模式支持自动选关键帧")
+            return
+        try:
+            picked = self.projects.smart_keyframes_for_project(
+                self.project_root, list(self.images), thr=self.llm_cfg.get("keyframe_thr"))
+        except Exception as e:
+            self.log(f"自动选关键帧失败：{e}")
+            return
+        self.log(f"自动选出关键帧 {len(picked)}/{len(self.images)} 张（可在行首 ★ 手动增删）")
+        self._refresh_list()
+        self._refresh_keyframe_label()
+
     def _refresh_list(self):
         fulls, colors, prefixes = [], [], []
+        key_set = self._keyframe_set()
         for p in self.images:
             annotated = self._label_annotated(p)
+            star = "★" if p in key_set else "☆"
             dot = "●" if annotated else "○"
-            pref = f"{dot}  "
+            pref = f"{star} {dot}  "
             prefixes.append(pref)
             fulls.append(pref + self._img_display_name(p))
             colors.append(theme.GREEN if annotated else theme.DIM)
@@ -258,7 +332,8 @@ class LibraryMixin:
             self._sync_marquee("img", self.img_list)
         finally:
             self._refreshing_list = False
-        self.list_title.configure(text=f"图片列表 {len(self.images)} 张")
+        self.list_title.configure(text=f"图片列表 {len(self.images)} 张（★关键帧 {len(key_set)}）")
+        self._refresh_keyframe_label()
 
     def _stop_img_play(self):
         job = getattr(self, "_img_play_job", None)
@@ -553,10 +628,13 @@ class LibraryMixin:
         return "break"
 
     def _on_list_click(self, e):
-        """普通点击：记录多选锚点，选图交给 Listbox 原生行为；Shift/Ctrl 组合点击交还原生多选。"""
+        """普通点击：行首 ★ 切换关键帧；其余记录多选锚点，选图交给 Listbox 原生行为。"""
+        idx = self.img_list.nearest(e.y)
+        if 0 <= idx < len(self.images) and e.x <= self._px(18):
+            self.toggle_keyframe(idx)
+            return "break"
         if e.state & 0x0001 or e.state & 0x0004:  # Shift / Control
             return None
-        idx = self.img_list.nearest(e.y)
         if 0 <= idx < len(self.images):
             self._img_anchor = idx
         return None
@@ -578,6 +656,8 @@ class LibraryMixin:
         if len(sel) > 1:
             menu.add_command(label=f"批量删除选中 {len(sel)} 张（含标注）",
                              command=lambda: self.delete_images(list(sel)))
+        menu.add_command(label="标记 / 取消关键帧 ★",
+                         command=lambda: self.toggle_keyframe(idx))
         menu.add_command(label="删除该图片（含标注）",
                          command=lambda: self.delete_image(idx))
         try:

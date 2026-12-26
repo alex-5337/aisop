@@ -136,41 +136,16 @@ class AiManifestMixin:
             self.log(f"保存 v2 标注状态失败：{e}")
 
     def _project_keyframes(self, thr=None):
-        """当前参与 AI 盘点的帧：独立图片全部参与；视频帧按「AI 看图间隔」自动取锚点帧，
-        其余帧由本地跟踪补齐（不再有手动星标/智能关键帧）。"""
-        return self._sample_ai_anchors(list(self.images))
-
-    def _sample_ai_anchors(self, keys):
-        """视频帧多时只让 AI 每隔 anchor_sec 秒（默认 0.25 秒）看 1 个锚点帧，其余帧由本地 ViT 跟踪补齐
-        （token 只按锚点花，标注仍覆盖每一帧）；图片或少量帧保持全部参与。"""
-        if not keys:
-            return keys
+        """当前生效的关键帧：自动选帧叠加手动★覆盖（独立图片全保留）。"""
+        if not self.images:
+            return []
+        if self.project_root is None:
+            return list(self.images)
         try:
-            sec = float(self.llm_cfg.get("anchor_sec", 0.25) or 0.25)
+            return self.projects.keyframes_for_project(
+                self.project_root, list(self.images), thr=thr)
         except Exception:
-            sec = 0.25
-        sec = max(0.05, min(10.0, sec))
-        groups = {}
-        for k in keys:
-            groups.setdefault(str(Path(k).parent), []).append(k)
-        picked = set()
-        for parent, grp in groups.items():
-            grp = sorted(grp)
-            norm = parent.replace("\\", "/") + "/"
-            if "/images/video/" not in norm or len(grp) <= 60:
-                picked.update(grp)
-                continue
-            try:
-                fps = float(self.project_store.get_app_state(
-                    f"video_fps_{Path(parent).name}") or 0)
-            except Exception:
-                fps = 0.0
-            stride = max(1, int(round((fps if fps > 0 else 25.0) * sec)))
-            anchors = grp[::stride]
-            if anchors and anchors[-1] != grp[-1]:
-                anchors.append(grp[-1])
-            picked.update(anchors)
-        return [k for k in keys if k in picked]
+            return list(self.images)
 
     def _build_manifest_worker(self):
         """阶段A：关键帧盘点生成场景基准清单（核心逻辑在 ltcore.llm，本方法只负责落库与日志转发）。"""

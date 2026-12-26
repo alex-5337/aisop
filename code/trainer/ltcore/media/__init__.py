@@ -17,6 +17,7 @@ from .labels import (
     read_classes,
     write_classes,
     write_data_yaml,
+    write_subset_data_yaml,
     write_portable_data_yaml,
     rewrite_data_yaml_path,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "read_classes",
     "write_classes",
     "write_data_yaml",
+    "write_subset_data_yaml",
     "write_portable_data_yaml",
     "rewrite_data_yaml_path",
     "ImportResult",

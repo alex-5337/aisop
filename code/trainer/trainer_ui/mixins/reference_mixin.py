@@ -61,8 +61,8 @@ class ReferenceMixin:
                getattr(self, "_ref_hidden_epoch", 0), str(self.project_root or ""))
         if cache.get("_key") == key:
             return cache["_samples"]
-        samples = self._collect_material_samples(name, limit)
         hidden = set(self._hidden_refs(name))
+        samples = self._collect_material_samples(name, limit, hidden)
         if hidden:
             samples = [s for s in samples if self._sample_key(s) not in hidden]
         cache.clear()
@@ -70,10 +70,89 @@ class ReferenceMixin:
         cache["_samples"] = samples
         return samples
 
-    def _collect_material_samples(self, name, limit=None):
-        """示例来源：优先 v2 轨迹视图存档 crops（快，可全量返回供轮播）；
-        轨迹缺失时按当前标注从原图均匀现裁（默认最多 12 张）；最后兜底历史参考图单张。"""
-        out, seen = [], set()
+    def _pick_standard_samples(self, name, limit, hidden=None):
+        """从某物料全部标注框里选最标准的 limit 张（每图最多 1 张）：
+        清晰度高、框大小与宽高比接近该物料中位数、不贴画面边缘的优先；
+        多框聚合后按分数从高到低返回（不同图片优先，避免连续帧重复）。"""
+        import math
+        import numpy as np
+        import cv2
+        ci = self.classes.index(name)
+        hits = []
+        for i, p in enumerate(self.images):
+            for b in self._label_boxes(p):
+                if int(b[0]) == ci:
+                    hits.append({"img": i,
+                                 "box": [int(b[0])] + [float(x) for x in b[1:5]],
+                                 "crop": None})
+        hidden = set(hidden or ())
+        if hidden:
+            hits = [s for s in hits if self._sample_key(s) not in hidden]
+        if not hits:
+            return []
+        areas, aspects = [], []
+        for s in hits:
+            x, y, w, h = s["box"][1:5]
+            areas.append(max(1e-6, w * h))
+            aspects.append(max(1e-6, w / max(1e-6, h)))
+        med_a = float(np.median(areas))
+        med_r = float(np.median(aspects))
+        img_cache = {}
+        scored = []
+        for s in hits:
+            i = s["img"]
+            x, y, w, h = s["box"][1:5]
+            try:
+                im = img_cache.get(i)
+                if im is None:
+                    im = Image.open(self.images[i]).convert("RGB")
+                    img_cache[i] = im
+            except Exception:
+                continue
+            iw, ih = im.size
+            if iw < 2 or ih < 2:
+                continue
+            x0 = max(0, int(round((x - w / 2.0) * iw)))
+            y0 = max(0, int(round((y - h / 2.0) * ih)))
+            x1 = min(iw, int(round((x + w / 2.0) * iw)))
+            y1 = min(ih, int(round((y + h / 2.0) * ih)))
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                continue
+            try:
+                crop = np.asarray(im.crop((x0, y0, x1, y1)).convert("L"), dtype=np.uint8)
+                sharp = float(cv2.Laplacian(crop, cv2.CV_64F).var())
+            except Exception:
+                sharp = 0.0
+            sharp_n = min(1.0, math.log1p(max(0.0, sharp)) / math.log1p(2000.0))
+            area_sim = math.exp(-abs(math.log(max(1e-6, w * h) / med_a)))
+            aspect_sim = math.exp(-abs(math.log(
+                max(1e-6, (w * iw) / max(1e-6, h * ih)) / med_r)))
+            edge = (x - w / 2.0 <= 0.002 or y - h / 2.0 <= 0.002
+                    or x + w / 2.0 >= 0.998 or y + h / 2.0 >= 0.998)
+            tiny = w * h < 0.002
+            score = (1.2 * sharp_n + 1.0 * area_sim + 0.8 * aspect_sim
+                     + (0.4 if not edge else -0.6) - (0.5 if tiny else 0.0))
+            scored.append((score, s))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        out, used_imgs = [], set()
+        for _score, s in scored:
+            if s["img"] in used_imgs:
+                continue
+            used_imgs.add(s["img"])
+            out.append(s)
+            if limit and len(out) >= limit:
+                break
+        return out
+
+    def _collect_material_samples(self, name, limit=None, hidden=None):
+        """示意图来源：全部标注框里选最标准的 6 张（limit 可覆盖）；
+        无标注时兜底历史 v2 轨迹视图 crops 或 material_refs 单张。"""
+        if name not in getattr(self, "classes", []):
+            return []
+        limit = 6 if limit is None else int(limit)
+        out = ReferenceMixin._pick_standard_samples(self, name, limit, hidden)
+        if out:
+            return out
         man = self.ai_manifest or {}
         fmap = None
         # 仅新版展示分组（按移入来源保持候选组）才用 tracks；旧状态混组结果退回按当前标注裁图
@@ -87,7 +166,7 @@ class ReferenceMixin:
                     continue
                 p = Path(self.project_root) / str(cp).replace("\\", os.sep)
                 key = str(p).lower()
-                if key in seen or not p.exists():
+                if key in (hidden or set()) or not p.exists():
                     continue
                 try:
                     with Image.open(p) as src:
@@ -96,7 +175,6 @@ class ReferenceMixin:
                     continue
                 if crop.width < 2 or crop.height < 2:
                     continue
-                seen.add(key)
                 img_idx, box = None, None
                 if fmap is None:
                     fmap = {}
@@ -111,31 +189,17 @@ class ReferenceMixin:
                 out.append({"img": img_idx, "box": box, "crop": crop,
                             "path": str(cp)})
         if out:
-            return self._even_sample(out, limit) if limit else out
-        if name not in self.classes:
-            return []
-        ci = self.classes.index(name)
-        hits = []
-        for i, p in enumerate(self.images):
-            best = None
-            for b in self._label_boxes(p):
-                if int(b[0]) == ci and (best is None or b[3] * b[4] > best[3] * best[4]):
-                    best = b
-            if best is not None:
-                hits.append((i, [int(best[0])] + [float(x) for x in best[1:5]]))
-        for i, b in (self._even_sample(hits, limit) if limit else hits):
-            out.append({"img": i, "box": b, "crop": None})
-        if not out:
-            refp = self._class_ref_path(name)
-            if refp is not None:
-                try:
-                    with Image.open(refp) as src:
-                        out.append({"img": None, "box": None,
-                                    "ref": Path(refp).name,
-                                    "crop": src.convert("RGB")})
-                except Exception:
-                    pass
-        return self._even_sample(out, limit) if (limit and out) else out
+            return ReferenceMixin._even_sample(self, out, limit) if limit else out
+        refp = self._class_ref_path(name)
+        if refp is not None and self._sample_key({"ref": Path(refp).name}) not in (hidden or set()):
+            try:
+                with Image.open(refp) as src:
+                    out.append({"img": None, "box": None,
+                                "ref": Path(refp).name,
+                                "crop": src.convert("RGB")})
+            except Exception:
+                pass
+        return out[:limit] if limit else out
 
     def _all_class_box_samples(self, name):
         """某物料当前全部标注框（按标注文件逐框收集，同一帧可有多个框）。"""
