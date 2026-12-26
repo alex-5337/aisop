@@ -311,27 +311,36 @@ class AiBatchMixin:
         if not targets:
             self.log("所有图片都已标注，没有需要批量标注的图片")
             return
+        view_all = self._ai_view_mode() == "all"
         if auto_add:
-            mode_desc = "新流程：关键帧找框（含大类-中类-小类品类路径与属性）→ 非关键帧本地跟踪补框 → 轨迹命名 → 同品类合并生成规范物料"
+            mode_desc = ("新流程：全部帧找框（含大类-中类-小类品类路径与属性）→ 轨迹命名 → 同品类合并生成规范物料"
+                         if view_all else
+                         "新流程：关键帧找框（含大类-中类-小类品类路径与属性）→ 非关键帧本地跟踪补框 → 轨迹命名 → 同品类合并生成规范物料")
         else:
             mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 个物料）归入，不新增物料"
         keyframes_snapshot = self._project_keyframes()
         if not keyframes_snapshot:
             messagebox.showwarning(
-                "无法标注", "当前没有关键帧，请先点左侧「自动」选关键帧或在图片列表点 ★ 手动标记。",
+                "无法标注", "当前没有关键帧，请先点左侧「自动」选关键帧或在图片列表点 ★ 手动标记，"
+                           "或在「接口设置」把 AI 看图改为「全部帧交给 AI」。",
                 parent=self.root)
             return
         occl_mode = self.llm_cfg.get("occlusion_mode", "object")
         choice = next((lbl for lbl, val in OCCLUSION_MODES.items() if val == occl_mode),
                       "跳过被挡物体")
         batch_cfg = dict(self.llm_cfg, occlusion_mode=occl_mode)
+        if view_all:
+            ai_scope_txt = (f"AI 将对全部 {len(self.images)} 张图片逐帧找框"
+                            "（不抽关键帧、不做本地补框），只写入未标注图片。\n")
+        else:
+            ai_scope_txt = (f"AI 只看 {len(keyframes_snapshot)}/{len(self.images)} 张关键帧找框，"
+                            "其余非关键帧由本地跟踪自动补框（零 token）；只写入未标注图片。\n")
         if not messagebox.askyesno(
                 "批量 AI 标注（新流程）",
                 f"将对 {len(targets)} 张未标注图片用新流程自动标注"
                 f"（{self.llm_cfg['model']}，{self.ai_workers} 并发）。\n{mode_desc}。\n"
                 f"批量遮挡处理选为「{choice}」。固定机位有足够参照时可识别明显遮挡。\n"
-                f"AI 只看 {len(keyframes_snapshot)}/{len(self.images)} 张关键帧找框，"
-                "其余非关键帧由本地跟踪自动补框（零 token）；只写入未标注图片。\n"
+                + ai_scope_txt +
                 "期间可点「停止批量标注」中断。是否继续？",
                 parent=self.root):
             return
@@ -342,9 +351,10 @@ class AiBatchMixin:
         self._batch_done_n = 0
         self._batch_total = len(targets)
         self._set_ai_ui()
+        scope_log = ("全部帧找框" if view_all else
+                     f"AI 只看关键帧 {len(keyframes_snapshot)} 张，其余本地跟踪自动补框")
         self.log(f"开始 AI 批量标注 v2：{len(targets)} 张未标注图片，项目全部帧 {len(self.images)} 张"
-                 f"（AI 只看关键帧 {len(keyframes_snapshot)} 张，其余本地跟踪自动补框），"
-                 f"{self.ai_workers} 并发（模型 {self.llm_cfg['model']}）")
+                 f"（{scope_log}），{self.ai_workers} 并发（模型 {self.llm_cfg['model']}）")
         images_snapshot = list(self.images)
         root = self.project_root
         disp = lambda q: img_display_name(q, root)

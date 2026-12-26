@@ -47,7 +47,10 @@ class TestNormalizeKind(unittest.TestCase):
         self.assertFalse(llm_v2.is_valid_new_kind("其他"))
         self.assertFalse(llm_v2.is_valid_new_kind("物料"))
         self.assertFalse(llm_v2.is_valid_new_kind("黑色物品"))
-        self.assertFalse(llm_v2.is_valid_new_kind("很长的新品类词"))
+        self.assertFalse(llm_v2.is_valid_new_kind("非常非常长的新品类词名称"))
+        # 通用行业词：狗品种等 2~8 字词可直接作为品类段
+        self.assertTrue(llm_v2.is_valid_new_kind("边境牧羊犬"))
+        self.assertTrue(llm_v2.is_valid_new_kind("动物-犬类-边境牧羊犬"))
 
     def test_four_level_kind_path_validation(self):
         from ltcore.config import split_kind_path

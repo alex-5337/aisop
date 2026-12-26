@@ -141,10 +141,16 @@ class AiManifestMixin:
         except Exception as e:
             self.log(f"保存 v2 标注状态失败：{e}")
 
+    def _ai_view_mode(self):
+        """AI 看图模式：keyframes=只看关键帧（其余本地跟踪补框）；all=全部帧逐帧找框。"""
+        return "all" if (self.llm_cfg or {}).get("ai_view_mode") == "all" else "keyframes"
+
     def _project_keyframes(self, thr=None):
-        """当前生效的关键帧：自动选帧叠加手动★覆盖（独立图片全保留）。"""
+        """当前送 AI 找框的帧：全部帧模式=全部图片；否则自动选帧叠加手动★覆盖。"""
         if not self.images:
             return []
+        if self._ai_view_mode() == "all":
+            return list(self.images)
         if self.project_root is None:
             return list(self.images)
         try:

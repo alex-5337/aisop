@@ -38,6 +38,7 @@ class ProjectKindVocabMixin:
                           "AND kind IN (%s)" % placeholders, [pid] + invalid_vals)
 
     def kind_vocab(self, pid):
+        """项目品类词表：旧版兼容预设种子 + 项目物料导入/AI 识别动态登记的词。"""
         self._clean_legacy_kinds(pid)
         rows = self.db.query(
             "SELECT name FROM project_kind_vocab WHERE project_id=? ORDER BY rowid", (pid,))

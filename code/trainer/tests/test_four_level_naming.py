@@ -84,7 +84,94 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             self.assertEqual(store.load()["occlusion_mode"], "keep")
             self.assertEqual(store.set_occlusion_mode("bogus"), "object")
             self.assertEqual(store.load()["occlusion_mode"], "object")
+            # AI 看图模式：默认关键帧，可切全部帧并持久化；非法值回落关键帧
+            self.assertEqual(cfg["ai_view_mode"], "keyframes")
+            self.assertEqual(store.set_ai_view_mode("all"), "all")
+            self.assertEqual(store.load()["ai_view_mode"], "all")
+            cfg2 = store.load()
+            store.save(cfg2["base_url"], cfg2["model"], "k", DEFAULT_AI_PROMPT, 8, 0, True,
+                       UNLIMITED)
+            self.assertEqual(store.load()["ai_view_mode"], "all")  # 接口设置保存保留原值
+            self.assertEqual(store.set_ai_view_mode("bogus"), "keyframes")
             db.close()
+
+    def test_scope_note_modes_roundtrip_and_legacy(self):
+        from trainer_ui.mixins.ai_settings_mixin import build_scope_note, parse_scope_note
+        self.assertEqual(build_scope_note("all", "忽略"), "")
+        self.assertEqual(build_scope_note("include", ""), "")
+        inc = build_scope_note("include", "轴承、螺钉")
+        self.assertIn("轴承、螺钉", inc)
+        self.assertEqual(parse_scope_note(inc), ("include", "轴承、螺钉"))
+        exc = build_scope_note("exclude", "托盘")
+        self.assertEqual(parse_scope_note(exc), ("exclude", "托盘"))
+        self.assertEqual(parse_scope_note(build_scope_note("custom", "只标画面中央")),
+                         ("custom", "只标画面中央"))
+        # 旧版自由文本按自定义说明回填，不丢内容
+        self.assertEqual(parse_scope_note("只标左侧物体"), ("custom", "只标左侧物体"))
+        self.assertEqual(parse_scope_note("  "), ("all", ""))
+
+    def test_ai_view_mode_all_sends_every_image_not_only_keyframes(self):
+        from trainer_ui.mixins.ai_manifest_mixin import AiManifestMixin
+
+        class Fake:
+            images = [Path("a.jpg"), Path("b.jpg"), Path("c.jpg")]
+            project_root = Path("D:/proj")
+
+            class projects:
+                @staticmethod
+                def keyframes_for_project(*_a, **_k):
+                    return [Path("a.jpg")]
+
+            def _project_id(self):
+                return "p"
+
+            _ai_view_mode = AiManifestMixin._ai_view_mode
+            _project_keyframes = AiManifestMixin._project_keyframes
+
+        f = Fake()
+        f.llm_cfg = {"ai_view_mode": "keyframes"}
+        self.assertEqual(f._project_keyframes(), [Path("a.jpg")])
+        f.llm_cfg = {"ai_view_mode": "all"}
+        self.assertEqual(f._project_keyframes(), f.images)
+
+    def test_dog_breed_kinds_registered_dynamically(self):
+        from ltcore.llm_v2 import normalize_kind
+        from trainer_ui.mixins.material_io_mixin import MaterialIoMixin
+
+        class FakeStore:
+            def __init__(self):
+                self.vocab = []
+
+            def kind_vocab(self, _pid):
+                return list(self.vocab)
+
+            def kind_vocab_add(self, _pid, name):
+                if name in self.vocab:
+                    return False
+                self.vocab.append(name)
+                return True
+
+        class Fake:
+            project_root = Path("D:/proj")
+            project_store = FakeStore()
+            classes = ["金毛寻回犬", "边境牧羊犬", "拉布拉多"]
+            material_metas = {
+                "金毛寻回犬": {"kind": "寻回犬"},
+                "边境牧羊犬": {"kind": "动物-犬类-边境牧羊犬"},
+                "拉布拉多": {"kind": "犬种"},
+            }
+
+            def _project_id(self):
+                return "p"
+
+            _sync_material_kinds_to_vocab = MaterialIoMixin._sync_material_kinds_to_vocab
+
+        f = Fake()
+        added = f._sync_material_kinds_to_vocab()
+        self.assertEqual(set(added), {"寻回犬", "动物-犬类-边境牧羊犬", "犬种"})
+        for name in f.classes:
+            self.assertTrue(normalize_kind(f.material_metas[name]["kind"], name,
+                                           f.project_store.vocab))
 
     def test_imported_material_kinds_registered_to_vocab(self):
         from ltcore.llm_v2 import normalize_kind
@@ -130,6 +217,16 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
         # 占位词仍留未定，等待人工/AI 判定
         self.assertEqual(normalize_kind(f.material_metas["L5"]["kind"], "L5",
                                         f.project_store.vocab), "")
+        self.assertEqual(self._schema_version(), 25)
+
+    @staticmethod
+    def _schema_version():
+        import sqlite3
+        with tempfile.TemporaryDirectory(prefix="sv_") as td:
+            db = Database(Path(td) / "t.db")
+            v = db.query_one("PRAGMA user_version")[0]
+            db.close()
+            return v
 
     def test_advanced_params_only_v2_effective_with_notes(self):
         from ltcore.config import TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS

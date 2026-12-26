@@ -248,11 +248,16 @@ class LibraryMixin:
         if lbl is None:
             return
         try:
-            n = len(self._keyframe_set())
-            lbl.configure(
-                text=f"AI 只看关键帧：{n}/{len(self.images)} 张\n"
-                     "（左侧「自动」算法选帧，行首 ★ 手动标记；\n"
-                     "其余非关键帧由本地跟踪自动补框）")
+            if getattr(self, "_ai_view_mode", lambda: "keyframes")() == "all":
+                lbl.configure(
+                    text=f"AI 看图：全部帧交给 AI（{len(self.images)} 张）\n"
+                         "（逐帧找框，不抽关键帧、不做本地补框）")
+            else:
+                n = len(self._keyframe_set())
+                lbl.configure(
+                    text=f"AI 只看关键帧：{n}/{len(self.images)} 张\n"
+                         "（左侧「自动」算法选帧，行首 ★ 手动标记；\n"
+                         "其余非关键帧由本地跟踪自动补框）")
         except tk.TclError:
             pass
 

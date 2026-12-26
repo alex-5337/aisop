@@ -10,7 +10,7 @@ from ..config import DEFAULT_WORKERS, ONTOLOGY_FIELDS, UNLIMITED
 
 from ._common import _json_obj
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 
 
 class Database:
@@ -95,7 +95,8 @@ class Database:
                          ("auto_add", "INTEGER DEFAULT 1"),
                          ("anchor_sec", "REAL DEFAULT 0.25"),
                          ("track_cfg", "TEXT DEFAULT '{}'"),
-                         ("occlusion_mode", "TEXT DEFAULT 'object'")):
+                         ("occlusion_mode", "TEXT DEFAULT 'object'"),
+                         ("ai_view_mode", "TEXT DEFAULT 'keyframes'")):
             if col not in cols:
                 c.execute(f"ALTER TABLE llm_config ADD COLUMN {col} {ddl}")
         # manifest_cap 为 TEXT：直接存 UNLIMITED 或正整数，不用 0/NULL 哨兵。
@@ -113,14 +114,17 @@ class Database:
                   f"workers INTEGER DEFAULT {DEFAULT_WORKERS}, keyframe_thr REAL DEFAULT 0, "
                   "auto_add INTEGER DEFAULT 1, manifest_cap TEXT NOT NULL DEFAULT 'UNLIMITED', "
                   "anchor_sec REAL NOT NULL DEFAULT 0.25, track_cfg TEXT NOT NULL DEFAULT '{}', "
-                  "occlusion_mode TEXT NOT NULL DEFAULT 'object')")
+                  "occlusion_mode TEXT NOT NULL DEFAULT 'object', "
+                  "ai_view_mode TEXT NOT NULL DEFAULT 'keyframes')")
         c.execute("INSERT INTO llm_config(id, base_url, model, api_key_enc, prompt, "
                   "inventory_prompt, consolidate_prompt, locate_prompt, workers, "
-                  "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, occlusion_mode) "
+                  "keyframe_thr, auto_add, manifest_cap, anchor_sec, track_cfg, occlusion_mode, "
+                  "ai_view_mode) "
                   "SELECT id, base_url, model, api_key_enc, prompt, "
                   "inventory_prompt, consolidate_prompt, COALESCE(locate_prompt, ''), workers, "
                   "keyframe_thr, auto_add, ?, COALESCE(anchor_sec, 0.25), COALESCE(track_cfg, '{}'), "
-                  "COALESCE(occlusion_mode, 'object') FROM llm_config_old",
+                  "COALESCE(occlusion_mode, 'object'), COALESCE(ai_view_mode, 'keyframes') "
+                  "FROM llm_config_old",
                   (cap_text,))
         c.execute("DROP TABLE llm_config_old")
 
