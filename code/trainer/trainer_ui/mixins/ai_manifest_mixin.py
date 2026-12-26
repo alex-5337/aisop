@@ -103,9 +103,9 @@ class AiManifestMixin:
         if self.ai_manifest:
             n = len(self.ai_manifest.get("names", []))
             if self.ai_manifest.get("v2"):
-                self.ai_manifest_label.configure(text=f"词典: {n} 类", fg=theme.GREEN)
+                self.ai_manifest_label.configure(text=f"物料: {n} 个", fg=theme.GREEN)
             else:
-                self.ai_manifest_label.configure(text=f"基准: {n} 类物料", fg=theme.GREEN)
+                self.ai_manifest_label.configure(text=f"基准: {n} 个物料", fg=theme.GREEN)
         else:
             self.ai_manifest_label.configure(text="基准: 未建立", fg=theme.DIM)
         if hasattr(self, "ai_tracks_btn"):

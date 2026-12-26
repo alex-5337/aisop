@@ -68,7 +68,7 @@ class TestLabelTrainerV2Integration(unittest.TestCase):
         self.assertEqual(app.ai_manifest["frames"], state["frames"])
         self.assertEqual(app.ai_manifest["review"][0]["track_id"], 1)
         txt = app.ai_manifest_label.configure.call_args.kwargs["text"]
-        self.assertEqual(txt, "词典: 1 类")
+        self.assertEqual(txt, "物料: 1 个")
 
     def test_persist_v2_result_saves_manifest_and_state(self):
         app = self._app()

@@ -98,7 +98,7 @@ class AiBatchMixin:
         self._ai_mode = "single"
         self._set_ai_ui()
         p = self.images[self.cur]
-        mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 类）"
+        mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 个物料）"
         self.log(f"AI 标注中：{p.name}（模式：{mode_txt}，模型 {self.llm_cfg['model']}）…")
 
         def worker():
@@ -148,7 +148,7 @@ class AiBatchMixin:
         pid = self._project_id()
         kinds_snapshot = self.project_store.kind_vocab(pid) if pid else None
         scope_note = self._ai_scope_note(pid)
-        mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 类）"
+        mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 个物料）"
         self.log(f"AI 标注中（v2）：{p.name}（模式：{mode_txt}，模型 {self.llm_cfg['model']}）…")
 
         def worker():
@@ -204,7 +204,7 @@ class AiBatchMixin:
         if auto_add:
             mode_desc = "盘点建立/刷新场景基准清单（未过期自动复用），可自动新增物料"
         else:
-            mode_desc = (f"直接按现有物料清单（{len(self.classes)} 类）标注，"
+            mode_desc = (f"直接按现有物料清单（{len(self.classes)} 个物料）标注，"
                          "不盘点、不新增物料")
         if not messagebox.askyesno(
                 "批量 AI 标注",
@@ -221,7 +221,7 @@ class AiBatchMixin:
         self._batch_done_n = 0
         self._batch_total = len(targets)
         self._set_ai_ui()
-        mode_tag = "自动新增物料" if auto_add else f"现有清单（{len(self.classes)} 类）"
+        mode_tag = "自动新增物料" if auto_add else f"现有清单（{len(self.classes)} 个物料）"
         self.log(f"开始 AI 批量标注：共 {len(targets)} 张未标注图片，{self.ai_workers} 并发"
                  f"（模型 {self.llm_cfg['model']}，模式：{mode_tag}）")
 
@@ -300,9 +300,9 @@ class AiBatchMixin:
             self.log("所有图片都已标注，没有需要批量标注的图片")
             return
         if auto_add:
-            mode_desc = "新流程：全部帧找框（含品类与属性）→ 轨迹命名 → 同品类合并生成规范类别"
+            mode_desc = "新流程：全部帧找框（含品类与属性）→ 轨迹命名 → 同品类合并生成规范物料"
         else:
-            mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 类）归入，不新增类别"
+            mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 个物料）归入，不新增物料"
         choice = self.ai_occlusion_combo.get()
         batch_cfg = dict(self.llm_cfg, occlusion_mode=OCCLUSION_MODES[choice])
         if not messagebox.askyesno(
@@ -475,7 +475,7 @@ class AiBatchMixin:
         self._refresh_status()
         st = res.get("stats") or {}
         self.log("新流程完成：写入 %d 张未标注图片（找框 %s 帧、本次调用 %s 帧，"
-                 "轨迹 %s 条，词典 %s 类，待复核 %s 条）" % (
+                 "轨迹 %s 条，物料 %s 个，待复核 %s 条）" % (
                      n_written, st.get("frames", "-"), st.get("detect_calls", "-"),
                      st.get("tracks", "-"),
                      st.get("classes", len(new_names)), st.get("review", 0)))

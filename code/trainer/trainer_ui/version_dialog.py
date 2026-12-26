@@ -151,7 +151,7 @@ class VersionDialog(tk.Toplevel):
         for r in rows:
             mtxt = "有模型" if r.get("model_path") else "无模型"
             self.listbox.insert("end", f"v{r['id']}  {r['name']}  ·  "
-                                f"{r['image_count']}图/{r['box_count']}框/{r['class_count']}类"
+                                f"{r['image_count']}图/{r['box_count']}框/{r['class_count']}个物料"
                                 f"  ·  {mtxt}")
         self.count_label.configure(text=f"共 {len(rows)} 个版本")
         self._on_select_version()
@@ -296,7 +296,7 @@ class VersionDialog(tk.Toplevel):
             self.app._vmodel.clear()
             self.app._refresh_verify_bar()
             self.app.log(f"已恢复版本 v{vid} 关联模型：{model.name}")
-        self.app.log(f"已恢复标注版本 v{vid}（{len(classes)} 类物料）")
+        self.app.log(f"已恢复标注版本 v{vid}（{len(classes)} 个物料）")
         self._refresh()
 
     def _rename(self):

@@ -470,7 +470,7 @@ class VerifyTrainMixin:
                                     self.save_classes(silent=True)
                                 except OSError:
                                     pass
-                            self.log(f"物料清单已同步为盘点结果：共 {len(new_names)} 类")
+                            self.log(f"物料清单已同步为盘点结果：共 {len(new_names)} 个物料")
                     if payload and payload.get("v2"):
                         self._persist_v2_result(payload)
                     if self._ai_mode == "manifest":

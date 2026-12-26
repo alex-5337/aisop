@@ -90,7 +90,7 @@ class AiReviewMixin:
             cnt = counts(words)
             lb.delete(0, "end")
             for w in words:
-                lb.insert("end", f"{w}（{cnt.get(w, 0)} 类）")
+                lb.insert("end", f"{w}（{cnt.get(w, 0)} 个物料）")
             on_change()
 
         def selected():
@@ -146,13 +146,14 @@ class AiReviewMixin:
             if is_invalid_kind(w) or not is_valid_new_kind(w):
                 messagebox.showwarning(
                     "品类维护",
-                    "品类词须为 2~4 字具体中文词，不能为空，也不能是“其他/未知/未分类”。",
+                    "品类须为「大类-中类-小类」三级路径（每段 2~4 字，如 机械件-紧固件-螺钉；"
+                    "旧单段词兼容），不能为空或“其他/未知/未分类”。",
                     parent=win)
                 return False
             return True
 
         def add():
-            w = ask("新增品类", "品类词（2~4 字具体上位词，不含「其他」）：")
+            w = ask("新增品类", "品类路径 大类-中类-小类（如 机械件-紧固件-螺钉）：")
             if not w or not check_word(w):
                 return
             if self.project_store.kind_vocab_add(pid, w):
@@ -269,7 +270,7 @@ class AiReviewMixin:
                foreground=[("selected", theme.GREEN)])
         tree = ttk.Treeview(left, columns=("cls", "n", "span", "rev"), show="headings",
                             selectmode="browse", style="Tracks.Treeview")
-        for c, t, w in (("cls", "类", 130), ("n", "框数", 50),
+        for c, t, w in (("cls", "物料", 130), ("n", "框数", 50),
                         ("span", "帧范围", 180), ("rev", "复核", 150)):
             tree.heading(c, text=t)
             tree.column(c, width=px(w), anchor="w")
@@ -401,7 +402,7 @@ class AiReviewMixin:
                 w.destroy()
             members = tr.get("members") or []
             rev = "、".join(tr.get("review") or []) or "无"
-            info_var.set(f"轨迹 {tr.get('track_id')} · {tr.get('class') or '未定类'}"
+            info_var.set(f"轨迹 {tr.get('track_id')} · {tr.get('class') or '待判定'}"
                          f" · {len(members)} 框\n复核：{rev}")
             v = (tr.get("views") or [{}])[0]
             ph = self._review_crop_photo(fmap, v.get("frame"), v.get("box"), height=px(140))
@@ -429,7 +430,7 @@ class AiReviewMixin:
             f = fvar.get()
             n = 0
             for tr in tracks:
-                cls = tr.get("class") or "未定类"
+                cls = tr.get("class") or "待判定"
                 rev = tr.get("review") or []
                 if f == "待复核" and not rev:
                     continue

@@ -515,7 +515,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if progress is not None:
         progress.update({"stage": "done", "label": "完成", "done": 1, "total": 1})
     if on_log:
-        on_log("轨迹命名完成：%d 箱 → %d 类（轨迹 %d，品类 %d，合并品类 %d，未定 %d，复核 %d）" % (
+        on_log("轨迹命名完成：%d 箱 → %d 个物料（轨迹 %d，品类 %d，合并品类 %d，未定 %d，复核 %d）" % (
             assigned_boxes, len(final_names), len(units), len(buckets),
             merged_kinds_ok, unresolved, len(review)))
     return {

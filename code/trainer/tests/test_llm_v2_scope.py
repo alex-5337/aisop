@@ -37,7 +37,7 @@ class TestScopePrompt(unittest.TestCase):
                                    existing_desc={"测试蓝盒": "盒子"}, kinds=("盒",),
                                    scope_note="只标盒类")
         self.assertIn("只标盒类", p)
-        self.assertLess(p.index("只框属于以上类别的独立物体"), p.index("只标盒类"))
+        self.assertLess(p.index("只框属于以上物料的独立物体"), p.index("只标盒类"))
 
     def test_scope_note_truncated_to_max_chars(self):
         long_note = "甲" * (MAX_SCOPE_NOTE_CHARS + 80)

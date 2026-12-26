@@ -49,6 +49,15 @@ class TestNormalizeKind(unittest.TestCase):
         self.assertFalse(llm_v2.is_valid_new_kind("黑色物品"))
         self.assertFalse(llm_v2.is_valid_new_kind("很长的新品类词"))
 
+    def test_four_level_kind_path_validation(self):
+        from ltcore.config import split_kind_path
+        self.assertTrue(llm_v2.is_valid_new_kind("机械件-紧固件-螺钉"))
+        self.assertEqual(split_kind_path("机械件-紧固件-螺钉"), ["机械件", "紧固件", "螺钉"])
+        self.assertEqual(split_kind_path("螺钉"), ["螺钉"])
+        self.assertFalse(llm_v2.is_valid_new_kind("机械件-紧固件"))
+        self.assertFalse(llm_v2.is_valid_new_kind("机械件-其他-螺钉"))
+        self.assertFalse(llm_v2.is_valid_new_kind("黑色件-紧固件-螺钉"))
+
 
 class TestBuildHierarchy(unittest.TestCase):
     def test_groups_by_normalized_preset(self):

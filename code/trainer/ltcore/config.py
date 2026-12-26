@@ -98,6 +98,16 @@ KIND_GENERIC_WORDS = frozenset({
 })
 _KIND_COLOR_CHARS = tuple("红橙黄绿青蓝紫白黑灰棕褐粉")
 _KIND_WORD_RE = _re.compile(r"^[\u4e00-\u9fff]{2,4}$")
+KIND_PATH_SEP = "-"
+KIND_LEVEL_NAMES = ("大类", "中类", "小类")  # 三级合称品类，叶子是物料
+
+
+def split_kind_path(word):
+    """品类路径 → 层级列表；兼容旧单段词（视为一级）。最多三级：大类-中类-小类。"""
+    s = str(word or "").strip()
+    if not s:
+        return []
+    return [p.strip() for p in s.split(KIND_PATH_SEP) if p.strip()][:3]
 
 
 def is_invalid_kind(word):
@@ -105,18 +115,25 @@ def is_invalid_kind(word):
     return (not w) or w in KIND_INVALID_WORDS or w in KIND_GENERIC_WORDS
 
 
+def _valid_kind_segment(seg):
+    if not _KIND_WORD_RE.match(seg) or is_invalid_kind(seg):
+        return False
+    if any(c in seg for c in _KIND_COLOR_CHARS):
+        return False
+    return not seg.endswith(("状", "形", "的"))
+
+
 def is_valid_new_kind(word):
-    """AI/人工提出的新品类词是否可用：2~4 个汉字、具体、不含颜色/方位/含糊词。"""
+    """新品类是否可用：旧单段 2~4 汉字，或四级命名的大类-中类-小类三级路径。"""
     w = str(word or "").strip()
-    if not _KIND_WORD_RE.match(w):
+    if not w:
         return False
-    if is_invalid_kind(w):
-        return False
-    if any(c in w for c in _KIND_COLOR_CHARS):
-        return False
-    if w.endswith(("状", "形", "的")):
-        return False
-    return True
+    if KIND_PATH_SEP in w:
+        parts = split_kind_path(w)
+        if len(parts) != 3 or len(parts) != len(w.split(KIND_PATH_SEP)):
+            return False
+        return all(_valid_kind_segment(p) for p in parts)
+    return _valid_kind_segment(w)
 
 
 def effective_kind_vocab(kinds=None):
@@ -131,10 +148,11 @@ ONTOLOGY_GUIDE = (
     "物料元数据按本体论定义，分本质属性与偶然属性：\n"
     "【本质属性】（决定“是什么类”，跨照片、跨视角稳定，用于命名与同类判定；"
     "每项都要写具体细节，不能只写笼统单字，细节越充分越能区分相近物料）\n"
-    "- kind 品类：优先从预设品类词表选（" + "、".join(ONTOLOGY_KIND_PRESETS) + "）；"
-    "都不属于时自行判定一个 2~4 字的通用上位品类词（系统会收录进本项目词表），"
-    "绝不能用“其他”“未知”“未分类”或留空，不要用“物料”“物体”“物品”这类空词，"
-    "不要自创复合词，不要与类名相同）；\n"
+    "- kind 品类（大类-中类-小类三级路径，大类/中类/小类统称品类）："
+    "按四级命名「大类-中类-小类-物料」，kind 写前三级，叶级目标叫物料不叫类；"
+    "三段各 2~4 字用 - 连接（如 机械件-紧固件-螺钉），"
+    "旧单段预设词仍兼容（" + "、".join(ONTOLOGY_KIND_PRESETS) + "）；"
+    "绝不能用“其他”“未知”“未分类”或留空，不要用“物料”“物体”“物品”这类空词；\n"
     "- material 材质：按国标 GB/T 4754—2017 制造业大类映射以「大类|具体材质与质感」填写，大类取 "
     "29 橡胶和塑料制品（含泡沫/橡胶/硅胶）/ 22 造纸和纸制品 / 20 木材加工制品 / 33 金属制品 / "
     "30 非金属矿物制品（玻璃陶瓷石）/ 17 纺织制品 / 其他，"
