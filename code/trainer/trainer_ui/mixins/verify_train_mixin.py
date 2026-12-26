@@ -14,7 +14,9 @@ import time
 import tkinter as tk
 from PIL import Image
 from ltcore.config import NO_WINDOW
-from ltcore.media import write_label_file, write_subset_data_yaml
+from ltcore.media import (
+    MIN_CLASS_FRAMES, MIN_LABELED_FRAMES, sample_coverage, write_label_file, write_subset_data_yaml,
+)
 from ltcore.paths import find_runtime_root
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -22,6 +24,8 @@ from tkinter import filedialog, messagebox
 from .. import theme
 from ..paths import BACKEND
 from ..theme import FONT_S
+
+SAMPLE_WARNING_LIMIT = 8
 
 
 class VerifyTrainMixin:
@@ -255,6 +259,28 @@ class VerifyTrainMixin:
                     "关键帧里没有已标注图片，请先完成关键帧标注（或先自动选择/手动标记关键帧）。",
                     parent=self.root)
                 return
+            train_images = labeled_keys
+        else:
+            train_dir = self.dataset_root / "images" / "train"
+            has_split = train_dir.is_dir()
+            train_images = [p for p in self.images if Path(p).is_file()
+                            and (not has_split or train_dir in Path(p).parents)]
+        total, short = sample_coverage(self.dataset_root, train_images, self.classes)
+        if total < MIN_LABELED_FRAMES or short:
+            scope = "仅关键帧" if self._train_only_keyframes else "训练集"
+            lines = [f"{scope}有效标注图片 {total}/{MIN_LABELED_FRAMES} 张（实际/建议），同类多框按一张计。"]
+            if short:
+                items = [f"{name} {count}/{MIN_CLASS_FRAMES}" for name, count in short]
+                self.log("训练样本不足的物料：" + "、".join(items))
+                lines.append(f"{len(short)} 类低于建议数量，" + "、".join(items[:SAMPLE_WARNING_LIMIT]))
+                if len(items) > SAMPLE_WARNING_LIMIT:
+                    lines.append("完整清单见日志。")
+            lines.append("点击「取消」可先补拍、补标或切换密集档。点击「确定」继续训练。")
+            if not messagebox.askokcancel("训练样本不足", "\n\n".join(lines), parent=self.root,
+                                          default=messagebox.CANCEL, icon=messagebox.WARNING):
+                self.log("已取消训练，等待补充样本")
+                return
+        if self._train_only_keyframes:
             data_yaml = write_subset_data_yaml(self.dataset_root, labeled_keys, self.classes)
             self.log(f"只训练关键帧：{len(labeled_keys)}/{len(self.images)} 张"
                      + (f"（跳过未标注关键帧 {skipped} 张）" if skipped else "")

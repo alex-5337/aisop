@@ -1,7 +1,8 @@
 """项目关键帧选择、重置与覆盖 Mixin。"""
 
 from pathlib import Path
-from ..keyframes import select_keyframes_for_project
+from ..keyframes import DEFAULT_DENSITY, select_keyframes_for_project, split_images_by_source
+from ..media import frame_labels
 
 class ProjectKeyframeMixin:
     """项目关键帧选择、重置与覆盖。"""
@@ -14,22 +15,28 @@ class ProjectKeyframeMixin:
         root = Path(project_dir)
         if not images:
             return []
-        auto = select_keyframes_for_project(images, root, max_keys=max_keys, thr=thr)
+        auto = select_keyframes_for_project(images, root, max_keys=max_keys, thr=thr,
+                                            labels=frame_labels(root, images),
+                                            video_modes=self.store.video_modes(root.name))
         return self._apply_keyframe_overrides(root, images, auto)
-    def smart_keyframes_for_project(self, project_dir, images, thr=None, max_keys=None):
-        """按钮『智能关键帧』：按画面变化自动挑选关键帧并写入覆盖表。
-        返回选中的关键帧列表；之后盘点只使用这些关键帧（可再点星标手动微调）。"""
+
+    def preview_keyframes(self, project_dir, images, density, thr=None, max_keys=None):
+        """仅计算按所选档位重新选帧的结果，不改变当前星标。"""
+        return select_keyframes_for_project(images, project_dir, max_keys=max_keys, thr=thr,
+                                            labels=frame_labels(project_dir, images), density=density)
+
+    def smart_keyframes_for_project(self, project_dir, images, thr=None, max_keys=None,
+                                    density=DEFAULT_DENSITY):
+        """用户确认重选后按各视频保存档位，手动星标另行叠加。"""
         root = Path(project_dir)
-        picked = select_keyframes_for_project(images, root, max_keys=max_keys, thr=thr)
-        picked_set = set(picked)
-        img_dir = root / "images"
-        for p in images:
-            try:
-                rel = str(Path(p).relative_to(img_dir))
-            except ValueError:
-                continue
-            self.store.set_keyframe_override(root.name, rel, p in picked_set)
+        if not images:
+            return []
+        picked = self.preview_keyframes(root, images, density, thr=thr, max_keys=max_keys)
+        groups, _ = split_images_by_source(images, root)
+        counts = {name: len(group) for name, group in groups.items()}
+        self.store.replace_keyframe_modes(root.name, counts, density)
         return picked
+
     def reset_keyframes_to_all(self, project_dir, images):
         """清除手动覆盖记录，恢复按画面变化自动选择关键帧。"""
         if project_dir is None:

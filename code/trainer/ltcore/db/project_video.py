@@ -9,6 +9,21 @@ class ProjectVideoMixin:
         return self.db.query_one(
             "SELECT mode, frame_count FROM project_videos WHERE project_id=? AND video=?",
             (pid, video))
+
+    def video_modes(self, pid):
+        rows = self.db.query("SELECT video, mode FROM project_videos WHERE project_id=?", (pid,))
+        return {row["video"]: row["mode"] for row in rows}
+
+    def replace_keyframe_modes(self, pid, counts, density):
+        """重选时一起更新视频档位与旧星标，避免旧版逐帧覆盖使切档失效。"""
+        with self.db.transaction() as c:
+            c.executemany(
+                "INSERT INTO project_videos(project_id, video, mode, frame_count, updated) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(project_id, video) DO UPDATE SET "
+                "mode=excluded.mode, updated=excluded.updated",
+                [(pid, name, density, count, _now()) for name, count in counts.items()])
+            c.execute("DELETE FROM project_keyframe_overrides WHERE project_id=?", (pid,))
+
     def video_meta_set(self, pid, video, mode, frame_count):
         with self.db.transaction() as c:
             c.execute("INSERT INTO project_videos(project_id, video, mode, frame_count, updated) "

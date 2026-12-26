@@ -1,201 +1,155 @@
-"""视频抽帧设置对话框。"""
+"""视频导入与已有图片的三档选帧窗口。"""
 
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
-from ltcore.media import probe_video, video_frames_dir
+from ltcore.media import (
+    DEFAULT_DENSITY, FRAME_PRESETS, MIN_CLASS_FRAMES, MIN_LABELED_FRAMES,
+    probe_video, sample_count, sample_coverage, sample_fps, video_frames_dir,
+)
 
 from . import theme
-from .theme import FONT_B, FONT_H, FONT_S, FONT_TITLE
+from .theme import FONT_B, FONT_S, FONT_TITLE
 
 
 class VideoFrameDialog(tk.Toplevel):
-    """选择视频后设置抽帧频率：每秒 N 帧 / 每 N 秒 1 帧 / 逐帧。"""
+    """导入时预估保存帧数，重选时预览关键帧数。"""
 
     @classmethod
     def pick(cls, parent, app, video_path, project_root):
         info = probe_video(video_path)
         if info is None:
-            messagebox.showerror("无法读取视频",
-                                 "打不开该视频文件，请确认格式为 mp4 / avi / mov / mkv 等常见格式。",
-                                 parent=parent)
+            messagebox.showerror("无法读取视频", "请检查视频是否可播放或改用常见视频格式。", parent=parent)
             return None
         dlg = cls(parent, app, video_path, info, project_root)
         parent.wait_window(dlg)
         return dlg.result
 
-    def __init__(self, parent, app, video_path, info, project_root):
+    @classmethod
+    def pick_density(cls, parent, app):
+        dlg = cls(parent, app)
+        if dlg.winfo_exists():
+            parent.wait_window(dlg)
+        return dlg.result
+
+    def __init__(self, parent, app, video_path=None, info=None, project_root=None):
         super().__init__(parent)
-        video_path = Path(video_path)
-        self.px = app._px
-        px = self.px
         self.result = None
-        self.video = video_path
         self.info = info
-        self.dest = video_frames_dir(video_path, project_root)
-        self.title("选择视频抽帧方式（推荐全部帧）")
+        self.app = app
+        self.density = DEFAULT_DENSITY
+        self.preview = {}
+        self.buttons = {}
+        px = app._px
+        self.title("视频抽帧" if info else "自动选择关键帧")
         self.configure(bg=theme.BG)
         self.transient(parent)
         self.resizable(False, False)
+        if info:
+            self.dest = video_frames_dir(video_path, project_root)
+            title = Path(video_path).name
+            fps, total = info["fps"], info["total"]
+            duration = int(total / fps) if fps > 0 and total > 0 else 0
+            meta = f"{info['w']} × {info['h']}"
+            if fps > 0:
+                meta += f"    ·    {fps:g} 帧/秒"
+            if total > 0:
+                meta += f"    ·    共 {total} 帧"
+            if duration:
+                meta += f"    ·    {duration // 60:02d}:{duration % 60:02d}"
+            note = f"保存到 {self.dest}"
+        else:
+            title = "自动选择关键帧"
+            meta = f"当前 {len(app.images)} 张图片，已选 {len(app._keyframe_set())} 张关键帧"
+            note = "应用后将替换本项目原有的全部星标。图片与标注保持不变。"
+            modes = app.project_store.video_modes(Path(app.project_root).name)
+            current = {modes.get(p.parent.name, DEFAULT_DENSITY) for p in app.images
+                       if p.parent.parent.name == "video"}
+            if len(current) == 1:
+                mode = current.pop()
+                if mode in FRAME_PRESETS:
+                    self.density = mode
+        if app.llm_cfg.get("ai_view_mode") == "all":
+            note += "\n当前设置为全部帧交给 AI，星标不限制 AI 看图数量。"
 
-        fps = info["fps"]
-        total = info["total"]
-        dur = f"{int(total / fps) // 60:02d}:{int(total / fps) % 60:02d}" if fps > 0 and total > 0 else "未知"
-        tk.Label(self, text=video_path.name, bg=theme.BG, fg=theme.TEXT, font=FONT_TITLE).pack(
-            anchor="w", padx=px(18), pady=(px(14), px(2)))
-        meta = f"{info['w']}×{info['h']}   ·   {fps:.2f} fps   ·   总帧数 {total}   ·   时长 {dur}"
+        tk.Label(self, text=title, bg=theme.BG, fg=theme.TEXT, font=FONT_TITLE,
+                 wraplength=px(500), justify="left").pack(anchor="w", padx=px(18), pady=(px(16), px(4)))
         tk.Label(self, text=meta, bg=theme.BG, fg=theme.DIM, font=FONT_S).pack(anchor="w", padx=px(18))
-
         card = tk.Frame(self, bg=theme.PANEL, highlightbackground=theme.BORDER, highlightthickness=1)
-        card.pack(fill="x", padx=px(18), pady=(px(12), px(8)))
-        tk.Label(card, text="抽取方式", bg=theme.PANEL, fg=theme.TEXT,
-                 font=FONT_H).pack(anchor="w", padx=px(12), pady=(px(10), px(6)))
-        # 默认「全部帧（逐帧，不抽帧）」：自动标注要跨帧把同一件物品串起来、再铺回每一帧，
-        # 抽帧会跳帧，移动中的物品容易断链/漏标，因此推荐全帧；等间隔抽帧保留给做预览/小样本时用。
-        self.mode_var = tk.IntVar(value=3)
-        self.fps_var = tk.StringVar(value="1")
-        self.sec_var = tk.StringVar(value="1")
-        r3 = tk.Frame(card, bg=theme.PANEL)
-        r3.pack(fill="x", padx=px(12), pady=px(3))
-        tk.Radiobutton(r3, text="全部帧（逐帧，不抽帧，推荐）", variable=self.mode_var, value=3,
-                       bg=theme.PANEL, fg=theme.TEXT, activebackground=theme.PANEL, activeforeground=theme.TEXT,
-                       selectcolor=theme.FIELD, highlightthickness=0, bd=0, font=FONT_S,
-                       command=self._update).pack(side="left")
-        tk.Label(r3, text="（自动标注需要连续帧串物品，跳帧会影响效果）", bg=theme.PANEL, fg=theme.DIM,
-                 font=FONT_S).pack(side="left", padx=px(8))
-        r1 = tk.Frame(card, bg=theme.PANEL)
-        r1.pack(fill="x", padx=px(12), pady=px(3))
-        tk.Radiobutton(r1, text="每秒抽取", variable=self.mode_var, value=1,
-                       bg=theme.PANEL, fg=theme.TEXT, activebackground=theme.PANEL, activeforeground=theme.TEXT,
-                       selectcolor=theme.FIELD, highlightthickness=0, bd=0, font=FONT_S,
-                       command=self._update).pack(side="left")
-        self.fps_entry = tk.Entry(r1, textvariable=self.fps_var, width=6, justify="center",
-                                  bg=theme.FIELD, fg=theme.TEXT, insertbackground=theme.TEXT, bd=0,
-                                  relief="flat", highlightthickness=1,
-                                  highlightbackground=theme.BORDER, highlightcolor=theme.GREEN,
-                                  font=FONT_S)
-        self.fps_entry.pack(side="left", padx=px(6))
-        self.fps_entry.bind("<KeyRelease>", lambda e: self._pick(1))
-        self.fps_entry.bind("<FocusIn>", lambda e: self._pick(1))
-        tk.Label(r1, text="帧", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        tk.Label(r1, text="（1 = 每秒 1 帧，可填小数）", bg=theme.PANEL, fg=theme.DIM,
-                 font=FONT_S).pack(side="left", padx=px(8))
-        r2 = tk.Frame(card, bg=theme.PANEL)
-        r2.pack(fill="x", padx=px(12), pady=(px(3), px(10)))
-        tk.Radiobutton(r2, text="每隔", variable=self.mode_var, value=2,
-                       bg=theme.PANEL, fg=theme.TEXT, activebackground=theme.PANEL, activeforeground=theme.TEXT,
-                       selectcolor=theme.FIELD, highlightthickness=0, bd=0, font=FONT_S,
-                       command=self._update).pack(side="left")
-        self.sec_entry = tk.Entry(r2, textvariable=self.sec_var, width=6, justify="center",
-                                  bg=theme.FIELD, fg=theme.TEXT, insertbackground=theme.TEXT, bd=0,
-                                  relief="flat", highlightthickness=1,
-                                  highlightbackground=theme.BORDER, highlightcolor=theme.GREEN,
-                                  font=FONT_S)
-        self.sec_entry.pack(side="left", padx=px(6))
-        self.sec_entry.bind("<KeyRelease>", lambda e: self._pick(2))
-        self.sec_entry.bind("<FocusIn>", lambda e: self._pick(2))
-        tk.Label(r2, text="秒抽取 1 帧", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-
-        self.est_label = tk.Label(self, text="", bg=theme.BG, fg=theme.GREEN, font=FONT_B, anchor="w")
-        self.est_label.pack(fill="x", padx=px(18), pady=(px(4), px(2)))
-        out_txt = str(self.dest)
-        tk.Label(self, text="输出目录：" + out_txt, bg=theme.BG, fg=theme.DIM, font=FONT_S,
-                 anchor="w", justify="left", wraplength=px(560)).pack(fill="x", padx=px(18))
-
+        card.pack(fill="x", padx=px(18), pady=px(14))
+        row = tk.Frame(card, bg=theme.PANEL)
+        row.pack(fill="x", padx=px(10), pady=(px(12), px(6)))
+        for mode, preset in FRAME_PRESETS.items():
+            btn = app._btn(row, preset.title, lambda m=mode: self._pick(m), style="Mode.TButton")
+            btn.pack(side="left", expand=True, fill="x", padx=px(3))
+            self.buttons[mode] = btn
+        self.estimate = tk.Label(card, bg=theme.PANEL, fg=theme.GREEN, font=FONT_B, anchor="w")
+        self.estimate.pack(fill="x", padx=px(14), pady=(px(6), px(4)))
+        self.hint = tk.Label(card, bg=theme.PANEL, fg=theme.TEXT, font=FONT_S, anchor="w", height=3,
+                             wraplength=px(480), justify="left")
+        self.hint.pack(fill="x", padx=px(14), pady=(0, px(14)))
+        tk.Label(self, text=note, bg=theme.BG, fg=theme.DIM, font=FONT_S, wraplength=px(500),
+                 anchor="w", justify="left").pack(fill="x", padx=px(18))
         bottom = tk.Frame(self, bg=theme.BG)
-        bottom.pack(fill="x", padx=px(18), pady=px(14))
-        app._btn(bottom, "开始抽取", self._ok, green=True).pack(side="right")
-        app._btn(bottom, "取消", self._cancel).pack(side="right", padx=(0, px(8)))
-
-        self.bind("<Escape>", lambda e: self._cancel())
+        bottom.pack(fill="x", padx=px(18), pady=px(16))
+        app._btn(bottom, "开始抽取" if info else "应用", self._ok, green=True).pack(side="right")
+        app._btn(bottom, "取消", self.destroy).pack(side="right", padx=(0, px(8)))
+        self.bind("<Escape>", lambda e: self.destroy())
         self.bind("<Return>", lambda e: self._ok())
-
+        self._pick(self.density)
+        if not self.winfo_exists():
+            return
         self.update_idletasks()
-        w = max(px(620), self.winfo_reqwidth())
-        h = self.winfo_reqheight()
-        pw, ph = max(parent.winfo_width(), 1), max(parent.winfo_height(), 1)
-        x = max(0, parent.winfo_rootx() + (pw - w) // 2)
-        y = max(0, parent.winfo_rooty() + (ph - h) // 2)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = min(x, max(0, sw - w))
-        y = min(y, max(0, sh - h))
-        self.geometry(f"{w}x{h}+{x}+{y}")
-        self._update()
+        w, h = max(px(540), self.winfo_reqwidth()), self.winfo_reqheight()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        self.geometry(f"{w}x{h}+{max(0, min(x, self.winfo_screenwidth() - w))}"
+                      f"+{max(0, min(y, self.winfo_screenheight() - h))}")
         self.grab_set()
         self.focus_set()
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
 
-    def _pick(self, v):
-        if self.mode_var.get() != v:
-            self.mode_var.set(v)
-            self._update()
-
-    def _params(self):
-        """返回 (step, desc)；输入非法返回 None。"""
-        fps, total = self.info["fps"], self.info["total"]
-        mode = self.mode_var.get()
-        # 智能抽帧已停用（注释保留）：
-        # if mode == 0:
-        #     return 0, "智能抽帧（变化驱动 + 稳定态优先）"
-        if mode == 0:
-            mode = 1  # 兼容旧值：不再提供智能抽帧，回退为每秒抽取
-        try:
-            if mode == 1:
-                v = float(self.fps_var.get())
-                if v <= 0:
-                    raise ValueError
-                step = max(1, int(round(fps / v))) if fps > 0 else 1
-                desc = f"每秒抽 {v:g} 帧"
-            elif mode == 2:
-                sec = float(self.sec_var.get())
-                if sec <= 0:
-                    raise ValueError
-                step = max(1, int(round(fps * sec))) if fps > 0 else 1
-                desc = f"每 {sec:g} 秒抽 1 帧"
+    def _pick(self, mode):
+        preset = FRAME_PRESETS[mode]
+        if self.info:
+            fps, total = self.info["fps"], self.info["total"]
+            rate = sample_fps(fps, mode, total)
+            size = sample_count(total, fps, mode)
+            pace = "逐帧保留" if rate == fps or not rate else f"每秒约 {rate:.2f} 帧"
+            self.desc = f"{preset.title}档 · {pace}"
+            text = f"{pace}，预计保存 {size} 张" if size else f"{pace}，总帧数未知"
+            detail = f"优先选满 {preset.candidates} 张清晰候选，变化较多时加选。"
+            if 0 < size < preset.candidates:
+                detail = f"原片仅 {size} 张，已逐帧保留，建议补拍不同角度或动作。"
+        else:
+            if mode not in self.preview:
+                app = self.app
+                try:
+                    picked = app.projects.preview_keyframes(
+                        app.project_root, list(app.images), density=mode, thr=app.llm_cfg.get("keyframe_thr"))
+                except Exception as e:
+                    messagebox.showerror("选帧预览失败", str(e), parent=self)
+                    self.destroy()
+                    return
+                total, short = sample_coverage(app.project_root, picked, app.classes)
+                self.preview[mode] = len(picked), total, len(short)
+            size, total, short = self.preview[mode]
+            text = f"将选中 {size} / {len(self.app.images)} 张关键帧"
+            if not total:
+                detail = "尚无有效标注，完成标注后才能核对每类样本量。"
             else:
-                step = 1
-                desc = "全部帧（逐帧）"
-        except ValueError:
-            return None
-        return step, desc
-
-    def _update(self):
-        p = self._params()
-        if p is None:
-            self.est_label.configure(text="请输入大于 0 的数字", fg=theme.YELLOW)
-            return
-        step, desc = p
-        fps, total = self.info["fps"], self.info["total"]
-        # 智能抽帧已停用（注释保留）：
-        # if step == 0:
-        #     self.est_label.configure(
-        #         text="将扫描全部帧，只保留每个稳定状态最清晰的一帧（数量随内容变化）",
-        #         fg=GREEN)
-        #     return
-        if fps <= 0:
-            self.est_label.configure(text="无法读取视频帧率，将按逐帧抽取", fg=theme.YELLOW)
-            return
-        est = (total + step - 1) // step if total > 0 else 0
-        real = fps / step
-        if step > 1:
-            txt = (f"预计抽取约 {est} 帧（约 {real:.2f} 帧/秒）——抽帧会跳帧，跨帧串物品和漏标检查会变差，"
-                   "建议选「全部帧」")
-            self.est_label.configure(text=txt, fg=theme.YELLOW)
-            return
-        txt = f"将抽取全部 {total} 帧（{real:.2f} 帧/秒，全帧不跳帧）"
-        self.est_label.configure(text=txt, fg=theme.YELLOW if est > 1000 else theme.GREEN)
+                detail = f"有效标注 {total} 张（建议至少 {MIN_LABELED_FRAMES} 张）"
+                detail += f"，{short} 类不足 {MIN_CLASS_FRAMES} 张。" if short else "，各类样本量达标。"
+        self.density = mode
+        for name, btn in self.buttons.items():
+            btn.configure(style="ModeOn.TButton" if name == mode else "Mode.TButton")
+        self.estimate.configure(text=text)
+        self.hint.configure(text=f"每 {preset.gap} 张至少选 1 张关键帧，保留视频首尾和变化帧。\n{detail}")
 
     def _ok(self):
-        p = self._params()
-        if p is None:
-            messagebox.showwarning("频率无效", "请输入大于 0 的数字。", parent=self)
-            return
-        step, desc = p
-        self.result = {"step": step, "desc": desc, "dest": str(self.dest),
-                       "fps": float(self.info.get("fps", 0) or 0)}
-        self.destroy()
-
-    def _cancel(self):
-        self.result = None
+        if self.info:
+            self.result = {"density": self.density, "desc": self.desc, "dest": str(self.dest),
+                           "fps": self.info["fps"]}
+        else:
+            self.result = self.density
         self.destroy()

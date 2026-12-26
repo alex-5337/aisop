@@ -1,8 +1,56 @@
 """YOLO 标注文件、类别表与 data.yaml 读写。"""
 
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 from .scanner import label_path
+from ..keyframes import MIN_CLASS_FRAMES
+
+_BOX_TOLERANCE = 0.000001
+_LABEL_CACHE_LIMIT = 32768
+
+
+@lru_cache(maxsize=_LABEL_CACHE_LIMIT)
+def _frame_classes(path, size, updated, class_count):
+    """用标签文件签名失效缓存。同图多个实例只占一份该类样本。"""
+    try:
+        boxes = read_label_file(path)
+    except (OSError, ValueError, OverflowError):
+        return ()
+    eps = _BOX_TOLERANCE
+    return tuple(sorted({
+        cls for cls, x, y, w, h in boxes
+        if 0 <= cls < class_count and w > 0 and h > 0
+        and x >= -eps and y >= -eps and x + w <= 1 + eps and y + h <= 1 + eps
+    }))
+
+
+def frame_labels(root, images, class_count=None):
+    """仅统计当前项目可用的标注类别，不对无标注图片臆测类别。"""
+    count = len(read_classes(root)) if class_count is None else class_count
+    if not count:
+        return {}
+    result = {}
+    for p in images:
+        lp = label_path(p)
+        try:
+            st = lp.stat()
+        except OSError:
+            continue
+        classes = _frame_classes(lp, st.st_size, st.st_mtime_ns, count)
+        if classes:
+            result[Path(p)] = classes
+    return result
+
+
+def sample_coverage(root, images, classes):
+    """有效图数和样本不足的类别，每类按图片去重，包含尚无标注的类别。"""
+    labels = frame_labels(root, images, len(classes))
+    counts = Counter(cls for ids in labels.values() for cls in ids)
+    short = [(name, counts[i]) for i, name in enumerate(classes) if counts[i] < MIN_CLASS_FRAMES]
+    return len(labels), short
+
 
 def labeled(img):
     """该图片是否已有非空标注文件。"""

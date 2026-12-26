@@ -7,6 +7,7 @@ import threading
 import tkinter as tk
 from ltcore.config import IMG_EXTS, IMG_PATTERNS
 from ltcore.media import copy_photos_with_policy, img_display_name, label_path, read_classes, read_label_file, root_of, scan_flat_images, scan_project_images, win_short_path, write_classes
+from ltcore.media import sample_fps, sample_video_frames
 from ltcore.paths import is_project_dir
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -16,6 +17,10 @@ from ..dialogs import DirPickerDialog, ProjectDialog, VersionDialog, VideoFrameD
 from ..runtime import preferred_start_dir
 from ..theme import FONT_B, FONT_H, FONT_S
 from ..widgets import DarkCheck
+
+
+VIDEO_JPEG_QUALITY = 92
+VIDEO_PROGRESS_INTERVAL = 15
 
 
 class DatasetMixin:
@@ -428,7 +433,7 @@ class DatasetMixin:
             self.log("已有抽帧任务在进行")
             return
         px = self._px
-        step, desc, dest = params["step"], params["desc"], Path(params["dest"])
+        density, desc, dest = params["density"], params["desc"], Path(params["dest"])
         dlg = tk.Toplevel(self.root)
         dlg.title("正在抽取视频帧")
         dlg.configure(bg=theme.PANEL)
@@ -462,18 +467,6 @@ class DatasetMixin:
             proj_str = self._vext["project"]
             saved = 0
             err = ""
-            desc_out = desc
-            # 智能抽帧已停用（注释保留，后续如需恢复取消注释并恢复对话框选项）：
-            # 实测智能抽帧会丢信息、效果不如全量/等间隔抽帧，统一改为按间隔或逐帧抽取。
-            # if step <= 0:
-            #     try:
-            #         saved, nstates = smart_extract_frames(
-            #             video, dest, thr=self.llm_cfg.get("keyframe_thr"), cancel=cancel,
-            #             on_progress=lambda f, s: self.q.put(("vext", (int(f * 100), 100, s))))
-            #         desc_out = f"智能抽帧·覆盖 {nstates} 个稳定状态"
-            #     except Exception as e:
-            #         err = str(e)
-            # else:
             cap = cv2.VideoCapture(win_short_path(video))
             if not cap.isOpened():
                 self.q.put(("vext_done", (0, str(dest), "无法打开视频文件", False, desc, 0)))
@@ -483,48 +476,44 @@ class DatasetMixin:
                 vid_fps = float(cap.get(cv2.CAP_PROP_FPS) or params.get("fps") or 0)
             except Exception:
                 vid_fps = 0.0
-            idx = 0
-            step_n = max(1, int(step))
-            try:
-                Path(dest).mkdir(parents=True, exist_ok=True)
+
+            def source_frames():
+                idx = 0
                 while not cancel.is_set():
                     ok, frame = cap.read()
                     if not ok:
                         break
-                    if idx % step_n == 0:
-                        ok_enc, buf = cv2.imencode(
-                            ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
-                        if ok_enc:
-                            saved += 1
-                            (Path(dest) / f"{saved:05d}.jpg").write_bytes(buf.tobytes())
+                    yield frame
                     idx += 1
-                    if idx % 15 == 0:
+                    if idx % VIDEO_PROGRESS_INTERVAL == 0:
                         self.q.put(("vext", (idx, total, saved)))
+
+            try:
+                dest.mkdir(parents=True, exist_ok=True)
+                for frame in sample_video_frames(source_frames(), vid_fps, density, total, cancel):
+                    ok_enc, buf = cv2.imencode(
+                        ".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), VIDEO_JPEG_QUALITY])
+                    if not ok_enc:
+                        raise OSError("视频帧编码失败")
+                    (dest / f"{saved + 1:05d}.jpg").write_bytes(buf.tobytes())
+                    saved += 1
             except Exception as e:
                 err = str(e)
             finally:
                 cap.release()
-            # 登记抽帧方式：统一登记为等间隔/逐帧（"uniform"）
-            if proj_str and saved and not err:
-                try:
-                    self.project_store.video_meta_set(
-                        Path(proj_str).name, Path(dest).name, "uniform", saved)
-                    if vid_fps > 0:
-                        # 记录帧率：AI 盘点时按“约每 1 秒 1 个锚点帧”选帧，其余帧本地跟踪补齐
-                        self.project_store.set_app_state(
-                            f"video_fps_{Path(dest).name}", f"{vid_fps:.3f}")
-                except Exception:
-                    pass
-            # 导入后按画面变化自动选关键帧（独立图片全保留，可再手动★微调）
             nkeys = 0
             if saved and not err and proj_str:
                 try:
-                    frames = sorted(Path(dest).glob("*.jpg"))
+                    self.project_store.video_meta_set(Path(proj_str).name, dest.name, density, saved)
+                    rate = sample_fps(vid_fps, density, total)
+                    if rate:
+                        self.project_store.set_app_state(f"video_fps_{dest.name}", f"{rate:.3f}")
+                    frames = sorted(dest.glob("*.jpg"))
                     nkeys = len(self.projects.keyframes_for_project(
                         Path(proj_str), frames, thr=self.llm_cfg.get("keyframe_thr")))
-                except Exception:
-                    nkeys = 0
-            self.q.put(("vext_done", (saved, str(dest), err, cancel.is_set(), desc_out, nkeys)))
+                except Exception as e:
+                    err = f"已保存 {saved} 张，登记视频或计算关键帧失败，{e}"
+            self.q.put(("vext_done", (saved, str(dest), err, cancel.is_set(), desc, nkeys)))
 
         threading.Thread(target=worker, daemon=True).start()
 

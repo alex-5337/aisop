@@ -309,7 +309,7 @@ class LayoutMixin:
             "播放图片列表；选中物料时同步高亮其轨迹框（再点停止）")
         self.img_play_btn.pack(side="right", padx=(0, px(6)))
         self._icon_btn(lrow, "自动", self.auto_keyframes,
-                       "自动选择关键帧（按画面变化挑稳定清晰帧；独立图片全保留）"
+                       "选择关键帧密度（标准、密集、稀疏），预览后应用"
                        ).pack(side="right", padx=(0, px(4)))
         self._icon_btn(lrow, "★", self.toggle_selected_keyframe,
                        "标记/取消选中图片的关键帧（也可直接点行首 ★）"

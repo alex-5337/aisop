@@ -16,6 +16,12 @@ class _FakeStore:
     def __init__(self):
         self.ov = {}
 
+    def video_modes(self, _pid):
+        return {}
+
+    def replace_keyframe_modes(self, _pid, _counts, _density):
+        self.ov.clear()
+
     def keyframe_overrides(self, _pid):
         return dict(self.ov)
 
@@ -357,6 +363,7 @@ class TestSubsetTrainYaml(unittest.TestCase):
                 start_train = V.VerifyTrainMixin.start_train
 
             f = Fake()
+            f.root = None
             f.projects = Projects(imgs)
             f._label_boxes = lambda p: [[0, .5, .5, .3, .3]] if p in (imgs[0], imgs[2]) else []
             captured = {}
@@ -368,7 +375,8 @@ class TestSubsetTrainYaml(unittest.TestCase):
                 captured["cmd"] = cmd
                 return Proc()
 
-            with mock.patch.object(V.subprocess, "Popen", side_effect=fake_popen), \
+            with mock.patch.object(V.messagebox, "askokcancel", return_value=True), \
+                 mock.patch.object(V.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(V.threading, "Thread", side_effect=lambda **_k: type(
                      "T", (), {"start": lambda self: None})()):
                 f.start_train()
@@ -382,7 +390,8 @@ class TestSubsetTrainYaml(unittest.TestCase):
             f.projects = None
             f.train_proc = None
             captured.clear()
-            with mock.patch.object(V.subprocess, "Popen", side_effect=fake_popen), \
+            with mock.patch.object(V.messagebox, "askokcancel", return_value=True), \
+                 mock.patch.object(V.subprocess, "Popen", side_effect=fake_popen), \
                  mock.patch.object(V.threading, "Thread", side_effect=lambda **_k: type(
                      "T", (), {"start": lambda self: None})()):
                 f.start_train()

@@ -1,10 +1,53 @@
 """视频探测与智能抽帧。"""
 
 import ctypes
+import math
 import os
+from fractions import Fraction
 
 from pathlib import Path
+from ..keyframes import FRAME_PRESETS
 from ..paths import unique_dir
+
+
+def _sample_stride(fps, density, total):
+    """短片提高采样频率，未知片长或帧率时保留原帧，避免导入阶段损失候选。"""
+    preset = FRAME_PRESETS[density]
+    if not preset.fps or not math.isfinite(fps) or fps <= preset.fps or total <= preset.candidates:
+        return Fraction(1)
+    return min(Fraction(str(fps)) / preset.fps, Fraction(total - 1, preset.candidates - 1))
+
+
+def sample_fps(fps, density, total):
+    if not math.isfinite(fps) or fps <= 0:
+        return 0.0
+    return float(fps / _sample_stride(fps, density, total))
+
+
+def sample_count(total, fps, density):
+    """与实际取帧共用时间基准，末帧未命中时额外保留。"""
+    if total <= 0:
+        return 0
+    return math.ceil((total - 1) / _sample_stride(fps, density, total)) + 1
+
+
+def sample_video_frames(frames, fps, density, total, cancel=None):
+    """按绝对时间取样，避免 29.97 等非整倍帧率逐步累积误差。"""
+    stride = _sample_stride(fps, density, total)
+    next_index = count = 0
+    tail = None
+    for i, frame in enumerate(frames):
+        if cancel is not None and cancel.is_set():
+            return
+        if i == next_index:
+            yield frame
+            count += 1
+            next_index = count * stride.numerator // stride.denominator
+            tail = None
+        else:
+            tail = frame
+    if tail is not None and not (cancel is not None and cancel.is_set()):
+        yield tail
 
 def win_short_path(p):
     """Windows 下取 8.3 短路径，规避 OpenCV VideoCapture 对中文路径支持不佳的问题。"""

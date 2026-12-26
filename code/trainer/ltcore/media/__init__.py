@@ -9,6 +9,8 @@ from .scanner import (
     root_of,
 )
 from .labels import (
+    frame_labels,
+    sample_coverage,
     labeled,
     label_text,
     read_label_file,
@@ -25,7 +27,11 @@ from .importer import (
     ImportResult,
     copy_photos_with_policy,
 )
+from ..keyframes import DEFAULT_DENSITY, FRAME_PRESETS, MIN_CLASS_FRAMES, MIN_LABELED_FRAMES
 from .video import (
+    sample_count,
+    sample_fps,
+    sample_video_frames,
     win_short_path,
     probe_video,
     smart_extract_frames,
@@ -53,6 +59,8 @@ __all__ = [
     "img_display_name",
     "label_path",
     "root_of",
+    "frame_labels",
+    "sample_coverage",
     "labeled",
     "label_text",
     "read_label_file",
@@ -66,6 +74,13 @@ __all__ = [
     "rewrite_data_yaml_path",
     "ImportResult",
     "copy_photos_with_policy",
+    "DEFAULT_DENSITY",
+    "FRAME_PRESETS",
+    "MIN_CLASS_FRAMES",
+    "MIN_LABELED_FRAMES",
+    "sample_count",
+    "sample_fps",
+    "sample_video_frames",
     "win_short_path",
     "probe_video",
     "smart_extract_frames",
