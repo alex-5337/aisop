@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 文档版本 | v2.12 |
+| 文档版本 | v2.13 |
 | 日期 | 2026-12-26 |
 | 状态 | 现行实施基线 |
 | 适用代码 | `d:\diy\aisop\code\trainer`（`label_trainer.py` + `trainer_ui/` + `ltcore/` + `train_backend.py`） |
@@ -135,7 +135,7 @@
 ```
 界面层  trainer_ui/
         ├─ 基础      theme.py / runtime.py / paths.py / widgets.py / dialogs.py / version_dialog.py
-        ├─ Mixin     layout/library/reference/material_crud/material_tree/material_io/dataset/
+        ├─ Mixin     layout/library/library_keyframe/reference/material_crud/material_tree/material_io/dataset/
         │            ai_batch/ai_manifest/ai_review/ai_settings/editor/canvas/verify_train
         └─ 组合根    app.py
 核心层  ltcore/
@@ -263,3 +263,4 @@
 | v2.10 | 2026-12-26 | 界面四个旧版 v1 提示词页签替换为 v2 实际生效的四类（找框/漏框补查/轨迹定名/同品类合并），schema v26 新增 `v2_*_prompt` 列并接入 pipeline/trackname/kindgroups 覆盖与缓存签名；旧 v1 提示词字段保存时原样保留 |
 | v2.11 | 2026-12-26 | 通用化 v2 内置提示词的目标定义：不再一律排除人员/人体部位/手/衣物/家具（按项目目标判断是否标注），找框/补漏/定名/合并/复核/视频盘点统一改为不限定行业的独立实体对象描述 |
 | v2.12 | 2026-12-26 | 四类 v2 提示词正文改为直接存放数据库：首次加载/空值时把内置默认写入 `v2_*_prompt` 列，界面保存始终写入当前文本（包括与默认相同的文本），运行时优先读取数据库值；重新检查确认人员/手/衣物/家具不再一刀切排除，提示词覆盖贯穿缓存签名 |
+| v2.13 | 2026-12-26 | 将图片列表的关键帧选择和标记移入 LibraryKeyframeMixin，保留 LibraryMixin 入口及原有选帧行为。 |
