@@ -80,6 +80,10 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             store.save(cfg["base_url"], cfg["model"], "k", DEFAULT_AI_PROMPT, 8, 0, True,
                        UNLIMITED)
             self.assertEqual(store.load()["occlusion_mode"], "frame")  # 未传保留原值
+            self.assertEqual(store.set_occlusion_mode("keep"), "keep")
+            self.assertEqual(store.load()["occlusion_mode"], "keep")
+            self.assertEqual(store.set_occlusion_mode("bogus"), "object")
+            self.assertEqual(store.load()["occlusion_mode"], "object")
             db.close()
 
     def test_version_snapshot_keeps_material_meta(self):

@@ -122,6 +122,15 @@ class LlmConfigStore:
         self.db.execute("UPDATE llm_config SET auto_add=? WHERE id=1",
                         (1 if enabled else 0,))
 
+    def set_occlusion_mode(self, mode):
+        """只更新批量遮挡处理模式（object/frame/keep）；非法值回落默认 object。"""
+        self.load()  # 确保配置行存在
+        val = str(mode or "object").strip()
+        if val not in ("object", "frame", "keep"):
+            val = "object"
+        self.db.execute("UPDATE llm_config SET occlusion_mode=? WHERE id=1", (val,))
+        return val
+
     def set_track_cfg(self, track_cfg):
         """只更新高级参数（跨帧/跟踪/归并阈值），不影响接口、提示词等其它配置；返回规范化后的值。"""
         self.load()  # 确保配置行存在

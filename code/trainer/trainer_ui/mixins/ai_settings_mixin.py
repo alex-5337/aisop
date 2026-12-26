@@ -1,4 +1,4 @@
-"""AI 接口设置：大模型接口/提示词配置弹窗与高级参数（跟踪/归并阈值）弹窗。"""
+"""AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/跟踪/归并阈值）弹窗。"""
 
 import tkinter as tk
 from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
@@ -11,7 +11,7 @@ from ..theme import FONT_H, FONT_S
 
 
 class AiSettingsMixin:
-    """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（跟踪/归并阈值）弹窗。"""
+    """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/跟踪/归并阈值）弹窗。"""
 
     def open_ai_settings(self):
         px = self._px
@@ -56,25 +56,15 @@ class AiSettingsMixin:
                    font=FONT_S, buttonbackground=theme.FIELD).pack(side="left", padx=(px(8), 0))
         tk.Label(wrow, text=f"（1~{MAX_WORKERS}，越大越快，受接口限流约束）", bg=theme.PANEL, fg=theme.DIM,
                  font=FONT_S).pack(side="left", padx=(px(8), 0))
-        orow = tk.Frame(win, bg=theme.PANEL)
-        orow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
-        tk.Label(orow, text="批量遮挡处理", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        occl_labels = list(OCCLUSION_MODES)
-        cur_occl = next((lbl for lbl, val in OCCLUSION_MODES.items()
-                         if val == cfg.get("occlusion_mode", "object")), occl_labels[0])
-        occlusion_var = tk.StringVar(value=cur_occl)
-        cb_occl = ttk.Combobox(orow, textvariable=occlusion_var, values=occl_labels,
-                               width=16, state="readonly", font=FONT_S)
-        cb_occl.pack(side="left", padx=(px(8), 0))
-        tk.Label(win, text="固定机位有足够参照时识别明显遮挡：跳过被挡物体=只删被挡框；"
-                           "跳过整帧=整帧不写；全部保留=不做遮挡过滤",
-                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(520),
-                 justify="left").pack(anchor="w", padx=px(16), pady=(px(2), 0))
-        # 全帧直接交给 AI 找框/命名，不再抽关键帧
         arow = tk.Frame(win, bg=theme.PANEL)
         arow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
         tk.Label(arow, text="AI 看图", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        tk.Label(arow, text="全部帧直接交给 AI（不抽关键帧、不做本地补框）",
+        try:
+            nkeys = len(self._project_keyframes()) if getattr(self, "images", None) else 0
+        except Exception:
+            nkeys = 0
+        ntot = len(getattr(self, "images", None) or [])
+        tk.Label(arow, text=f"只看关键帧（当前 {nkeys}/{ntot} 张；其余非关键帧本地跟踪补框）",
                  bg=theme.PANEL, fg=theme.GREEN, font=FONT_S).pack(side="left", padx=(px(8), 0))
         pid = None
         try:
@@ -99,7 +89,7 @@ class AiSettingsMixin:
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(anchor="w", padx=px(16),
                                                                  pady=(px(2), 0))
         tk.Label(win, text="说明：本地跟踪用 ViT 跟踪模型（有 NVIDIA GPU 时自动走 CUDA 加速）；"
-                           "跨帧串轨迹用外观模型 + 运动预测；阈值可在「高级参数…」里单独打开窗口调整。",
+                           "跨帧串轨迹用外观模型 + 运动预测；批量遮挡处理与各项阈值可在「高级参数…」里调整。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(520), justify="left").pack(
             anchor="w", padx=px(16), pady=(px(2), 0))
         # 高级参数单独弹窗编辑（不撑高本对话框）
@@ -107,7 +97,7 @@ class AiSettingsMixin:
         adv_row.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
         self._btn(adv_row, "高级参数…", lambda: self._open_track_advanced(win),
                   style="Small.TButton").pack(side="left")
-        tk.Label(adv_row, text="跨帧续接 / 外观匹配 / 本地跟踪 / 名称归并阈值（改后下次盘点按新参数重建轨迹）",
+        tk.Label(adv_row, text="批量遮挡处理 / 跨帧续接 / 外观匹配 / 本地跟踪 / 名称归并阈值",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(8), 0))
         prow = tk.Frame(win, bg=theme.PANEL)
         prow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
@@ -215,8 +205,7 @@ class AiSettingsMixin:
                     inventory_prompt=prompt_texts["inventory_prompt"].get("1.0", "end"),
                     consolidate_prompt=prompt_texts["consolidate_prompt"].get("1.0", "end"),
                     anchor_sec=anchor_sec,
-                    locate_prompt=prompt_texts["locate_prompt"].get("1.0", "end"),
-                    occlusion_mode=OCCLUSION_MODES.get(occlusion_var.get(), "object"))
+                    locate_prompt=prompt_texts["locate_prompt"].get("1.0", "end"))
             except Exception as e:
                 messagebox.showerror("保存失败", f"配置写入数据库失败：{e}", parent=win)
                 return
@@ -233,8 +222,8 @@ class AiSettingsMixin:
             self.llm_cfg = self.llm_store.load()
             self.ai_workers = int(self.llm_cfg.get("workers", DEFAULT_WORKERS))
             self.ai_model_label.configure(text=f"模型: {self.llm_cfg['model']}")
-            if hasattr(self, "ai_anchor_label"):
-                self.ai_anchor_label.configure(text="AI 看图：全部帧直接交给 AI\n（不抽关键帧）")
+            if hasattr(self, "_refresh_keyframe_label"):
+                self._refresh_keyframe_label()
             self._refresh_list()
             self.log(f"AI 接口配置已保存（Key 加密写入 SQLite，提示词/并发数={self.ai_workers} 已更新）")
             win.destroy()
@@ -268,10 +257,10 @@ class AiSettingsMixin:
         win.focus_set()
 
     def _open_track_advanced(self, parent=None):
-        """高级参数独立窗口：跨帧串轨迹 / 本地跟踪 / 名称归并阈值（单独保存，不撑高主设置框）。"""
+        """高级参数独立窗口：批量遮挡 / 跨帧 / 本地跟踪 / 名称归并阈值（单独保存，不撑高主设置框）。"""
         px = self._px
         win = tk.Toplevel(parent or self.root)
-        win.title("高级参数（跨帧 / 跟踪 / 归并）")
+        win.title("高级参数（遮挡 / 跨帧 / 跟踪 / 归并）")
         win.configure(bg=theme.PANEL)
         win.transient(parent or self.root)
         win.resizable(False, False)
@@ -280,7 +269,32 @@ class AiSettingsMixin:
         tk.Label(win, text="默认值适配多数场景；改动保存后，下次盘点按新参数重建轨迹（定位/精看缓存仍会复用）。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(560), justify="left").pack(
             anchor="w", padx=px(16))
-        tcfg = normalize_track_cfg((self.llm_cfg or {}).get("track_cfg"))
+        # 批量遮挡处理：与全局风格一致的分段模式按钮（不使用浅色系统 Combobox）
+        occl_labels = list(OCCLUSION_MODES)
+        cfg_now = self.llm_cfg or {}
+        cur_occl = next((lbl for lbl, val in OCCLUSION_MODES.items()
+                         if val == cfg_now.get("occlusion_mode", "object")), occl_labels[0])
+        occl_var = tk.StringVar(value=cur_occl)
+        orow = tk.Frame(win, bg=theme.PANEL)
+        orow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
+        tk.Label(orow, text="批量遮挡处理", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
+        occl_btns = {}
+
+        def _pick_occl(lbl):
+            occl_var.set(lbl)
+            for k_, b_ in occl_btns.items():
+                b_.configure(style="ModeOn.TButton" if k_ == lbl else "Mode.TButton")
+
+        for lbl in occl_labels:
+            b = self._btn(orow, lbl, lambda l=lbl: _pick_occl(l),
+                          style="ModeOn.TButton" if lbl == cur_occl else "Mode.TButton")
+            b.pack(side="left", padx=(px(10) if not occl_btns else px(4), 0))
+            occl_btns[lbl] = b
+        tk.Label(win, text="固定机位有足够参照时识别明显遮挡：跳过被挡物体=只删被挡框；"
+                           "跳过整帧=整帧不写；全部保留=不做遮挡过滤",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(560), justify="left").pack(
+            anchor="w", padx=px(16), pady=(px(2), 0))
+        tcfg = normalize_track_cfg(cfg_now.get("track_cfg"))
         adv_defs = [
             ("track_gap_sec", "跨帧续接（0=不限）", "同一轨迹最多断多少秒仍可续上；填 0 = 一直留在内存里，随时可被外观模型认回"),
             ("reid_weight", "外观权重 0~1", "配对打分中外观相似度占比，其余给位置/运动预测"),
@@ -332,6 +346,9 @@ class AiSettingsMixin:
         def _reset_defaults():
             for k_, (v_, _l, _t) in tcfg_vars.items():
                 v_.set(f"{float(TRACK_TUNING_DEFAULTS[k_]):g}")
+            default_lbl = next((lbl for lbl, val in OCCLUSION_MODES.items()
+                                if val == "object"), occl_labels[0])
+            _pick_occl(default_lbl)
             status.configure(text="已填回默认值，点「保存」生效。", fg=theme.DIM)
 
         def _save():
@@ -352,11 +369,13 @@ class AiSettingsMixin:
                 new_cfg[k_] = val
             try:
                 self.llm_store.set_track_cfg(new_cfg)
+                self.llm_store.set_occlusion_mode(
+                    OCCLUSION_MODES.get(occl_var.get(), "object"))
             except Exception as e:
                 messagebox.showerror("保存失败", f"高级参数写入数据库失败：{e}", parent=win)
                 return
             self.llm_cfg = self.llm_store.load()
-            self.log("高级参数已保存（跨帧/跟踪/归并阈值已更新，下次盘点按新参数重建轨迹）")
+            self.log("高级参数已保存（遮挡处理/跨帧/跟踪/归并阈值已更新，下次盘点按新参数重建轨迹）")
             _close()
 
         row = tk.Frame(win, bg=theme.PANEL)
