@@ -160,6 +160,25 @@ class TestCameraRecorder(unittest.TestCase):
                              cv2.VideoWriter_fourcc(*"MJPG"))
             rec.close()
 
+    def test_list_camera_devices_names_and_prefers_usb(self):
+        names = ["HD Webcam", "GESOBYTE C950Ultra", "IR Camera"]
+        with mock.patch.object(cam, "_dshow_camera_names", return_value=names):
+            devices = cam.list_camera_devices()
+        self.assertEqual([(d["index"], d["name"], d["kind"]) for d in devices], [
+            (0, "HD Webcam", "内置"),
+            (1, "GESOBYTE C950Ultra", "外接 USB"),
+            (2, "IR Camera", "红外"),
+        ])
+        self.assertEqual(devices[1]["label"], "GESOBYTE C950Ultra（外接 USB）")
+        self.assertEqual(cam.preferred_camera_order(devices), [1, 0, 2])
+
+    def test_list_camera_devices_fallback_probe_indices(self):
+        with mock.patch.object(cam, "_dshow_camera_names", return_value=[]), \
+                mock.patch.object(cam, "_probe_camera_indices", return_value=[0, 2]):
+            devices = cam.list_camera_devices()
+        self.assertEqual([(d["index"], d["name"]) for d in devices],
+                         [(0, "摄像头 1"), (2, "摄像头 3")])
+
     def test_scan_cameras_lists_available_indices(self):
         def fake_open(self, camera_index=0, **_kw):
             if camera_index != 1:

@@ -45,6 +45,9 @@ from .camera import (
     CAPTURE_PROPS,
     FOURCC_CHOICES,
     CameraRecorder,
+    camera_label,
+    list_camera_devices,
+    preferred_camera_order,
     scan_cameras,
 )
 from .materials import (
@@ -102,6 +105,9 @@ __all__ = [
     "CAPTURE_PROPS",
     "FOURCC_CHOICES",
     "CameraRecorder",
+    "camera_label",
+    "list_camera_devices",
+    "preferred_camera_order",
     "scan_cameras",
     "MATERIAL_HEADERS",
     "MATERIAL_TEMPLATE_NAME",

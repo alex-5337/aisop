@@ -295,6 +295,73 @@ class CameraRecorder:
         self._pending = None
 
 
+def _dshow_camera_names():
+    try:
+        from pygrabber.dshow_graph import FilterGraph
+        return [str(x) for x in FilterGraph().get_input_devices()]
+    except Exception:
+        return []
+
+
+def _device_kind(name):
+    low = str(name or "").lower()
+    if any(k in low for k in ("ir camera", "infrared", "ir webcam", "红外")):
+        return "红外"
+    if any(k in low for k in ("hd webcam", "integrated", "built-in", "internal",
+                              "内置", "笔记本", "facetime")):
+        return "内置"
+    return "外接 USB"
+
+
+def camera_label(device):
+    return f"{device['name']}（{device['kind']}）"
+
+
+def _probe_camera_indices(max_index=6):
+    try:
+        import cv2
+    except Exception:
+        return []
+    found = []
+    for i in range(max(1, int(max_index))):
+        for code in _backend_values("auto"):
+            cap = cv2.VideoCapture(i, code) if code else cv2.VideoCapture(i)
+            try:
+                if cap.isOpened():
+                    found.append(i)
+                    break
+            finally:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+    return found
+
+
+def list_camera_devices(max_index=6):
+    """枚举摄像头设备：Windows 取 DirectShow 设备名（顺序与 OpenCV DSHOW 一致），
+    失败时退回探测可用序号。返回 [{index,name,kind,label}]。"""
+    names = _dshow_camera_names()
+    devices = []
+    if names:
+        for i, name in enumerate(names):
+            kind = _device_kind(name)
+            devices.append({"index": i, "name": name, "kind": kind})
+    else:
+        for i in _probe_camera_indices(max_index=max_index):
+            devices.append({"index": i, "name": f"摄像头 {i + 1}", "kind": "外接 USB"})
+    for d in devices:
+        d["label"] = camera_label(d)
+    return devices
+
+
+def preferred_camera_order(devices):
+    """默认优先外接 USB，其次内置，最后红外；保持同优先级按序号。"""
+    order = {"外接 USB": 0, "内置": 1, "未知": 2, "红外": 3}
+    return [d["index"] for d in sorted(devices, key=lambda d: (
+        order.get(d.get("kind"), 2), d.get("index", 0)))]
+
+
 def scan_cameras(max_index=6, backend="auto"):
     """探测 0..max_index-1 可用摄像头，返回设备列表（序号/实际宽高/帧率）。"""
     found = []
