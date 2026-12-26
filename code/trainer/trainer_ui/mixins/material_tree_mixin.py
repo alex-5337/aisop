@@ -42,7 +42,10 @@ class MaterialTreeMixin:
                 prefix.append(seg)
                 iid = "kind:" + "/".join(prefix)
                 if iid not in node_ids:
-                    level = KIND_LEVEL_NAMES[depth] if depth < len(KIND_LEVEL_NAMES) else ""
+                    if len(parts) == 1:
+                        level = "品类"
+                    else:
+                        level = KIND_LEVEL_NAMES[depth] if depth < len(KIND_LEVEL_NAMES) else ""
                     text = f"{seg}（0）"
                     if level:
                         text = f"{level}：{seg}（0）"
