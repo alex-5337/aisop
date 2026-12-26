@@ -8,6 +8,8 @@ from pathlib import Path
 from tkinter import ttk
 from types import SimpleNamespace
 
+from ltcore.llm_v2 import OCCLUSION_MODES
+
 from .. import theme
 from ..runtime import now_hms
 from ..theme import FONT_B, FONT_S, FONT_TITLE
@@ -559,6 +561,13 @@ class LayoutMixin:
             right, text="开：可新增类别（自动盘点）\n关：只用现有物料清单",
             bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(240), justify="left")
         self.ai_auto_add_hint.pack(anchor="w", padx=px(12), pady=(0, px(2)))
+        row = tk.Frame(right, bg=theme.PANEL)
+        row.pack(fill="x", padx=px(12), pady=px(2))
+        tk.Label(row, text="批量遮挡处理", bg=theme.PANEL, fg=theme.TEXT, font=FONT_S).pack(side="left")
+        self.ai_occlusion_combo = ttk.Combobox(
+            row, values=tuple(OCCLUSION_MODES), width=13, state="readonly", font=FONT_S)
+        self.ai_occlusion_combo.set("跳过被挡物体")
+        self.ai_occlusion_combo.pack(side="right")
         row = tk.Frame(right, bg=theme.PANEL)
         row.pack(fill="x", padx=px(12), pady=px(2))
         self.ai_manifest_label = tk.Label(row, text="基准: 未建立", bg=theme.PANEL, fg=theme.DIM,

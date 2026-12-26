@@ -47,6 +47,7 @@ from ._shared import (
     _NeverCancel,
 )
 from .detect import _dedupe_same_kind_obs
+from .occlusion import filter_occlusions
 from .confirm import (
     archive_frame_crops,
     build_obs,
@@ -161,7 +162,6 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     obs, dropped_dups = _dedupe_same_kind_obs(obs)
     obs_by_id = {o["id"]: o for o in obs}
     valid_obs = [o for o in obs if o.get("kind")]
-    invalid_obs = [o for o in obs if not o.get("kind")]
 
     _load_obs_hashes(valid_obs, project_root, img_cache, w, cancel, on_log, progress)
     if cancel.is_set():
@@ -187,6 +187,21 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             o = obs_by_id.get(oid)
             if o is not None:
                 o["inst_id"] = ii
+
+    # 先固定物理实例编号再过滤，避免跳过少量框导致其他物体的命名缓存大面积失效。
+    detected_boxes = len(obs)
+    obs, occluded = filter_occlusions(
+        obs, cfg.get("occlusion_mode"), img_cache, cancel, [(p, rel[p]) for p in images])
+    skipped_boxes = detected_boxes - len(obs)
+    occluded_boxes = sum(map(len, occluded.values()))
+    if occluded:
+        obs_by_id = {o["id"]: o for o in obs}
+        valid_obs = [o for o in obs if o.get("kind")]
+        obs_instances = [[i for i in group if i in obs_by_id] for group in obs_instances]
+        obs_instances = [group for group in obs_instances if len(group) >= 2]
+        if on_log:
+            on_log("遮挡筛选：%d 帧发现 %d 处疑似遮挡，跳过 %d 个框"
+                   % (len(occluded), occluded_boxes, skipped_boxes))
 
     # ---------------- 阶段二：轨迹多视图命名 ----------------
     buckets = defaultdict(list)
@@ -455,6 +470,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             except Exception:
                 pass
 
+    skipped_frames = [frame for frame in frames if frame in occluded and not frames[frame]]
     stats = {
         "frames": len(images),
         "detect_calls": detect_calls,
@@ -472,7 +488,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "kind_groups": len(buckets),
         "candidates": len(units),
         "track_splits": track_splits,
-        "boxes": len(obs),
+        "boxes": detected_boxes,
+        "occluded_boxes": occluded_boxes,
+        "skipped_boxes": skipped_boxes,
+        "skipped_frames": len(skipped_frames),
         "assigned_boxes": assigned_boxes,
         "kinds_new": len(final_kinds_new),
         "global_merge_groups": kg_stats.get("groups", 0) if auto_add else 0,
@@ -507,6 +526,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "dictionary": dict_defs,
         "refs": refs,
         "frames": frames,
+        "occluded": occluded,
+        "skipped_frames": skipped_frames,
         "tracks": tracks_out,
         "review": review,
         "stats": stats,

@@ -5,7 +5,7 @@ import threading
 import time
 from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX
 from ltcore.llm import annotate_batch, detect_boxes, manifest_frame_boxes
-from ltcore.llm_v2 import annotate_v2
+from ltcore.llm_v2 import OCCLUSION_MODES, annotate_v2
 from ltcore.media import img_display_name, write_label_file
 from tkinter import messagebox
 
@@ -25,6 +25,8 @@ class AiBatchMixin:
             self.ai_batch_btn.configure(text="批量未标注", state="normal")
         if hasattr(self, "ai_auto_add_chk"):
             self.ai_auto_add_chk.configure(state="disabled" if self._ai_busy else "normal")
+        if hasattr(self, "ai_occlusion_combo"):
+            self.ai_occlusion_combo.configure(state="disabled" if self._ai_busy else "readonly")
 
     def _ai_boxes_for(self, img_path, manifest=None):
         """单图检测（核心逻辑在 ltcore.llm.detect_boxes）。"""
@@ -301,11 +303,14 @@ class AiBatchMixin:
             mode_desc = "新流程：全部帧找框（含品类与属性）→ 轨迹命名 → 同品类合并生成规范类别"
         else:
             mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 类）归入，不新增类别"
+        choice = self.ai_occlusion_combo.get()
+        batch_cfg = dict(self.llm_cfg, occlusion_mode=OCCLUSION_MODES[choice])
         if not messagebox.askyesno(
                 "批量 AI 标注（新流程）",
                 f"将对 {len(targets)} 张未标注图片用新流程自动标注"
                 f"（{self.llm_cfg['model']}，{self.ai_workers} 并发）。\n{mode_desc}。\n"
-                "新流程会把全部图片送大模型找框与定名（不再抽关键帧），但只写入上述未标注图片；"
+                f"批量遮挡处理选为「{choice}」。固定机位有足够参照时可识别明显遮挡。\n"
+                "全部图片都会用于大模型找框，只写入未标注图片。跳过的整帧不写标签。\n"
                 "期间可点「停止批量标注」中断。是否继续？",
                 parent=self.root):
             return
@@ -333,7 +338,7 @@ class AiBatchMixin:
         def worker():
             t0 = time.time()
             try:
-                res = annotate_v2(self.llm_cfg, images_snapshot, root, display_name=disp,
+                res = annotate_v2(batch_cfg, images_snapshot, root, display_name=disp,
                                   existing_classes=classes_snapshot,
                                   existing_desc=desc_snapshot,
                                   existing_meta=meta_snapshot,
@@ -416,10 +421,13 @@ class AiBatchMixin:
             pass
         idx = {n: i for i, n in enumerate(self.classes)}
         frames = res.get("frames") or {}
+        skipped = set(res.get("skipped_frames") or [])
         n_written = 0
         target_set = set(str(p) for p in targets)
         for p in targets:
             rel = self._img_display_name(p)
+            if rel in skipped:
+                continue
             raw = frames.get(rel) or []
             boxes = []
             for item in raw:

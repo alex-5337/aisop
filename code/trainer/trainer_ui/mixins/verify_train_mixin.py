@@ -425,8 +425,8 @@ class VerifyTrainMixin:
                     self.log(f"AI 标注 {p.name} → {len(boxes)} 个框（{dt_tag}）")
                 elif kind == "ai_v2_result":
                     res, targets, elapsed = payload
-                    self._apply_v2_batch_result(res, targets, elapsed)
-                    self.q.put(("ai_batch_done", (len(targets), len(targets), False, elapsed)))
+                    written = self._apply_v2_batch_result(res, targets, elapsed)
+                    self.q.put(("ai_batch_done", (written, len(targets), False, elapsed)))
                 elif kind == "ai_batch_done":
                     okc, total, cancelled, total_time = payload
                     self._ai_busy = False

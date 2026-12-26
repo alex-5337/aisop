@@ -18,6 +18,7 @@ from .. import llm as _llm
 from ..config import MAX_WORKERS, ONTOLOGY_FIELDS, ONTOLOGY_KIND_PRESETS
 from ..llm import _crop_rect, _iou, _padded_rect, extract_json, image_data_url, llm_chat
 from ..paths import safe_dir_name
+from .occlusion import OCCLUSION_MODES
 
 from .prompts import (
     V2_SYSTEM,
@@ -366,6 +367,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
 
 
 __all__ = [
+    "OCCLUSION_MODES",
     "_is_content_audit_error",
     "_ask_json",
     "_detect_frame_once",

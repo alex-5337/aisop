@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,15 @@ class FakeStore:
 class TestLabelTrainerV2Integration(unittest.TestCase):
     def _app(self):
         return lt.App.__new__(lt.App)
+
+    def test_batch_summary_skips_unwritten_frames(self):
+        app = mock.Mock()
+        app.q = queue.Queue()
+        app.dirty = False
+        app._apply_v2_batch_result.return_value = 1
+        app.q.put(("ai_v2_result", ({"skipped_frames": ["b.png"]}, ["a.png", "b.png"], 1.5)))
+        lt.App._poll(app)
+        app._auto_save_batch_version.assert_called_once_with(1, 2, False)
 
     def test_load_manifest_reads_v2_state(self):
         app = self._app()
@@ -111,11 +121,14 @@ class TestLabelTrainerV2Integration(unittest.TestCase):
         app._img_display_name = lambda p: p.name
         app._label_path = lambda p: td / (p.stem + ".txt")
         target = td / "a.png"
+        skipped = td / "skipped.png"
         res = {"v2": True, "names": ["猫"], "desc": {"猫": "猫"},
+               "skipped_frames": ["skipped.png"],
                "meta": {"猫": {"kind": "猫科"}}, "aliases": {},
                "frames": {"a.png": [["猫", 0.1, 0.2, 0.3, 0.4]], "b.png": [["猫", 0.3, 0.3, 0.2, 0.2]]},
                "tracks": [], "review": [], "stats": {"detect_calls": 2, "classes": 1, "review": 0}}
-        n = lt.App._apply_v2_batch_result(app, res, [target], 1.0)
+        n = lt.App._apply_v2_batch_result(app, res, [target, skipped], 1.0)
+        self.assertFalse((td / "skipped.txt").exists())
         self.assertEqual(n, 1)
         self.assertEqual(app.classes, ["猫"])
         self.assertEqual(app.material_descs, {"猫": "猫"})
