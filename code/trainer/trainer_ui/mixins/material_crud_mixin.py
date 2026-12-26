@@ -259,7 +259,7 @@ class MaterialCrudMixin:
         name_var, name_ent = _field(2, "物料名称", name)
         desc_var, _ = _field(3, "说明（可选）", desc)
         hint_map = {
-            "kind": "品类（如 盒 / 袋 / 板 / 杆 / 支架）",
+            "kind": "品类路径：大类-中类-小类（如 机械件-紧固件-螺钉）",
             "material": "材质（如 纸质 / 塑料 / 金属 / 泡沫）",
             "form": "形态（如 方形 / 长条形 / 圆柱形 / 片状）",
             "structure": "结构（如 带盖 / 带孔 / 折叠 / 捆扎，可空）",
@@ -318,7 +318,8 @@ class MaterialCrudMixin:
                         and not is_valid_new_kind(kind_val))):
                 messagebox.showwarning(
                     "品类无效",
-                    "品类必须填写具体品类词（2~4 字，不能为空，不能是“其他/未知/未分类”）。",
+                    "品类须填写大类-中类-小类三级路径（每段 2~4 字，用 - 连接，如 机械件-紧固件-螺钉；"
+                    "旧单段品类词仍兼容），不能为空或“其他/未知/未分类”。",
                     parent=win)
                 if "kind" in meta_vars:
                     combo = None
@@ -436,9 +437,11 @@ class MaterialCrudMixin:
                     continue
                 c = int(float(f[0]))
                 if c in src_set:
-                    changed = True
                     changed_boxes += 1
-                f[0] = str(new_index.get(c, 0))
+                newc = new_index.get(c, 0)
+                if newc != c:
+                    changed = True
+                f[0] = str(newc)
                 lines.append(" ".join(f))
             if changed:
                 lp.write_text("".join(k + "\n" for k in lines), "utf-8")
@@ -475,7 +478,8 @@ class MaterialCrudMixin:
                 if pid:
                     self.project_store.add_material_aliases(
                         pid, {n: target for n in source_names})
-                self._purge_material_artifacts(source_names)
+                self._purge_material_artifacts(
+                    source_names, rename={n: target for n in source_names})
             except Exception as e:
                 self.log(f"别名登记失败：{e}")
         if self.project_root is not None:

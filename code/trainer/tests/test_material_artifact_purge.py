@@ -93,6 +93,20 @@ class TestPurgeMaterialArtifacts(unittest.TestCase):
         self.assertEqual(set(st["hierarchy"]["parent"]), {"狗"})
         self.assertEqual(self.store.get_app_state("v2_sig_p1"), "sig")
 
+    def test_merge_renames_frames_tracks_aliases_and_keeps_views(self):
+        self.app.classes = ["狗"]
+        lt.App._purge_material_artifacts(self.app, ["猫"], rename={"猫": "狗"})
+        self.assertEqual([p.name for p in (self.root / "material_refs").iterdir()], ["狗.jpg"])
+        st = json.loads(self.store.get_app_state("v2_state_p1"))
+        self.assertEqual(st["names"], ["狗"])
+        self.assertEqual([b[0] for b in st["frames"]["a.jpg"]], ["狗", "狗"])
+        self.assertEqual([t["class"] for t in st["tracks"]], ["狗", "狗"])
+        self.assertEqual(st["aliases"].get("猫"), "狗")
+        self.assertEqual(st["aliases"].get("狗"), "狗")
+        # 合并来源轨迹的视图仍被保留，crops 两张都引用到
+        self.assertEqual(sorted(p.name for p in (self.root / "crops").iterdir()),
+                         ["c1.jpg", "c2.jpg"])
+
     def test_delete_all_clears_state_and_files(self):
         self.app.classes = []
         lt.App._purge_material_artifacts(self.app, ["猫", "狗"])

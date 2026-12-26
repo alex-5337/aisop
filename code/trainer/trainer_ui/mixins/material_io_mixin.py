@@ -33,9 +33,13 @@ class MaterialIoMixin:
             self.log(f"品类词表清理失败：{e}")
             return []
 
-    def _purge_material_artifacts(self, removed_names):
-        """物料删除/合并后清理其派生内容：示例隐藏记录、参考图、crops 切图与 v2 状态。"""
+    def _purge_material_artifacts(self, removed_names, rename=None):
+        """物料删除/合并后清理派生内容：示例隐藏记录、参考图、crops 切图与 v2 状态。
+
+        rename 为合并映射 {被并入物料名: 主名}；合并时状态里的旧名框/轨迹改归主名而不是删除。
+        """
         removed = {str(n) for n in (removed_names or []) if n}
+        rename = {str(k): str(v) for k, v in (rename or {}).items()}
         pid = self._project_id()
         if not removed or not pid or self.project_root is None:
             return
@@ -52,9 +56,17 @@ class MaterialIoMixin:
                 self._save_hidden_refs()
         except Exception as e:
             self.log(f"清理示例隐藏记录失败：{e}")
-        # 2) material_refs：只保留仍存在物料对应的参考图
+        # 2) material_refs：合并时主名缺参考图则继承来源图，再只保留仍存在物料的参考图
         ref_dir = root / "material_refs"
         if ref_dir.is_dir():
+            for src, tgt in rename.items():
+                sp = ref_dir / (safe_dir_name(src) + ".jpg")
+                dp = ref_dir / (safe_dir_name(tgt) + ".jpg")
+                if sp.exists() and not dp.exists():
+                    try:
+                        dp.write_bytes(sp.read_bytes())
+                    except OSError:
+                        pass
             allowed = {safe_dir_name(c) + ".jpg" for c in keep}
             for p in ref_dir.glob("*.jpg"):
                 if p.name in allowed:
@@ -76,7 +88,7 @@ class MaterialIoMixin:
             st = None
         refs = set()
         if st is not None:
-            refs = self._prune_v2_state(pid, st, removed, keep)
+            refs = self._prune_v2_state(pid, st, removed, keep, rename=rename)
         elif not keep:
             refs = set()
         # 4) crops：删除不再被任何保留轨迹/待复核视图引用的切图（含历史孤儿）
@@ -96,8 +108,12 @@ class MaterialIoMixin:
         if n_ref or n_crop:
             self.log(f"已清理物料派生文件：参考图 {n_ref} 张，切图 {n_crop} 张")
 
-    def _prune_v2_state(self, pid, st, removed, keep):
+    def _prune_v2_state(self, pid, st, removed, keep, rename=None):
         """按剩余物料裁剪 v2_state 并落库，返回仍被保留视图引用的 crops 相对路径集合。"""
+        rename = {str(k): str(v) for k, v in (rename or {}).items()}
+
+        def _mapped(name):
+            return rename.get(name, name)
         def _keep_map(d):
             if not isinstance(d, dict):
                 return {}
@@ -108,21 +124,46 @@ class MaterialIoMixin:
         st["desc"] = _keep_map(st.get("desc"))
         meta = _keep_map(st.get("meta"))
         st["meta"] = meta
-        st["refs"] = _keep_map(st.get("refs"))
-        st["aliases"] = ({a: c for a, c in st["aliases"].items() if a in keep and c in keep}
-                         if isinstance(st.get("aliases"), dict) else {})
+        old_refs = st.get("refs") if isinstance(st.get("refs"), dict) else {}
+        refs = _keep_map(old_refs)
+        for src, tgt in rename.items():
+            if tgt in keep and tgt not in refs and old_refs.get(src):
+                refs[tgt] = old_refs[src]
+        st["refs"] = refs
+        aliases = {}
+        for a, c in (st.get("aliases") or {}).items() if isinstance(st.get("aliases"), dict) else []:
+            if c in keep and (a in keep or rename.get(a) == c):
+                aliases[a] = c
+        for src, tgt in rename.items():
+            if tgt in keep:
+                aliases[src] = tgt
+        st["aliases"] = aliases
         st["dictionary"] = [d for d in (st.get("dictionary") or [])
                             if isinstance(d, dict) and d.get("name") in keep]
-        tracks = ([t for t in (st.get("tracks") or [])
-                   if isinstance(t, dict) and t.get("class") not in removed] if keep else [])
+        tracks = []
+        if keep:
+            for t in st.get("tracks") or []:
+                if not isinstance(t, dict):
+                    continue
+                cls = _mapped(t.get("class"))
+                if cls in keep:
+                    nt = dict(t)
+                    nt["class"] = cls
+                    tracks.append(nt)
         st["tracks"] = tracks
         kept_ids = {t.get("track_id") for t in tracks if t.get("track_id") is not None}
         frames = {}
         if keep:
             for fr, items in (st.get("frames") or {}).items():
                 if isinstance(items, list):
-                    frames[fr] = [it for it in items
-                                  if isinstance(it, (list, tuple)) and it and it[0] not in removed]
+                    mapped = []
+                    for it in items:
+                        if not isinstance(it, (list, tuple)) or not it:
+                            continue
+                        nm = _mapped(it[0])
+                        if nm not in removed and nm in keep:
+                            mapped.append([nm] + list(it[1:]))
+                    frames[fr] = mapped
         st["frames"] = frames
         review = []
         if keep:
@@ -130,7 +171,7 @@ class MaterialIoMixin:
                 if not isinstance(r, dict):
                     continue
                 if r.get("kind") == "ontology":
-                    if r.get("name") in removed:
+                    if r.get("name") in removed or r.get("name") in rename:
                         continue
                 elif r.get("track_id") is not None and r.get("track_id") not in kept_ids:
                     continue
