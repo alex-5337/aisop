@@ -402,6 +402,23 @@ class DarkSlider(tk.Canvas):
             return self._state
         return super().cget(key)
 
+    def set_range(self, lo, hi):
+        """按当前摄像头的硬件范围重设滑块区间，并把数值收拢到新区间内。"""
+        lo, hi = int(lo), int(hi)
+        if hi <= lo:
+            hi = lo + 1
+        if (lo, hi) == (self._min, self._max):
+            return
+        self._min, self._max = lo, hi
+        value = max(lo, min(hi, int(self._var.get())))
+        if value != int(self._var.get()):
+            self._var.set(value)
+        else:
+            self._redraw()
+
+    def range(self):
+        return self._min, self._max
+
     def _geom(self):
         w = self.winfo_width()
         if w <= 1:

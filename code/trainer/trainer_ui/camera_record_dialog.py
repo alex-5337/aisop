@@ -104,7 +104,10 @@ class CameraRecordDialog(tk.Toplevel):
         self._focus_var = tk.IntVar(value=0)
         self._zoom_var = tk.IntVar(value=0)
         self._autofocus_var = tk.BooleanVar(value=False)
-        self._focus_slider = None
+        self._sliders = {}
+        self._supported = {"focus": True, "autofocus": True, "brightness": True,
+                           "contrast": True, "saturation": True, "exposure": True,
+                           "gain": True}
         self._prop_vars = {key: tk.IntVar(value=0) for key, _label, _cv in CAPTURE_PROPS}
         self._backend_map = {label: code for label, code in BACKEND_LABELS}
         self._backend_label = {code: label for label, code in BACKEND_LABELS}
@@ -206,7 +209,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._add_slider(grid, fps_row, fps_col, "fps", "帧率", self._fps_var, 5, 60,
                          suffix="fps", release_only=True)
         tk.Label(set_card,
-                 text="对焦与帧率松开后生效（硬件帧率）；变焦 0–100 为数字变焦 1×–4×；其余滑块为相对默认值的偏移",
+                 text="对焦与帧率松开后生效（硬件帧率）；变焦 0–100 为数字变焦 1×–4×；各滑块范围按当前摄像头硬件自动设置",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
                  wraplength=px(640)).pack(fill="x", padx=px(14), pady=(px(1), px(7)))
 
@@ -283,8 +286,7 @@ class CameraRecordDialog(tk.Toplevel):
 
         var.trace_add("write", _sync)
         _sync()
-        if key == "focus":
-            self._focus_slider = slider
+        self._sliders[key] = slider
         self._setting_widgets.append(slider)
 
     def _center_window(self):
@@ -374,7 +376,9 @@ class CameraRecordDialog(tk.Toplevel):
     def _info_of(rec, cfg):
         return {"index": cfg.get("camera_index", 0), "width": rec.width,
                 "height": rec.height, "fps": rec.fps, "focus": rec.focus,
-                "zoom": rec.zoom, "autofocus": rec.autofocus, "cfg": dict(cfg)}
+                "zoom": rec.zoom, "autofocus": rec.autofocus,
+                "ranges": dict(rec.ranges), "base": dict(rec.control_base),
+                "cfg": dict(cfg)}
 
     def _drain_events(self):
         while True:
@@ -387,6 +391,7 @@ class CameraRecordDialog(tk.Toplevel):
                 self._opening_msg = ""
                 self._suppress_live = True
                 try:
+                    self._apply_camera_ranges(payload)
                     self._apply_cfg_fields(payload.get("cfg") or {})
                     idx = payload.get("index")
                     if idx is not None:
@@ -403,14 +408,17 @@ class CameraRecordDialog(tk.Toplevel):
                         var.set(0)
                     focus = payload.get("focus")
                     if focus is not None:
-                        self._focus_var.set(max(0, min(CAMERA_FOCUS_MAX, int(focus))))
+                        focus_range = (payload.get("ranges") or {}).get("focus")
+                        lo = int(focus_range["min"]) if focus_range else 0
+                        hi = int(focus_range["max"]) if focus_range else CAMERA_FOCUS_MAX
+                        self._focus_var.set(max(lo, min(hi, int(focus))))
                     zoom = payload.get("zoom")
                     if zoom is not None:
                         self._zoom_var.set(max(0, min(CAMERA_ZOOM_MAX, int(zoom))))
                     self._autofocus_var.set(bool(payload.get("autofocus")))
                 finally:
                     self._suppress_live = False
-                self._sync_focus_ui()
+                self._sync_control_states()
                 self._pending_live = {}
                 self.app.log("%s：%s，实际 %d×%d @ %.0f fps"
                              % ("摄像头已打开" if kind == "opened" else "摄像头已重连",
@@ -452,6 +460,33 @@ class CameraRecordDialog(tk.Toplevel):
                     self._error_shown = True
                     messagebox.showerror("摄像头录像", str(payload), parent=self)
 
+    def _apply_camera_ranges(self, payload):
+        """按当前摄像头探测到的硬件范围重设各滑块区间；探测失败时保持默认范围。"""
+        ranges = payload.get("ranges") or {}
+        if not ranges:
+            return
+        base = payload.get("base") or {}
+        focus_range = ranges.get("focus")
+        self._supported["focus"] = bool(focus_range)
+        self._supported["autofocus"] = bool(ranges.get("autofocus"))
+        if focus_range:
+            slider = self._sliders.get("focus")
+            if slider is not None:
+                slider.set_range(focus_range["min"], focus_range["max"])
+        for key, _label, _cv in CAPTURE_PROPS:
+            limit = ranges.get(key)
+            self._supported[key] = bool(limit)
+            slider = self._sliders.get(key)
+            if not limit or slider is None:
+                continue
+            offset = float(base.get(key, 0.0))
+            lo = int(round(float(limit["min"]) - offset))
+            hi = int(round(float(limit["max"]) - offset))
+            if hi <= lo:
+                self._supported[key] = False
+                continue
+            slider.set_range(lo, hi)
+
     def _set_settings_enabled(self, enabled):
         state = "normal" if enabled else "disabled"
         for w in self._setting_widgets:
@@ -463,20 +498,34 @@ class CameraRecordDialog(tk.Toplevel):
             self._btn_apply.configure(state=state)
         except Exception:
             pass
-        self._sync_focus_ui(enabled)
+        self._sync_control_states(enabled)
 
-    def _sync_focus_ui(self, editable=None):
+    @staticmethod
+    def _set_widget_state(widget, enabled):
+        if widget is None:
+            return
+        try:
+            widget.configure(state="normal" if enabled else "disabled")
+        except Exception:
+            pass
+
+    def _sync_control_states(self, editable=None):
         if editable is None:
             editable = self._snap()["phase"] in ("preview", "error")
-        enabled = bool(editable) and not bool(self._autofocus_var.get())
-        if self._focus_slider is not None:
-            try:
-                self._focus_slider.configure(state="normal" if enabled else "disabled")
-            except Exception:
-                pass
+        editable = bool(editable)
+        focus_ok = self._supported.get("focus", True)
+        self._set_widget_state(
+            self._sliders.get("focus"),
+            editable and focus_ok and not bool(self._autofocus_var.get()))
+        self._set_widget_state(
+            self._autofocus_check,
+            editable and self._supported.get("autofocus", True))
+        for key, _label, _cv in CAPTURE_PROPS:
+            self._set_widget_state(self._sliders.get(key),
+                                   editable and self._supported.get(key, True))
 
     def _on_autofocus_toggle(self):
-        self._sync_focus_ui()
+        self._sync_control_states()
         if self._snap()["phase"] != "preview":
             return
         on = bool(self._autofocus_var.get())

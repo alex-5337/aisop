@@ -8,6 +8,7 @@ import os
 import time
 from pathlib import Path
 
+from .camera_controls import probe_camera_controls
 from .video import win_short_path
 
 CAMERA_MAX_SEGMENT_BYTES = 2 * 1024 ** 3   # 单段超过 2GB 后自动切片
@@ -94,6 +95,7 @@ class CameraRecorder:
         self.autofocus = False
         self.backend_used = ""
         self.control_base = {}
+        self.ranges = {}
         self.writer = None
         self.out_dir = None
         self._base = ""
@@ -117,6 +119,7 @@ class CameraRecorder:
             return
         import cv2
         props = props or {}
+        ranges = probe_camera_controls(camera_index)
         started = None
         for code in _backend_values(backend):
             cap = cv2.VideoCapture(int(camera_index), code) if code else \
@@ -168,6 +171,7 @@ class CameraRecorder:
         self.cap = cap
         self._pending = frame
         self.backend_used = str(code)
+        self.ranges = ranges or {}
         self.height, self.width = frame.shape[:2]
         try:
             actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
@@ -179,9 +183,21 @@ class CameraRecorder:
             except Exception:
                 actual_fps = 0.0
         self.fps = actual_fps if 1.0 <= actual_fps <= CAMERA_MAX_FPS else CAMERA_FALLBACK_FPS
-        self.focus = self._read_control(cv2, "CAP_PROP_FOCUS", CAMERA_FOCUS_MAX)
         self.zoom = 0
-        self.autofocus = self._read_autofocus(cv2)
+        focus_range = self.ranges.get("focus")
+        if self.ranges and not focus_range:
+            # 探测到该摄像头不支持对焦（如固定焦距摄像头）
+            self.focus = 0
+            self.autofocus = False
+        else:
+            self.focus = self._read_control(cv2, "CAP_PROP_FOCUS",
+                                            int(focus_range["max"]) if focus_range
+                                            else CAMERA_FOCUS_MAX)
+            if focus_range:
+                self.focus = max(int(focus_range["min"]),
+                                 min(int(focus_range["max"]), self.focus))
+            self.autofocus = (self._read_autofocus(cv2)
+                              if not self.ranges or self.ranges.get("autofocus") else False)
         self.control_base = {}
         for key, _label, cv_name in CAPTURE_PROPS:
             prop = getattr(cv2, cv_name, None)
@@ -214,6 +230,12 @@ class CameraRecorder:
             return abs(float(self.cap.get(prop)) - 1.0) < 0.5
         except Exception:
             return False
+
+    def _focus_bounds(self):
+        focus_range = self.ranges.get("focus")
+        if focus_range:
+            return int(focus_range["min"]), int(focus_range["max"])
+        return 0, CAMERA_FOCUS_MAX
 
     def _apply_digital_zoom(self, frame):
         """数字变焦：按变焦值居中裁剪后放大回原尺寸（硬件变焦无效时仍可见效果）。"""
@@ -282,8 +304,12 @@ class CameraRecorder:
             if prop is None:
                 continue
             base = float(self.control_base.get(key, 0.0))
+            value = base + float(offset)
+            limit = self.ranges.get(key)
+            if limit:
+                value = max(float(limit["min"]), min(float(limit["max"]), value))
             try:
-                self.cap.set(prop, base + float(offset))
+                self.cap.set(prop, value)
             except Exception:
                 pass
         if autofocus is not None:
@@ -302,21 +328,23 @@ class CameraRecorder:
                 try:
                     gotf = float(self.cap.get(fp))
                     if gotf >= 0:
-                        self.focus = max(0, min(CAMERA_FOCUS_MAX, int(round(gotf))))
+                        lo, hi = self._focus_bounds()
+                        self.focus = max(lo, min(hi, int(round(gotf))))
                 except Exception:
                     pass
         if focus is not None and not self.autofocus:
             prop = getattr(cv2, "CAP_PROP_FOCUS", None)
             if prop is not None:
+                lo, hi = self._focus_bounds()
                 try:
-                    want = max(0, min(CAMERA_FOCUS_MAX, int(round(float(focus)))))
+                    want = max(lo, min(hi, int(round(float(focus)))))
                 except (TypeError, ValueError):
                     want = None
                 if want is not None:
                     try:
                         self.cap.set(prop, float(want))
                         got = float(self.cap.get(prop))
-                        self.focus = (max(0, min(CAMERA_FOCUS_MAX, int(round(got))))
+                        self.focus = (max(lo, min(hi, int(round(got))))
                                       if got >= 0 else want)
                     except Exception:
                         self.focus = want

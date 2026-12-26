@@ -75,6 +75,9 @@ class _FakeWriter:
 class TestCameraRecorder(unittest.TestCase):
     def setUp(self):
         _FakeWriter.instances = []
+        self._probe = mock.patch.object(cam, "probe_camera_controls", return_value={})
+        self._probe.start()
+        self.addCleanup(self._probe.stop)
 
     def test_segment_names_and_auto_split(self):
         tmp = tempfile.TemporaryDirectory(prefix="camrec_")
@@ -246,6 +249,161 @@ class TestCameraRecorder(unittest.TestCase):
             rec.apply_live(focus=123)
             self.assertEqual(rec.focus, 123)
             rec.close()
+
+    def test_open_uses_probed_ranges_and_clamps_focus_and_offsets(self):
+        import cv2
+
+        class ProbeCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.calls = {}
+                self.values = {cv2.CAP_PROP_FOCUS: 397.0,
+                               cv2.CAP_PROP_BRIGHTNESS: 0.0,
+                               cv2.CAP_PROP_EXPOSURE: -5.0,
+                               cv2.CAP_PROP_AUTOFOCUS: 2.0}
+
+            def set(self, prop, value):
+                self.calls[prop] = value
+                self.values[prop] = float(value)
+                return True
+
+            def get(self, prop):
+                if prop in self.values:
+                    return self.values[prop]
+                return super().get(prop)
+
+        ranges = {
+            "focus": {"min": 0, "max": 1000, "step": 1, "default": 510, "auto": True},
+            "autofocus": True,
+            "brightness": {"min": -64, "max": 64, "step": 1, "default": 0, "auto": False},
+            "exposure": {"min": -7, "max": 0, "step": 1, "default": -5, "auto": False},
+        }
+        cap = ProbeCap()
+        with mock.patch.object(cam, "probe_camera_controls", return_value=ranges), \
+                mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(0)
+            self.assertEqual(rec.ranges, ranges)
+            self.assertEqual(rec.focus, 397)
+            self.assertEqual(rec.control_base["exposure"], -5.0)
+            rec.apply_live(focus=1500)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FOCUS], 1000.0)
+            self.assertEqual(rec.focus, 1000)
+            rec.apply_live(offsets={"brightness": 100, "exposure": 20})
+            self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 64.0)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], 0.0)
+            rec.close()
+
+    def test_open_disables_focus_when_camera_has_no_focus(self):
+        import cv2
+
+        class NoFocusCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.values = {cv2.CAP_PROP_FOCUS: 397.0, cv2.CAP_PROP_AUTOFOCUS: 1.0}
+
+            def get(self, prop):
+                if prop in self.values:
+                    return self.values[prop]
+                return super().get(prop)
+
+        ranges = {
+            "brightness": {"min": 0, "max": 100, "step": 1, "default": 50, "auto": False},
+        }
+        with mock.patch.object(cam, "probe_camera_controls", return_value=ranges), \
+                mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: NoFocusCap()), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(1)
+            self.assertEqual(rec.ranges, ranges)
+            self.assertEqual(rec.focus, 0)
+            self.assertFalse(rec.autofocus)
+            rec.close()
+
+    def test_probe_query_range_maps_caps_and_bounds(self):
+        from ltcore.media.camera_controls import _query_range
+
+        class _Ctl:
+            def GetRange(self, prop):
+                return (-64, 64, 1, 0, 2)
+
+        self.assertEqual(_query_range(_Ctl(), 0),
+                         {"min": -64, "max": 64, "step": 1, "default": 0, "auto": False})
+
+        class _AutoCtl:
+            def GetRange(self, prop):
+                return (0, 1000, 1, 510, 3)
+
+        self.assertEqual(_query_range(_AutoCtl(), 6),
+                         {"min": 0, "max": 1000, "step": 1, "default": 510, "auto": True})
+
+    def test_dialog_applies_camera_ranges_on_switch(self):
+        from trainer_ui.camera_record_dialog import CameraRecordDialog
+
+        class _Slider:
+            def __init__(self):
+                self.ranges = []
+                self.state = "normal"
+
+            def set_range(self, lo, hi):
+                self.ranges.append((int(lo), int(hi)))
+
+            def configure(self, **kw):
+                self.state = kw.get("state", self.state)
+
+        class _Var:
+            def __init__(self, value=False):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        dlg = object.__new__(CameraRecordDialog)
+        dlg._sliders = {key: _Slider() for key in (
+            "focus", "zoom", "brightness", "contrast", "saturation", "exposure",
+            "gain", "fps")}
+        dlg._supported = {"focus": True, "autofocus": True, "brightness": True,
+                          "contrast": True, "saturation": True, "exposure": True,
+                          "gain": True}
+        dlg._autofocus_var = _Var(False)
+        dlg._autofocus_check = _Slider()
+        dlg._snap = lambda: {"phase": "preview"}
+        payload = {
+            "ranges": {
+                "focus": {"min": 0, "max": 1000, "step": 1, "default": 510, "auto": True},
+                "autofocus": True,
+                "brightness": {"min": -64, "max": 64, "step": 1, "default": 0, "auto": False},
+                "contrast": {"min": 64, "max": 192, "step": 1, "default": 128, "auto": False},
+                "saturation": {"min": 0, "max": 255, "step": 1, "default": 128, "auto": False},
+                "exposure": {"min": -7, "max": 0, "step": 1, "default": -5, "auto": False},
+                "gain": {"min": 0, "max": 64, "step": 1, "default": 0, "auto": False},
+            },
+            "base": {"brightness": 0.0, "contrast": 129.0, "saturation": 129.0,
+                     "exposure": -5.0, "gain": 6.0},
+        }
+        dlg._apply_camera_ranges(payload)
+        self.assertEqual(dlg._sliders["focus"].ranges[-1], (0, 1000))
+        self.assertEqual(dlg._sliders["brightness"].ranges[-1], (-64, 64))
+        self.assertEqual(dlg._sliders["contrast"].ranges[-1], (-65, 63))
+        self.assertEqual(dlg._sliders["saturation"].ranges[-1], (-129, 126))
+        self.assertEqual(dlg._sliders["exposure"].ranges[-1], (-2, 5))
+        self.assertEqual(dlg._sliders["gain"].ranges[-1], (-6, 58))
+        self.assertTrue(all(dlg._supported.values()))
+        dlg._sync_control_states(True)
+        self.assertEqual(dlg._sliders["focus"].state, "normal")
+        self.assertEqual(dlg._autofocus_check.state, "normal")
+        # 切到不支持对焦的摄像头：对焦滑块与自动对焦禁用
+        dlg._apply_camera_ranges({
+            "ranges": {"brightness": {"min": 0, "max": 100, "step": 1, "default": 50,
+                                      "auto": False}},
+            "base": {"brightness": 51.0},
+        })
+        self.assertEqual(dlg._sliders["brightness"].ranges[-1], (-51, 49))
+        dlg._sync_control_states(True)
+        self.assertEqual(dlg._sliders["focus"].state, "disabled")
+        self.assertEqual(dlg._autofocus_check.state, "disabled")
+        self.assertEqual(dlg._sliders["contrast"].state, "disabled")
 
     def test_digital_zoom_crops_center_region(self):
         rec = CameraRecorder()
