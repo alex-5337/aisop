@@ -18,8 +18,6 @@ DEFAULT_WORKERS = 32  # 批量/盘点默认并发数（实测千问接口 96 并
 MAX_WORKERS = 256  # 并发数上限（实测文本 256 并发全部成功）
 UNLIMITED = "UNLIMITED"  # 盘点上限的显式取值：数据库/配置直接存该词或正整数，不用 0/NULL 哨兵
 AUTO_KEYFRAME_FLOOR = 0.12  # 自动阈值下限：自动值=max(下限, 相邻帧变化占比中位数*2.5)
-AI_SCOPE_NOTE_KEY_PREFIX = "ai_scope_note_"  # 项目级标注范围说明的 app_state 键前缀（后接项目 id）
-MAX_SCOPE_NOTE_CHARS = 500  # 项目标注范围说明最大长度（注入找框与补漏提示词）
 
 # 跨帧串轨迹 / 本地跟踪 / 名称归并 的可调参数（存 llm_config.track_cfg，界面「高级参数」可改）
 TRACK_TUNING_DEFAULTS = {

@@ -73,7 +73,7 @@ def _parse_materials(obj):
     return out
 
 
-def video_inventory(cfg, images, scope_note, kinds, ask_json, cache, pid,
+def video_inventory(cfg, images, kinds, ask_json, cache, pid,
                     on_log=None, progress=None):
     """整段视频直发盘点；返回 ({"materials":[...]}, used_cache)。
 
@@ -82,7 +82,7 @@ def video_inventory(cfg, images, scope_note, kinds, ask_json, cache, pid,
     sel = pick_inventory_frames(images)
     if not sel:
         return {"materials": []}, False
-    prompt = build_video_inventory_prompt(len(sel), scope_note=scope_note, kinds=kinds)
+    prompt = build_video_inventory_prompt(len(sel), kinds=kinds)
     sig = _video_inv_sig(sel, cfg, prompt)
     if cache is not None and pid:
         try:

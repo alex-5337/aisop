@@ -347,13 +347,12 @@ class _NeverCancel:
 def annotate_v2(cfg, images, project_root=None, display_name=None,
                 existing_classes=None, existing_desc=None, existing_meta=None,
                 auto_add=True, workers=None, cancel=None, on_log=None,
-                cache=None, pid=None, progress=None, kinds=None, scope_note=None,
+                cache=None, pid=None, progress=None, kinds=None,
                 keyframes=None):
     """执行大模型标注流程 v2（轨迹优先命名主线），返回 manifest。
 
     每帧第一轮找框（框 + 本质属性 + 裁剪）→ kind 必填/无效修复 → 跨帧实例轨迹
     → 每条轨迹多视图集合定名/属性/品类 → 归并写回每个框。
-    scope_note 为项目级标注范围说明，注入找框与补漏提示词以圈定目标范围。
     """
     from . import pipeline as _pipeline
     try:
@@ -362,7 +361,7 @@ def annotate_v2(cfg, images, project_root=None, display_name=None,
             existing_classes=existing_classes, existing_desc=existing_desc,
             existing_meta=existing_meta, auto_add=auto_add, workers=workers,
             cancel=cancel, on_log=on_log, cache=cache, pid=pid, progress=progress,
-            kinds=kinds, scope_note=scope_note, keyframes=keyframes)
+            kinds=kinds, keyframes=keyframes)
     except _pipeline._Cancelled:
         raise _Cancelled()
 

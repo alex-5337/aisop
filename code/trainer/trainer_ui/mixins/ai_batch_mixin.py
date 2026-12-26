@@ -3,7 +3,6 @@
 import json
 import threading
 import time
-from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX
 from ltcore.llm import annotate_batch, detect_boxes, manifest_frame_boxes
 from ltcore.llm_v2 import OCCLUSION_MODES, annotate_v2
 from ltcore.media import img_display_name, write_label_file
@@ -29,16 +28,6 @@ class AiBatchMixin:
     def _ai_boxes_for(self, img_path, manifest=None):
         """单图检测（核心逻辑在 ltcore.llm.detect_boxes）。"""
         return detect_boxes(self.llm_cfg, img_path, list(self.classes), manifest)
-
-    def _ai_scope_note(self, pid):
-        """读取当前项目的标注范围说明（注入 v2 找框与补漏提示词）。"""
-        if not pid:
-            return ""
-        try:
-            return str(self.project_store.get_app_state(
-                AI_SCOPE_NOTE_KEY_PREFIX + str(pid)) or "")
-        except Exception:
-            return ""
 
     def _apply_ai_boxes(self, named):
         """把 (类别名, x, y, w, h) 转成 YOLO 索引框。
@@ -159,7 +148,6 @@ class AiBatchMixin:
         meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
         pid = self._project_id()
         kinds_snapshot = self.project_store.kind_vocab(pid) if pid else None
-        scope_note = self._ai_scope_note(pid)
         mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 个物料）"
         self.log(f"AI 标注中（v2）：{p.name}（模式：{mode_txt}，模型 {self.llm_cfg['model']}）…")
 
@@ -174,7 +162,7 @@ class AiBatchMixin:
                                   cancel=self._ai_cancel,
                                   on_log=lambda m: self.q.put(("ai_log", m)),
                                   cache=self.project_store, pid=pid, kinds=kinds_snapshot,
-                                  scope_note=scope_note, keyframes=[p])
+                                  keyframes=[p])
                 self.q.put(("ai_manifest", res))
                 rel = disp(p)
                 named = [tuple(b) for b in (res.get("frames") or {}).get(rel, [])]
@@ -363,7 +351,6 @@ class AiBatchMixin:
         meta_snapshot = {k: dict(v) for k, v in self.material_metas.items() if v}
         pid = self._project_id()
         kinds_snapshot = self.project_store.kind_vocab(pid) if pid else None
-        scope_note = self._ai_scope_note(pid)
         workers = self.ai_workers
         progress = {}
 
@@ -378,8 +365,7 @@ class AiBatchMixin:
                                   cancel=self._ai_cancel,
                                   on_log=lambda m: self.q.put(("ai_log", m)),
                                   cache=self.project_store, pid=pid, progress=progress,
-                                  kinds=kinds_snapshot, scope_note=scope_note,
-                                  keyframes=keyframes_snapshot)
+                                  kinds=kinds_snapshot, keyframes=keyframes_snapshot)
                 self.q.put(("ai_v2_result", (res, list(targets), time.time() - t0)))
             except Exception as e:
                 elapsed = time.time() - t0

@@ -1,7 +1,7 @@
 """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/补帧/外观）弹窗。"""
 
 import tkinter as tk
-from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
+from ltcore.config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ltcore.llm import llm_chat
 from ltcore.llm_v2 import OCCLUSION_MODES
 from tkinter import messagebox, ttk
@@ -10,41 +10,6 @@ from .. import theme
 from ..theme import FONT_H, FONT_S
 
 AI_VIEW_MODES = (("只看关键帧", "keyframes"), ("全部帧交给 AI", "all"))
-SCOPE_MODES = (
-    ("全部目标", "all"),
-    ("只标指定物料", "include"),
-    ("不标指定物料", "exclude"),
-    ("自定义说明", "custom"),
-)
-_SCOPE_INC_PRE = "只标注以下物料/类别："
-_SCOPE_INC_SUF = "；画面中其他目标不要标注。"
-_SCOPE_EXC_PRE = "不要标注以下物料/类别："
-_SCOPE_EXC_SUF = "；其余目标正常标注。"
-
-
-def build_scope_note(mode, text):
-    """范围预设 + 关键词 → 注入提示词的项目范围说明；全部目标或无关键词返回空。"""
-    t = str(text or "").strip()
-    if mode == "include" and t:
-        return (_SCOPE_INC_PRE + t + _SCOPE_INC_SUF)[:MAX_SCOPE_NOTE_CHARS]
-    if mode == "exclude" and t:
-        return (_SCOPE_EXC_PRE + t + _SCOPE_EXC_SUF)[:MAX_SCOPE_NOTE_CHARS]
-    if mode == "custom":
-        return t[:MAX_SCOPE_NOTE_CHARS]
-    return ""
-
-
-def parse_scope_note(note):
-    """已保存的项目范围说明 → (模式, 关键词/说明)；旧自由文本按自定义说明回填。"""
-    s = str(note or "").strip()
-    if not s:
-        return "all", ""
-    if s.startswith(_SCOPE_INC_PRE) and s.endswith(_SCOPE_INC_SUF):
-        return "include", s[len(_SCOPE_INC_PRE):-len(_SCOPE_INC_SUF)].strip()
-    if s.startswith(_SCOPE_EXC_PRE) and s.endswith(_SCOPE_EXC_SUF):
-        return "exclude", s[len(_SCOPE_EXC_PRE):-len(_SCOPE_EXC_SUF)].strip()
-    return "custom", s
-
 
 # 高级参数窗口只展示当前 v2 流程实际读取的参数（其余旧字段仅在数据库里兼容保留）
 ADVANCED_TRACK_DEFS = (
@@ -141,57 +106,6 @@ class AiSettingsMixin:
             b.pack(side="left", padx=(px(8), 0))
             view_btns[val] = b
         _pick_view_mode(cur_mode)
-        pid = None
-        try:
-            pid = self._project_id()
-        except Exception:
-            pid = None
-        raw_scope = ""
-        if pid:
-            try:
-                raw_scope = self.project_store.get_app_state(
-                    AI_SCOPE_NOTE_KEY_PREFIX + str(pid)) or ""
-            except Exception:
-                pass
-        scope_mode, scope_kw = parse_scope_note(raw_scope)
-        scope_mode_var = tk.StringVar(value=scope_mode)
-        scope_text_var = tk.StringVar(value=scope_kw)
-        srow = tk.Frame(win, bg=theme.PANEL)
-        srow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
-        tk.Label(srow, text="标注范围", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        scope_btns = {}
-        scope_entry = tk.Entry(win, textvariable=scope_text_var, width=48, bg=theme.FIELD,
-                               fg=theme.TEXT, insertbackground=theme.TEXT, bd=0, relief="flat",
-                               highlightthickness=1, highlightbackground=theme.BORDER,
-                               highlightcolor=theme.GREEN, font=FONT_S,
-                               disabledbackground=theme.PANEL, disabledforeground=theme.DIM)
-        scope_hint = tk.Label(win, text="", bg=theme.PANEL, fg=theme.DIM, font=FONT_S,
-                              wraplength=px(520), justify="left")
-
-        def _pick_scope_mode(mode):
-            scope_mode_var.set(mode)
-            for k_, b_ in scope_btns.items():
-                b_.configure(style="ModeOn.TButton" if k_ == mode else "Mode.TButton")
-            if mode == "all":
-                scope_entry.configure(state="disabled")
-                scope_hint.configure(text="不限定范围：标注全部可见目标（范围说明留空）。")
-            else:
-                scope_entry.configure(state="normal")
-                hints = {
-                    "include": "填写只标注的物料/类别关键词，用顿号或逗号分隔，如：轴承、螺钉",
-                    "exclude": "填写不标注的物料/类别关键词，如：托盘、背景纸箱",
-                    "custom": "填写自由范围说明（最多 500 字），直接注入找框与补漏提示词",
-                }
-                scope_hint.configure(text=hints.get(mode, ""))
-
-        for lbl, val in SCOPE_MODES:
-            b = self._btn(srow, lbl, lambda v=val: _pick_scope_mode(v),
-                          style="ModeOn.TButton" if val == scope_mode else "Mode.TButton")
-            b.pack(side="left", padx=(px(8), 0))
-            scope_btns[val] = b
-        scope_entry.pack(fill="x", padx=px(16), pady=(px(6), px(2)), ipady=px(4))
-        scope_hint.pack(anchor="w", padx=px(16), pady=(px(2), 0))
-        _pick_scope_mode(scope_mode)
         tk.Label(win, text="说明：本地跟踪用 ViT 跟踪模型（有 NVIDIA GPU 时自动走 CUDA 加速）；"
                            "跨帧实例关联用感知哈希 + 外观原型；批量遮挡处理、本地补帧与外观参数可在「高级参数…」里调整。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(520), justify="left").pack(
@@ -287,15 +201,6 @@ class AiSettingsMixin:
                                        "请填写以 http(s):// 开头的接口地址、模型名称和 API Key。",
                                        parent=win)
                 return
-            smode = scope_mode_var.get()
-            skw = scope_text_var.get().strip()
-            if pid and smode in ("include", "exclude") and not skw:
-                messagebox.showwarning("标注范围未填写",
-                                       f"已选择「{dict((v, k) for k, v in SCOPE_MODES)[smode]}」，"
-                                       "请填写要限定/排除的物料或类别关键词，或改选「全部目标」。",
-                                       parent=win)
-                return
-            scope_note = build_scope_note(smode, skw)
             try:
                 w = int(workers_var.get())
                 w = max(1, min(MAX_WORKERS, w))
@@ -323,15 +228,6 @@ class AiSettingsMixin:
             except Exception as e:
                 messagebox.showerror("保存失败", f"配置写入数据库失败：{e}", parent=win)
                 return
-            if pid:
-                try:
-                    key_scope = AI_SCOPE_NOTE_KEY_PREFIX + str(pid)
-                    if scope_note:
-                        self.project_store.set_app_state(key_scope, scope_note)
-                    elif hasattr(self.project_store, "delete_app_state"):
-                        self.project_store.delete_app_state(key_scope)
-                except Exception:
-                    pass
             self.llm_cfg = self.llm_store.load()
             self.ai_workers = int(self.llm_cfg.get("workers", DEFAULT_WORKERS))
             self.ai_model_label.configure(text=f"模型: {self.llm_cfg['model']}")

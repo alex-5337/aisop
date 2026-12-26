@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-from ..config import MAX_SCOPE_NOTE_CHARS, ONTOLOGY_GUIDE, effective_kind_vocab
+from ..config import ONTOLOGY_GUIDE, effective_kind_vocab
 
 V2_SYSTEM = "你是严谨的视觉标注引擎，只输出合法 JSON，不要解释或 Markdown。"
 
@@ -66,22 +66,9 @@ DETECT_PROMPT = (
 )
 
 
-def _apply_scope_note(text, scope_note):
-    note = str(scope_note or "").strip()
-    if not note:
-        return text
-    return (text + "\n补充：本项目标注范围说明如下（界定哪些算应框出的标注目标；"
-                  "与上文通用范围冲突时以本说明为准）：\n" + note[:MAX_SCOPE_NOTE_CHARS])
-
-
-def build_miss_prompt(scope_note=None):
-    return _apply_scope_note(DETECT_MISS_PROMPT, scope_note)
-
-
-def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None,
-                        scope_note=None):
+def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None, kinds=None):
     """在通用找框提示词后附上已有类别范围提示（只用于圈定目标，不要求本步输出类名）
-    与本项目品类词表（供 meta.kind 初判选词），以及可选的项目标注范围说明。"""
+    与本项目品类词表（供 meta.kind 初判选词）。"""
     base = DETECT_PROMPT
     vocab = effective_kind_vocab(kinds)
     if vocab:
@@ -93,7 +80,7 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
                  "即使只有局部可见也要选最接近的品类词，不能留空或用“其他/未知/未分类/物料/物体/物品”占位。")
     names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
     if not names:
-        return _apply_scope_note(base, scope_note)
+        return base
     desc = existing_desc or {}
     lines = []
     for n in names:
@@ -101,17 +88,16 @@ def build_detect_prompt(existing_classes=None, auto_add=True, existing_desc=None
         lines.append("- " + n + ("：" + d if d else ""))
     listing = "\n".join(lines)
     if auto_add:
-        return _apply_scope_note(
+        return (
             base
             + "\n补充：本项目已有物料及其定义如下（只用于帮助判断目标范围，本步不要输出物料名）：\n"
             + listing
-            + "\n画面中若存在清单之外、但确属独立实体物料的物体，也照常框出。", scope_note)
-    return _apply_scope_note(
+            + "\n画面中若存在清单之外、但确属独立实体物料的物体，也照常框出。")
+    return (
         base
         + "\n补充：本项目要标注的物料只有以下物料及其定义（仅用于判断目标范围，"
           "本步不要输出物料名）：\n" + listing
-        + "\n只框属于以上物料的独立物体；不属于以上物料的（人员衣物、家具、场景设施等）不要框。",
-        scope_note)
+        + "\n只框属于以上物料的独立物体；不属于以上物料的（人员衣物、家具、场景设施等）不要框。")
 
 
 DETECT_MISS_PROMPT = (
@@ -502,7 +488,7 @@ REACT_ANNOTATE_PROMPT = (
 REACT_MAX_EXISTING = 60  # 已有类别锚定注入上限（防提示词过长）
 
 
-def build_react_prompt(scope_note=None, max_turns=6, kinds=None, existing_classes=None):
+def build_react_prompt(max_turns=6, kinds=None, existing_classes=None):
     names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
     existing = ""
     if names:
@@ -514,7 +500,7 @@ def build_react_prompt(scope_note=None, max_turns=6, kinds=None, existing_classe
     text = (REACT_ANNOTATE_PROMPT.replace("{max_turns}", str(max_turns))
             .replace("{vocab}", "、".join(effective_kind_vocab(kinds)))
             .replace("{existing}", existing))
-    return _apply_scope_note(text, scope_note)
+    return text
 
 
 REACT_BATCH_PROMPT = (
@@ -550,7 +536,7 @@ REACT_BATCH_PROMPT = (
 )
 
 
-def build_react_batch_prompt(scope_note=None, n_frames=8, kinds=None, existing_classes=None):
+def build_react_batch_prompt(n_frames=8, kinds=None, existing_classes=None):
     names = [str(x).strip() for x in (existing_classes or []) if str(x).strip()]
     existing = ""
     if names:
@@ -562,7 +548,7 @@ def build_react_batch_prompt(scope_note=None, n_frames=8, kinds=None, existing_c
     text = (REACT_BATCH_PROMPT.replace("{n}", str(int(n_frames)))
             .replace("{vocab}", "、".join(effective_kind_vocab(kinds)))
             .replace("{existing}", existing))
-    return _apply_scope_note(text, scope_note)
+    return text
 
 
 # 整段视频直发盘点：一次把全片采样帧发给模型，列出整段视频的规范物料清单
@@ -588,10 +574,9 @@ VIDEO_INVENTORY_PROMPT = (
 )
 
 
-def build_video_inventory_prompt(n_frames, scope_note=None, kinds=None):
-    text = (VIDEO_INVENTORY_PROMPT.replace("{n}", str(int(n_frames)))
+def build_video_inventory_prompt(n_frames, kinds=None):
+    return (VIDEO_INVENTORY_PROMPT.replace("{n}", str(int(n_frames)))
             .replace("{vocab}", "、".join(effective_kind_vocab(kinds))))
-    return _apply_scope_note(text, scope_note)
 
 
 def pipeline_signature_v2(cfg=None):

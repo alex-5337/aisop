@@ -27,8 +27,8 @@ from ..config import (
     normalize_track_cfg,
 )
 from .prompts import (
+    DETECT_MISS_PROMPT,
     build_detect_prompt,
-    build_miss_prompt,
     build_react_prompt,
     build_react_batch_prompt,
 )
@@ -80,7 +80,7 @@ from .writeback import (
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
                          existing_classes=None, existing_desc=None, existing_meta=None,
                          auto_add=True, workers=None, cancel=None, on_log=None,
-                         cache=None, pid=None, progress=None, kinds=None, scope_note=None,
+                         cache=None, pid=None, progress=None, kinds=None,
                          keyframes=None):
     kinds_in = effective_kind_vocab(kinds)
     kind_list = list(kinds_in)
@@ -118,9 +118,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                       else "找框与品类确认 · 找框"),
             "done": 0, "total": len(anchors)})
     anchor_set = set(anchors)
-    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list,
-                                        scope_note=scope_note)
-    miss_prompt = build_miss_prompt(scope_note)
+    detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list)
+    miss_prompt = DETECT_MISS_PROMPT
     img_cache = {}
 
     # ---------------- 阶段一：找框与品类确认 ----------------
@@ -131,7 +130,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         # 阶段零（可选，默认关）：整段视频采样帧直发模型盘点全片物料，作为 ReAct 类别锚定词典
         if bool(cfg.get("video_inventory", False)):
             inv, _inv_cached = video_inventory(
-                cfg, images, scope_note, kind_list, ask_json, cache, pid,
+                cfg, images, kind_list, ask_json, cache, pid,
                 on_log, progress)
             video_inv_mats = list(inv.get("materials") or [])
             for it in video_inv_mats:
@@ -145,11 +144,11 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             # 批量帧 ReAct（实验，默认关）：每批连续多帧一次多图调用，跨帧上下文保持命名一致
             dets, failed, detect_calls = react_frames_batch(
                 cfg, images, rel,
-                lambda n: build_react_batch_prompt(scope_note, n, kinds=kind_list,
+                lambda n: build_react_batch_prompt(n, kinds=kind_list,
                                                    existing_classes=existing_names),
                 cache, pid, w, cancel, on_log, progress)
         else:
-            react_prompt = build_react_prompt(scope_note, REACT_MAX_TURNS, kinds=kind_list,
+            react_prompt = build_react_prompt(REACT_MAX_TURNS, kinds=kind_list,
                                               existing_classes=existing_names)
             dets, failed, detect_calls = react_frames(
                 cfg, anchors, rel, react_prompt, cache, pid, w, cancel, on_log, progress)

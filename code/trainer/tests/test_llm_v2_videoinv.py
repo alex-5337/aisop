@@ -75,7 +75,7 @@ class TestVideoInventory(unittest.TestCase):
             return {"materials": [{"name": "叉号标签纸包", "kind": "包", "desc": "纸包"}]}
 
         inv1, cached1 = vi_mod.video_inventory(
-            {"model": "m"}, frames, "只标注目标物料", ["包"], ask, cache, "pid1",
+            {"model": "m"}, frames, ["包"], ask, cache, "pid1",
             on_log=None, progress={})
         self.assertFalse(cached1)
         self.assertEqual(len(inv1["materials"]), 1)
@@ -84,7 +84,7 @@ class TestVideoInventory(unittest.TestCase):
             raise AssertionError("缓存命中不应再调用")
 
         inv2, cached2 = vi_mod.video_inventory(
-            {"model": "m"}, frames, "只标注目标物料", ["包"], boom, cache, "pid1",
+            {"model": "m"}, frames, ["包"], boom, cache, "pid1",
             on_log=None, progress={})
         self.assertTrue(cached2)
         self.assertEqual(inv2["materials"], inv1["materials"])
@@ -99,7 +99,7 @@ class TestVideoInventory(unittest.TestCase):
             raise RuntimeError("HTTP 500")
 
         inv, cached = vi_mod.video_inventory(
-            {"model": "m"}, frames, "", [], bad, None, None, on_log=None, progress={})
+            {"model": "m"}, frames, [], bad, None, None, on_log=None, progress={})
         self.assertEqual(inv, {"materials": []})
         self.assertFalse(cached)
 
@@ -112,7 +112,7 @@ class TestInventoryAnchorPipeline(unittest.TestCase):
         frames = [_make_image(root / "f.png", seed=1, size=128)]
         seen = {}
 
-        def fake_inv(cfg, images, scope_note, kinds, ask_json, cache, pid,
+        def fake_inv(cfg, images, kinds, ask_json, cache, pid,
                      on_log=None, progress=None):
             return {"materials": [{"name": "带U标识塑料支架", "kind": "支架",
                                    "desc": "U 标支架"}]}, False

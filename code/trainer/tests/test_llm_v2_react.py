@@ -209,9 +209,9 @@ class TestReactBatch(unittest.TestCase):
         self.assertEqual(dets[frames[0]], [])
 
     def test_batch_prompt_has_frame_count_vocab_and_anchor(self):
-        p = build_react_batch_prompt("只标注目标物料", 8, kinds=["支架"],
+        p = build_react_batch_prompt(8, kinds=["支架"],
                                      existing_classes=["叉号标签纸包"])
-        for s in ("8 张图", "只标注目标物料", "支架", "叉号标签纸包", "同一类在所有帧必须同名"):
+        for s in ("8 张图", "支架", "叉号标签纸包", "同一类在所有帧必须同名"):
             self.assertIn(s, p)
 
 
@@ -241,14 +241,14 @@ class TestColorNorm(unittest.TestCase):
 
 class TestReactPrompt(unittest.TestCase):
     def test_prompt_carries_vocab_existing_names_and_naming_rules(self):
-        p = build_react_prompt("只标注包装物与零部件", 6,
-                               kinds=["自定义品类"], existing_classes=["叉号标签包", "带U标识支架"])
-        for s in ("只标注包装物与零部件", "自定义品类", "叉号标签包", "带U标识支架",
-                  "同类必须同名", "宁缺毋滥", "最多 6 轮工具", "包装物"):
+        p = build_react_prompt(6, kinds=["自定义品类"],
+                               existing_classes=["叉号标签包", "带U标识支架"])
+        for s in ("自定义品类", "叉号标签包", "带U标识支架",
+                  "同类必须同名", "宁缺毋滥", "最多 6 轮工具"):
             self.assertIn(s, p)
 
     def test_prompt_without_existing_has_no_anchor_line(self):
-        p = build_react_prompt(None, 4, kinds=["自定义品类"])
+        p = build_react_prompt(4, kinds=["自定义品类"])
         self.assertNotIn("【已有类别】", p)
         self.assertIn("最多 4 轮工具", p)
         self.assertIn("自定义品类", p)

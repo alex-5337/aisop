@@ -95,21 +95,6 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             self.assertEqual(store.set_ai_view_mode("bogus"), "keyframes")
             db.close()
 
-    def test_scope_note_modes_roundtrip_and_legacy(self):
-        from trainer_ui.mixins.ai_settings_mixin import build_scope_note, parse_scope_note
-        self.assertEqual(build_scope_note("all", "忽略"), "")
-        self.assertEqual(build_scope_note("include", ""), "")
-        inc = build_scope_note("include", "轴承、螺钉")
-        self.assertIn("轴承、螺钉", inc)
-        self.assertEqual(parse_scope_note(inc), ("include", "轴承、螺钉"))
-        exc = build_scope_note("exclude", "托盘")
-        self.assertEqual(parse_scope_note(exc), ("exclude", "托盘"))
-        self.assertEqual(parse_scope_note(build_scope_note("custom", "只标画面中央")),
-                         ("custom", "只标画面中央"))
-        # 旧版自由文本按自定义说明回填，不丢内容
-        self.assertEqual(parse_scope_note("只标左侧物体"), ("custom", "只标左侧物体"))
-        self.assertEqual(parse_scope_note("  "), ("all", ""))
-
     def test_ai_view_mode_all_sends_every_image_not_only_keyframes(self):
         from trainer_ui.mixins.ai_manifest_mixin import AiManifestMixin
 
