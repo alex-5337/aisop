@@ -1,4 +1,4 @@
-"""AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/跟踪/归并阈值）弹窗。"""
+"""AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/补帧/外观）弹窗。"""
 
 import tkinter as tk
 from ltcore.config import AI_SCOPE_NOTE_KEY_PREFIX, CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_SCOPE_NOTE_CHARS, MAX_WORKERS, TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
@@ -9,9 +9,19 @@ from tkinter import messagebox, ttk
 from .. import theme
 from ..theme import FONT_H, FONT_S
 
+# 高级参数窗口只展示当前 v2 流程实际读取的参数（其余旧字段仅在数据库里兼容保留）
+ADVANCED_TRACK_DEFS = (
+    ("tracker_score_thr", "补帧置信度阈值",
+     "本地跟踪给非关键帧补框时，ViT 跟踪置信度低于该值算跟丢（0~1，默认 0.20）；"
+     "数值调低跟得更久但更容易跟漂。只影响非关键帧自动补框。"),
+    ("emb_rotations", "外观旋转方向数",
+     "每张裁剪图做旋转平均的方向数（1~16，默认 8）；用于跨帧实例关联与类别一致性校正，"
+     "方向越多越抗旋转误归，但外观特征提取越慢。"),
+)
+
 
 class AiSettingsMixin:
-    """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/跟踪/归并阈值）弹窗。"""
+    """AI 接口设置：大模型接口/提示词配置弹窗与高级参数（遮挡/补帧/外观）弹窗。"""
 
     def open_ai_settings(self):
         px = self._px
@@ -89,7 +99,7 @@ class AiSettingsMixin:
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(anchor="w", padx=px(16),
                                                                  pady=(px(2), 0))
         tk.Label(win, text="说明：本地跟踪用 ViT 跟踪模型（有 NVIDIA GPU 时自动走 CUDA 加速）；"
-                           "跨帧串轨迹用外观模型 + 运动预测；批量遮挡处理与各项阈值可在「高级参数…」里调整。",
+                           "跨帧实例关联用感知哈希 + 外观原型；批量遮挡处理、本地补帧与外观参数可在「高级参数…」里调整。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(520), justify="left").pack(
             anchor="w", padx=px(16), pady=(px(2), 0))
         # 高级参数单独弹窗编辑（不撑高本对话框）
@@ -97,7 +107,7 @@ class AiSettingsMixin:
         adv_row.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
         self._btn(adv_row, "高级参数…", lambda: self._open_track_advanced(win),
                   style="Small.TButton").pack(side="left")
-        tk.Label(adv_row, text="批量遮挡处理 / 跨帧续接 / 外观匹配 / 本地跟踪 / 名称归并阈值",
+        tk.Label(adv_row, text="批量遮挡处理 / 补帧置信度 / 外观旋转方向数",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(8), 0))
         prow = tk.Frame(win, bg=theme.PANEL)
         prow.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
@@ -257,16 +267,16 @@ class AiSettingsMixin:
         win.focus_set()
 
     def _open_track_advanced(self, parent=None):
-        """高级参数独立窗口：批量遮挡 / 跨帧 / 本地跟踪 / 名称归并阈值（单独保存，不撑高主设置框）。"""
+        """高级参数独立窗口：批量遮挡 / 本地补帧 / 外观旋转（只列当前 v2 生效项）。"""
         px = self._px
         win = tk.Toplevel(parent or self.root)
-        win.title("高级参数（遮挡 / 跨帧 / 跟踪 / 归并）")
+        win.title("高级参数（遮挡 / 补帧 / 外观）")
         win.configure(bg=theme.PANEL)
         win.transient(parent or self.root)
         win.resizable(False, False)
         tk.Label(win, text="高级参数", bg=theme.PANEL, fg=theme.TEXT, font=FONT_H).pack(
             anchor="w", padx=px(16), pady=(px(14), px(4)))
-        tk.Label(win, text="默认值适配多数场景；改动保存后，下次盘点按新参数重建轨迹（定位/精看缓存仍会复用）。",
+        tk.Label(win, text="默认值适配多数场景；以下均为当前 v2 流程实际生效的参数，保存后下次标注生效。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(560), justify="left").pack(
             anchor="w", padx=px(16))
         # 批量遮挡处理：与全局风格一致的分段模式按钮（不使用浅色系统 Combobox）
@@ -295,37 +305,26 @@ class AiSettingsMixin:
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(560), justify="left").pack(
             anchor="w", padx=px(16), pady=(px(2), 0))
         tcfg = normalize_track_cfg(cfg_now.get("track_cfg"))
-        adv_defs = [
-            ("track_gap_sec", "跨帧续接（0=不限）", "同一轨迹最多断多少秒仍可续上；填 0 = 一直留在内存里，随时可被外观模型认回"),
-            ("reid_weight", "外观权重 0~1", "配对打分中外观相似度占比，其余给位置/运动预测"),
-            ("reid_match_thr", "仅外观认回阈值", "位置对不上时，外观相似度≥该值才认回同一轨迹"),
-            ("iou_thr", "位置重合 IoU", "框重叠比例≥该值算位置对上（0~1）"),
-            ("dist_thr", "中心位移阈值", "框中心偏移≤画面的该比例算位置对上（0~1）"),
-            ("area_max", "面积比上限", "同一轨迹前后框面积最多相差几倍（1~10）"),
-            ("max_box_area", "最大框面积占比", "单个候选框面积占画面比例超过多少视为整箱/背景大框丢弃（0.05~1.0）"),
-            ("tracker_score_thr", "补帧置信度阈值", "ViT 本地跟踪置信度低于该值算跟丢（0~1）"),
-            ("merge_sim_thr", "同名合并阈值", "同品类名称相似度≥该值自动归并（0~1）"),
-            ("emb_rotations", "外观旋转方向数", "每张裁剪图做旋转平均的方向数（1~16，默认 8）；"
-                                                "方向越多越抗旋转误归，但外观特征提取越慢"),
-        ]
         grid = tk.Frame(win, bg=theme.PANEL)
         grid.pack(fill="x", padx=px(16), pady=(px(10), px(2)))
         tcfg_vars = {}
-        for i, (tk_name, label, tip) in enumerate(adv_defs):
+        for tk_name, label, tip in ADVANCED_TRACK_DEFS:
             cell = tk.Frame(grid, bg=theme.PANEL)
-            cell.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, px(22)), pady=px(4))
-            tk.Label(cell, text=label, bg=theme.PANEL, fg=theme.DIM, font=FONT_S, width=15,
+            cell.pack(fill="x", pady=px(5))
+            top_row = tk.Frame(cell, bg=theme.PANEL)
+            top_row.pack(fill="x")
+            tk.Label(top_row, text=label, bg=theme.PANEL, fg=theme.TEXT, font=FONT_S, width=15,
                      anchor="w").pack(side="left")
             v = tk.StringVar(value=f"{float(tcfg.get(tk_name, TRACK_TUNING_DEFAULTS[tk_name])):g}")
-            e = tk.Entry(cell, textvariable=v, width=7, justify="center", bg=theme.FIELD, fg=theme.TEXT,
+            e = tk.Entry(top_row, textvariable=v, width=7, justify="center", bg=theme.FIELD, fg=theme.TEXT,
                          insertbackground=theme.TEXT, bd=0, relief="flat", highlightthickness=1,
                          highlightbackground=theme.BORDER, highlightcolor=theme.GREEN, font=FONT_S)
             e.pack(side="left", padx=(px(4), 0))
             self._attach_tip(e, tip)
+            tk.Label(cell, text=tip, bg=theme.PANEL, fg=theme.DIM, font=FONT_S,
+                     wraplength=px(540), justify="left").pack(anchor="w", pady=(px(2), 0))
             tcfg_vars[tk_name] = (v, label, tip)
-        tk.Label(win,
-                 text="说明：跨帧续接填 0 = 不限（所有轨迹常驻内存，隔多久都能按外观认回）；填正数 = 最多等多少秒。"
-                      "长间隔认回只靠位置重合或外观相似，不会硬凑；补帧置信度调低跟得更久但更容易跟漂。",
+        tk.Label(win, text="说明：修改并保存后，下次 AI 标注/本地补框按新参数生效；旧版流程的跨帧/归并配置不再在界面展示，如需兼容仍保留在配置中。",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, wraplength=px(560), justify="left").pack(
             anchor="w", padx=px(16), pady=(px(6), 0))
         status = tk.Label(win, text="", bg=theme.PANEL, fg=theme.YELLOW, font=FONT_S, anchor="w")
@@ -352,7 +351,7 @@ class AiSettingsMixin:
             status.configure(text="已填回默认值，点「保存」生效。", fg=theme.DIM)
 
         def _save():
-            new_cfg = {}
+            new_cfg = dict(tcfg)
             for k_, (v_, label_, tip_) in tcfg_vars.items():
                 try:
                     val = float(v_.get().strip())
@@ -375,7 +374,7 @@ class AiSettingsMixin:
                 messagebox.showerror("保存失败", f"高级参数写入数据库失败：{e}", parent=win)
                 return
             self.llm_cfg = self.llm_store.load()
-            self.log("高级参数已保存（遮挡处理/跨帧/跟踪/归并阈值已更新，下次盘点按新参数重建轨迹）")
+            self.log("高级参数已保存（遮挡处理/本地补帧置信度/外观旋转方向数已更新，下次标注生效）")
             _close()
 
         row = tk.Frame(win, bg=theme.PANEL)

@@ -86,6 +86,17 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             self.assertEqual(store.load()["occlusion_mode"], "object")
             db.close()
 
+    def test_advanced_params_only_v2_effective_with_notes(self):
+        from ltcore.config import TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS
+        from trainer_ui.mixins.ai_settings_mixin import ADVANCED_TRACK_DEFS
+        self.assertEqual([d[0] for d in ADVANCED_TRACK_DEFS],
+                         ["tracker_score_thr", "emb_rotations"])
+        for key, label, tip in ADVANCED_TRACK_DEFS:
+            self.assertIn(key, TRACK_TUNING_DEFAULTS)
+            self.assertIn(key, TRACK_TUNING_BOUNDS)
+            self.assertTrue(label)
+            self.assertGreater(len(tip), 15)
+
     def test_version_snapshot_keeps_material_meta(self):
         with tempfile.TemporaryDirectory(prefix="vermeta_") as td:
             root = Path(td) / "p1"
