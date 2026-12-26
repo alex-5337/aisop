@@ -27,6 +27,8 @@ CAPTURE_PROPS = (
     ("exposure", "曝光", "CAP_PROP_EXPOSURE"),
     ("gain", "增益", "CAP_PROP_GAIN"),
 )
+RESOLUTION_CHOICES = ("摄像头默认", "640×360", "640×480", "800×600",
+                      "1280×720", "1280×960", "1920×1080", "2560×1440", "3840×2160")
 
 
 def _new_session_base(out_dir):
@@ -75,6 +77,7 @@ class CameraRecorder:
         self.height = 0
         self.fps = CAMERA_FALLBACK_FPS
         self.backend_used = ""
+        self.control_base = {}
         self.writer = None
         self.out_dir = None
         self._base = ""
@@ -160,6 +163,16 @@ class CameraRecorder:
             except Exception:
                 actual_fps = 0.0
         self.fps = actual_fps if 1.0 <= actual_fps <= CAMERA_MAX_FPS else CAMERA_FALLBACK_FPS
+        self.control_base = {}
+        for key, _label, cv_name in CAPTURE_PROPS:
+            prop = getattr(cv2, cv_name, None)
+            if prop is None:
+                continue
+            try:
+                value = float(cap.get(prop) or 0.0)
+            except Exception:
+                value = 0.0
+            self.control_base[key] = value
 
     def read(self):
         if self.cap is None:
@@ -169,7 +182,36 @@ class CameraRecorder:
             self._pending = None
             return frame
         ok, frame = self.cap.read()
-        return frame if ok else None
+        if ok and frame is not None:
+            self.height, self.width = frame.shape[:2]
+            return frame
+        return None
+
+    def apply_live(self, fps=None, offsets=None):
+        """不重连直接调整摄像头参数用于实时预览：帧率绝对值，图像参数相对打开时基准值偏移。"""
+        if self.cap is None:
+            raise RuntimeError("摄像头尚未打开")
+        import cv2
+        if fps:
+            try:
+                self.cap.set(cv2.CAP_PROP_FPS, float(fps))
+            except Exception:
+                pass
+            try:
+                actual = float(self.cap.get(cv2.CAP_PROP_FPS) or 0)
+                if 1.0 <= actual <= CAMERA_MAX_FPS:
+                    self.fps = actual
+            except Exception:
+                pass
+        for key, offset in (offsets or {}).items():
+            prop = getattr(cv2, "CAP_PROP_" + str(key).upper(), None)
+            if prop is None:
+                continue
+            base = float(self.control_base.get(key, 0.0))
+            try:
+                self.cap.set(prop, base + float(offset))
+            except Exception:
+                pass
 
     def start_recording(self, out_dir):
         if self.cap is None:

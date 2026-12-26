@@ -160,6 +160,37 @@ class TestCameraRecorder(unittest.TestCase):
                              cv2.VideoWriter_fourcc(*"MJPG"))
             rec.close()
 
+    def test_apply_live_updates_fps_and_control_offsets(self):
+        import cv2
+
+        class LiveCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.calls = {}
+
+            def set(self, prop, value):
+                self.calls[prop] = value
+                return True
+
+        cap = LiveCap()
+        with mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(0)
+            cap.calls.clear()
+            rec.apply_live(fps=20, offsets={"brightness": 15, "exposure": -5})
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 20.0)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 15.0)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5.0)
+            rec.close()
+
+    def test_resolution_parse_and_label(self):
+        from trainer_ui.camera_dialog_utils import parse_resolution, resolution_label
+        self.assertEqual(parse_resolution("1280×720"), (1280, 720))
+        self.assertEqual(parse_resolution("摄像头默认"), (0, 0))
+        self.assertEqual(resolution_label(0, 0), "摄像头默认")
+        self.assertEqual(resolution_label(1920, 1080), "1920×1080")
+
     def test_list_camera_devices_names_and_prefers_usb(self):
         names = ["HD Webcam", "GESOBYTE C950Ultra", "IR Camera"]
         with mock.patch.object(cam, "_dshow_camera_names", return_value=names):
