@@ -210,6 +210,13 @@ class DatasetMixin:
             self.material_descs = {m["name"]: m["descr"] for m in mats}
             self.material_metas = {m["name"]: (m.get("meta") or {}) for m in mats
                                    if m.get("meta")}
+            # 历史导入/恢复版本的物料 kind 可能未登记词表：加载时自愈，避免大量显示未定品类
+            try:
+                added_kinds = self._sync_material_kinds_to_vocab()
+                if added_kinds:
+                    self.log(f"已把 {len(added_kinds)} 个物料品类补登记到项目品类词表")
+            except Exception:
+                pass
             if self.classes and read_classes(d) != self.classes:
                 write_classes(d, self.classes)  # classes.txt 随数据库统一清单同步
         else:

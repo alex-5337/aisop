@@ -86,6 +86,51 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             self.assertEqual(store.load()["occlusion_mode"], "object")
             db.close()
 
+    def test_imported_material_kinds_registered_to_vocab(self):
+        from ltcore.llm_v2 import normalize_kind
+        from trainer_ui.mixins.material_io_mixin import MaterialIoMixin
+
+        class FakeStore:
+            def __init__(self):
+                self.vocab = ["工具", "管", "盒"]  # 预设种子，缺少“标准件/成品”等导入词
+
+            def kind_vocab(self, _pid):
+                return list(self.vocab)
+
+            def kind_vocab_add(self, _pid, name):
+                if name in self.vocab:
+                    return False
+                self.vocab.append(name)
+                return True
+
+        class Fake:
+            project_root = Path("D:/diy/aisop/output/projects/p1")
+            project_store = FakeStore()
+            classes = ["L1", "L2", "L3", "L4", "L5"]
+            material_metas = {
+                "L1": {"kind": "标准件"},
+                "L2": {"kind": "零件"},
+                "L3": {"kind": "成品"},
+                "L4": {"kind": "标准件"},
+                "L5": {"kind": "其他"},
+            }
+
+            def _project_id(self):
+                return "p1"
+
+            _sync_material_kinds_to_vocab = MaterialIoMixin._sync_material_kinds_to_vocab
+
+        f = Fake()
+        added = f._sync_material_kinds_to_vocab()
+        self.assertEqual(sorted(added), sorted(["标准件", "零件", "成品"]))
+        self.assertNotIn("其他", f.project_store.vocab)
+        for n in ("L1", "L2", "L3", "L4"):
+            self.assertTrue(normalize_kind(f.material_metas[n]["kind"], n,
+                                           f.project_store.vocab))
+        # 占位词仍留未定，等待人工/AI 判定
+        self.assertEqual(normalize_kind(f.material_metas["L5"]["kind"], "L5",
+                                        f.project_store.vocab), "")
+
     def test_advanced_params_only_v2_effective_with_notes(self):
         from ltcore.config import TRACK_TUNING_BOUNDS, TRACK_TUNING_DEFAULTS
         from trainer_ui.mixins.ai_settings_mixin import ADVANCED_TRACK_DEFS

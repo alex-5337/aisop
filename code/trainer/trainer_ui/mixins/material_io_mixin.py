@@ -2,7 +2,7 @@
 
 import json
 import time
-from ltcore.llm_v2 import build_hierarchy, normalize_kind
+from ltcore.llm_v2 import build_hierarchy, is_valid_new_kind, normalize_kind
 from ltcore.media import MATERIAL_TEMPLATE_NAME, read_material_entries, write_classes, write_data_yaml, write_material_template
 from ltcore.paths import safe_dir_name
 from pathlib import Path
@@ -11,6 +11,37 @@ from tkinter import filedialog, messagebox
 
 class MaterialIoMixin:
     """物料清单持久化与清理：清单导入/导出、保存与 data.yaml、品类词表与派生文件清理。"""
+
+    def _sync_material_kinds_to_vocab(self):
+        """把物料表里已使用但尚未登记到项目品类词表的合法 kind 登记进去。
+
+        导入物料清单/旧版本恢复后物料 kind 可能没进词表，会导致物料树大量落入
+        「未定品类（待判定）」；这里按需补登记（非法占位词不登记，仍留待判定）。
+        返回本次新增登记的品类词列表。"""
+        pid = self._project_id() if self.project_root is not None else None
+        if not pid:
+            return []
+        added = []
+        try:
+            vocab = set(self.project_store.kind_vocab(pid))
+            for c in self.classes:
+                raw = str((self.material_metas.get(c) or {}).get("kind", "") or "").strip()
+                if not raw or raw in vocab:
+                    continue
+                k = normalize_kind(raw, c, list(vocab))
+                if not k:
+                    k = raw if is_valid_new_kind(raw) else ""
+                if not k:
+                    continue
+                if self.project_store.kind_vocab_add(pid, k):
+                    added.append(k)
+                    vocab.add(k)
+        except Exception as e:
+            try:
+                self.log(f"登记物料品类词表失败：{e}")
+            except Exception:
+                pass
+        return added
 
     def _prune_unused_kinds(self):
         """物料删除/合并后，清理品类词表里已无物料使用的词（不再保留「其他」兜底桶）。"""
@@ -268,10 +299,14 @@ class MaterialIoMixin:
                 self.material_descs[n] = desc_in.get(n, "")
                 self.material_metas.setdefault(n, {})
             self.counts.extend([0] * len(added))
-        if added or desc_changed or meta_changed:
+        added_kinds = self._sync_material_kinds_to_vocab()
+        if added or desc_changed or meta_changed or added_kinds:
             self.save_classes(silent=True)
             if added:
                 self._refresh_counts()
+                self._refresh_classes()
+                self._refresh_status()
+            elif added_kinds:
                 self._refresh_classes()
                 self._refresh_status()
         if self.project_root is not None:
@@ -279,7 +314,8 @@ class MaterialIoMixin:
         self.log(f"导入物料清单：共 {len(names)} 个，新增 {len(added)} 个"
                  + (f"，已存在 {existing} 个" if existing else "")
                  + ("，更新说明 %d 个" % len(desc_in) if desc_changed else "")
-                 + ("，导入本体元数据 %d 个" % meta_changed if meta_changed else ""))
+                 + ("，导入本体元数据 %d 个" % meta_changed if meta_changed else "")
+                 + (f"，登记品类 {len(added_kinds)} 个" if added_kinds else ""))
 
     def export_material_template(self):
         """导出物料清单模板（xlsx；预填现有物料，可直接增改后回导）。"""
