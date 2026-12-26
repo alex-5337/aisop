@@ -24,7 +24,9 @@ from ..config import (
     effective_kind_vocab,
     is_invalid_kind,
     is_valid_new_kind,
+    material_meta,
     normalize_track_cfg,
+    single_kind,
 )
 from .prompts import (
     DETECT_MISS_PROMPT,
@@ -90,7 +92,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     existing_names = list(dict.fromkeys(
         [str(x).strip() for x in (existing_classes or []) if str(x).strip()]))
     existing_desc = dict(existing_desc or {})
-    existing_meta = dict(existing_meta or {})
+    existing_meta = {name: material_meta(mt) for name, mt in (existing_meta or {}).items()}
     if not images:
         hierarchy = build_hierarchy(existing_names, existing_meta, kinds_in)
         return {"names": list(existing_names), "desc": {}, "meta": {}, "aliases": {},
@@ -410,12 +412,12 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             if k not in kinds_final:
                 kinds_final.append(k)
         if not k:
-            bk = str(e.get("bucket_kind") or "").strip()
+            bk = single_kind(e.get("bucket_kind"))
             if bk and not is_invalid_kind(bk):
                 k = bk
         if k:
             meta["kind"] = k
-        elif meta.get("kind") and is_invalid_kind(meta.get("kind")):
+        elif meta.get("kind"):
             meta.pop("kind", None)
         if members:
             agg = summarize_meta(members)

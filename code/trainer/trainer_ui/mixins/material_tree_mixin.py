@@ -1,7 +1,6 @@
 """物料树展示与拖动：品类分组树刷新、选中/双击/计数点击、拖动排序与改归品类。"""
 
 import tkinter as tk
-from ltcore.config import KIND_LEVEL_NAMES, split_kind_path
 from ltcore.llm_v2 import normalize_kind
 
 from .. import theme
@@ -9,15 +8,7 @@ from ..theme import class_color
 
 
 class MaterialTreeMixin:
-    """物料树展示与拖动：品类（大类/中类/小类）→ 物料四级树、选中、拖动排序与改归品类。"""
-
-    def _iter_leaf_iids(self, node):
-        tree = self.class_tree
-        for child in tree.get_children(node):
-            if str(child).startswith("kind:"):
-                yield from self._iter_leaf_iids(child)
-            else:
-                yield str(child)
+    """物料树展示与拖动：品类 → 物料两级树、选中、拖动排序与改归品类。"""
 
     def _refresh_classes(self):
         if getattr(self, "_cls_drag", None) and self._cls_drag.get("active"):
@@ -33,72 +24,18 @@ class MaterialTreeMixin:
             k = normalize_kind((self.material_metas.get(c) or {}).get("kind", ""), c, kinds)
             groups.setdefault(k, []).append(i)
         tree.tag_configure("kindnode", foreground=theme.DIM)
-        node_ids = {}
-
-        def ensure_nodes(parts):
-            parent = ""
-            prefix = []
-            for depth, seg in enumerate(parts):
-                prefix.append(seg)
-                iid = "kind:" + "/".join(prefix)
-                if iid not in node_ids:
-                    if len(parts) == 1:
-                        level = "品类"
-                    else:
-                        level = KIND_LEVEL_NAMES[depth] if depth < len(KIND_LEVEL_NAMES) else ""
-                    text = f"{seg}（0）"
-                    if level:
-                        text = f"{level}：{seg}（0）"
-                    node_ids[iid] = tree.insert(
-                        parent, "end", iid=iid, text=text,
-                        open=open_state.get(iid, True), tags=("kindnode",))
-                parent = iid
-            return parent
-
-        def count_materials(node):
-            total = 0
-            for child in tree.get_children(node):
-                if str(child).startswith("kind:"):
-                    total += count_materials(child)
-                else:
-                    total += 1
-            return total
-
         for k in sorted(groups, key=lambda x: (x == "", x)):
             idxs = groups[k]
-            if k:
-                parts = split_kind_path(k)
-                parent = ensure_nodes(parts) if parts else ""
-                if not parent:
-                    iid = "kind:"
-                    if iid not in node_ids:
-                        node_ids[iid] = tree.insert(
-                            "", "end", iid=iid, text="未定品类（待判定）（0）",
-                            open=open_state.get(iid, True), tags=("kindnode",))
-                    parent = iid
-            else:
-                iid = "kind:"
-                if iid not in node_ids:
-                    node_ids[iid] = tree.insert(
-                        "", "end", iid=iid, text="未定品类（待判定）（0）",
-                        open=open_state.get(iid, True), tags=("kindnode",))
-                parent = iid
+            parent = "kind:" + k
+            title = f"品类：{k}" if k else "未定品类（待判定）"
+            tree.insert("", "end", iid=parent, text=f"{title}（{len(idxs)}）",
+                        open=open_state.get(parent, True), tags=("kindnode",))
             for i in idxs:
                 n = self.counts[i] if i < len(self.counts) else 0
                 tree.insert(parent, "end", iid=str(i),
                             text=f"{i + 1:>2}  {self.classes[i]}    {n}", tags=(f"cls{i}",))
                 tree.tag_configure(f"cls{i}", foreground=class_color(i))
 
-        def fill_text(iid):
-            txt = tree.item(iid, "text")
-            base = txt.split("（", 1)[0]
-            tree.item(iid, text=f"{base}（{count_materials(iid)}）")
-            for child in tree.get_children(iid):
-                if str(child).startswith("kind:"):
-                    fill_text(child)
-        for iid in tree.get_children():
-            if str(iid).startswith("kind:"):
-                fill_text(iid)
         keep = [str(i) for i in sel_idx if 0 <= i < len(self.classes)]
         if not keep and 0 <= self.sel_class < len(self.classes):
             keep = [str(self.sel_class)]
@@ -110,12 +47,12 @@ class MaterialTreeMixin:
         self._refresh_class_ref()
 
     def _tree_sel_indices(self):
-        """树选中项 → 物料索引：叶节点直接取索引，品类节点递归展开其全部物料。"""
+        """树选中项 → 物料索引：叶节点直接取索引，品类节点选中其下全部物料。"""
         out = []
         for iid in self.class_tree.selection():
             iid = str(iid)
             if iid.startswith("kind:"):
-                out.extend(int(c) for c in self._iter_leaf_iids(iid))
+                out.extend(int(c) for c in self.class_tree.get_children(iid))
             elif iid.isdigit():
                 out.append(int(iid))
         return sorted(set(out))
@@ -126,7 +63,7 @@ class MaterialTreeMixin:
         leaves = []
         for node in tree.get_children():
             if str(node).startswith("kind:"):
-                leaves.extend(self._iter_leaf_iids(node))
+                leaves.extend(tree.get_children(node))
             else:
                 leaves.append(str(node))
         if not leaves:
@@ -235,7 +172,7 @@ class MaterialTreeMixin:
         rekind = []
         order = []
         for top in tree.get_children():
-            leaves = list(self._iter_leaf_iids(top)) if str(top).startswith("kind:") else [str(top)]
+            leaves = tree.get_children(top) if str(top).startswith("kind:") else [str(top)]
             for c in leaves:
                 if not c.isdigit():
                     continue
@@ -244,7 +181,7 @@ class MaterialTreeMixin:
                 parent = str(tree.parent(c))
                 word = ""
                 if parent.startswith("kind:") and parent != "kind:":
-                    word = parent.split(":", 1)[1].replace("/", "-")
+                    word = parent.split(":", 1)[1]
                 name = self.classes[idx]
                 meta = self.material_metas.setdefault(name, {})
                 if word and normalize_kind(meta.get("kind", ""), name, kinds) != word:

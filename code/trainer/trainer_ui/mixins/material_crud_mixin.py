@@ -259,7 +259,7 @@ class MaterialCrudMixin:
         name_var, name_ent = _field(2, "物料名称", name)
         desc_var, _ = _field(3, "说明（可选）", desc)
         hint_map = {
-            "kind": "品类路径：大类-中类-小类（如 机械件-紧固件-螺钉）",
+            "kind": "品类（如轴承、螺钉、线缆）",
             "material": "材质（如 纸质 / 塑料 / 金属 / 泡沫）",
             "form": "形态（如 方形 / 长条形 / 圆柱形 / 片状）",
             "structure": "结构（如 带盖 / 带孔 / 折叠 / 捆扎，可空）",
@@ -318,8 +318,8 @@ class MaterialCrudMixin:
                         and not is_valid_new_kind(kind_val))):
                 messagebox.showwarning(
                     "品类无效",
-                    "品类须填写大类-中类-小类三级路径（每段 2~4 字，用 - 连接，如 机械件-紧固件-螺钉；"
-                    "旧单段品类词仍兼容），不能为空或“其他/未知/未分类”。",
+                    "请选择或填写一个具体品类，如「轴承」。新品类限 2~8 位中文、字母或数字，"
+                    "不能留空或使用「其他」「未知」「未分类」。",
                     parent=win)
                 if "kind" in meta_vars:
                     combo = None

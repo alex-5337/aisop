@@ -17,6 +17,7 @@ from ..config import (
     effective_kind_vocab,
     is_invalid_kind,
     is_valid_new_kind,
+    single_kind,
 )
 
 
@@ -180,11 +181,10 @@ def normalize_kind(raw, name="", kinds=None):
     r = str(raw or "").strip()
     if not r or is_invalid_kind(r):
         return ""
+    if "-" in r:
+        return single_kind(r)
     if r in vocab:
         return r
-    # 四级命名的品类路径（大类-中类-小类）整体保留，不能被单段预设子串拆回单层
-    if "-" in r:
-        return r if is_valid_new_kind(r) else ""
     for syn, tgt in ONTOLOGY_KIND_SYNONYMS.items():
         if tgt in vocab and (syn in r or (name and name.endswith(syn))):
             return tgt
@@ -202,7 +202,7 @@ def normalize_kind(raw, name="", kinds=None):
 
 
 def build_hierarchy(names, meta, kinds=None):
-    """is-a 层级：物料 → 品类 → 类。确定性构建，零额外 LLM 成本。
+    """品类 → 物料两级分组。确定性构建，零额外 LLM 成本。
 
     返回 {"parent": {类: 品类}, "groups": {品类: [类…]}, "ungrouped": [类…]}；
     归一不命中（kind 为空/兜底词/不在词表）的类进 ungrouped，等待修复或复核。
@@ -222,7 +222,7 @@ def build_hierarchy(names, meta, kinds=None):
 def propose_new_kinds(names, meta, kinds=None):
     """词表未覆盖时自主判定新品类词（确定性规则，无 LLM、无随机）。
 
-    对归一不命中的类：优先取模型原始 kind（2~4 字、具体、非类名），
+    对归一不命中的类：优先取模型原始 kind（2~8 位、具体、非类名），
     否则取类名末 2 字（命名规则保证 name 以品类词结尾）。返回去重后的新词列表。
     """
     vocab = set(effective_kind_vocab(kinds))

@@ -1,6 +1,7 @@
 """标注版本仓储 Mixin。"""
 
 from ._common import _now
+from ..config import material_meta
 
 class ProjectVersionsMixin:
     """标注版本仓储。"""
@@ -8,7 +9,7 @@ class ProjectVersionsMixin:
     def version_create(self, pid, name, note, classes, labels, image_count, box_count,
                        model_path="", metas=None):
         """classes=[(name,descr)…]（顺序=标签索引），labels={相对labels路径: 文本}。返回版本号。
-        metas 为 {name: 本体元数据 dict}（可选，保存 kind 品类路径等）。"""
+        metas 为 {name: 本体元数据 dict}（可选，保存品类和物料属性）。"""
         import json as _json
         metas = metas or {}
         with self.db.transaction() as c:
@@ -20,7 +21,7 @@ class ProjectVersionsMixin:
                  model_path or ""))
             vid = cur.lastrowid
             for i, (n, d) in enumerate(classes):
-                meta = metas.get(n) or {}
+                meta = material_meta(metas.get(n))
                 c.execute("INSERT INTO project_version_classes(version_id, position, name, descr, meta) "
                           "VALUES(?,?,?,?,?)", (vid, i, n, d or "",
                                                 _json.dumps(meta, ensure_ascii=False)))
@@ -58,7 +59,7 @@ class ProjectVersionsMixin:
                 except Exception:
                     mt = {}
                 if isinstance(mt, dict) and mt:
-                    metas[r["name"]] = mt
+                    metas[r["name"]] = material_meta(mt)
         except Exception:
             metas = {}
         labels = {r["path"]: r["content"] for r in self.db.query(

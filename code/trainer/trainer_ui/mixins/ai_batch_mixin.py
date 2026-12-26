@@ -301,9 +301,9 @@ class AiBatchMixin:
             return
         view_all = self._ai_view_mode() == "all"
         if auto_add:
-            mode_desc = ("新流程：全部帧找框（含大类-中类-小类品类路径与属性）→ 轨迹命名 → 同品类合并生成规范物料"
+            mode_desc = ("全部帧找框并判断品类 → 物料命名 → 合并同类物料"
                          if view_all else
-                         "新流程：关键帧找框（含大类-中类-小类品类路径与属性）→ 非关键帧本地跟踪补框 → 轨迹命名 → 同品类合并生成规范物料")
+                         "关键帧找框并判断品类 → 非关键帧本地跟踪补框 → 物料命名 → 合并同类物料")
         else:
             mode_desc = f"新流程：按现有物料清单（{len(self.classes)} 个物料）归入，不新增物料"
         keyframes_snapshot = self._project_keyframes()

@@ -95,16 +95,6 @@ KIND_GENERIC_WORDS = frozenset({
     "包装物", "包装辅材", "包装材料", "包装件",
 })
 _KIND_WORD_RE = _re.compile(r"^[\u4e00-\u9fffA-Za-z0-9]{2,8}$")
-KIND_PATH_SEP = "-"
-KIND_LEVEL_NAMES = ("大类", "中类", "小类")  # 三级合称品类，叶子是物料
-
-
-def split_kind_path(word):
-    """品类路径 → 层级列表；兼容旧单段词（视为一级）。最多三级：大类-中类-小类。"""
-    s = str(word or "").strip()
-    if not s:
-        return []
-    return [p.strip() for p in s.split(KIND_PATH_SEP) if p.strip()][:3]
 
 
 def is_invalid_kind(word):
@@ -112,7 +102,9 @@ def is_invalid_kind(word):
     return (not w) or w in KIND_INVALID_WORDS or w in KIND_GENERIC_WORDS
 
 
-def _valid_kind_segment(seg):
+def is_valid_new_kind(word):
+    """新增品类只接受一个 2~8 位的具体品类词。"""
+    seg = str(word or "").strip()
     if not _KIND_WORD_RE.match(seg) or is_invalid_kind(seg):
         return False
     if "色" in seg:
@@ -120,24 +112,31 @@ def _valid_kind_segment(seg):
     return not seg.endswith(("状", "形", "的"))
 
 
-def is_valid_new_kind(word):
-    """新品类是否可用：通用 2~8 位中文/字母/数字单段词，或「大类-中类-小类」三级路径。"""
+def single_kind(word):
+    """只转换旧品类字段，物料名和型号中的连字符不参与拆分。"""
     w = str(word or "").strip()
-    if not w:
-        return False
-    if KIND_PATH_SEP in w:
-        parts = split_kind_path(w)
-        if len(parts) != 3 or len(parts) != len(w.split(KIND_PATH_SEP)):
-            return False
-        return all(_valid_kind_segment(p) for p in parts)
-    return _valid_kind_segment(w)
+    if "-" not in w:
+        return w
+    parts = [part.strip() for part in w.split("-")]
+    if len(parts) != 3 or not all(parts):
+        return ""
+    leaf = parts[-1]
+    return leaf if is_valid_new_kind(leaf) or leaf in ONTOLOGY_KIND_PRESETS else ""
+
+
+def material_meta(meta):
+    """旧项目和版本在读写边界折叠品类，其余物料属性原样保留。"""
+    out = dict(meta or {})
+    if "kind" in out:
+        out["kind"] = single_kind(out["kind"])
+    return out
 
 
 def effective_kind_vocab(kinds=None):
     """当前可用品类全词表 = 兼容预设词 + 项目动态词表（过滤非法词），保序去重。"""
     out = []
     for k in list(ONTOLOGY_KIND_PRESETS) + list(kinds or []):
-        k = str(k or "").strip()
+        k = single_kind(k)
         if k and not is_invalid_kind(k) and k not in out:
             out.append(k)
     return out
@@ -145,9 +144,8 @@ ONTOLOGY_GUIDE = (
     "物料元数据按本体论定义，分本质属性与偶然属性：\n"
     "【本质属性】（决定“是什么类”，跨照片、跨视角稳定，用于命名与同类判定；"
     "每项都要写具体细节，不能只写笼统单字，细节越充分越能区分相近物料）\n"
-    "- kind 品类（大类-中类-小类三级路径，大类/中类/小类统称品类）："
-    "按四级命名「大类-中类-小类-物料」，kind 写前三级，叶级目标叫物料不叫类；"
-    "三段各 2~8 字（中文/字母/数字）用 - 连接（如 机械件-紧固件-螺钉），也兼容旧单段 2~8 字词；"
+    "- kind 只填单个品类词，按「品类 → 物料」两级组织。"
+    "例如品类为「轴承」，物料名为「深沟球轴承」。新品类用 2~8 位中文、字母或数字，不拼接层级；"
     "品类词由项目物料清单/本次识别动态确定，不限定行业（旧包装预设词仅兼容保留，不代表项目必须使用）；"
     "绝不能用“其他”“未知”“未分类”或留空，不要用“物料”“物体”“物品”这类空词；\n"
     "- material 材质/属性：写对象本身的材质或稳定属性（不限定行业），如金属、塑料、木材、纸张、玻璃、"

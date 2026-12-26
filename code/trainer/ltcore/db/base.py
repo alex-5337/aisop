@@ -9,8 +9,10 @@ from pathlib import Path
 from ..config import DEFAULT_WORKERS, ONTOLOGY_FIELDS, UNLIMITED
 
 from ._common import _json_obj
+from .kind_migration import migrate_kind_paths
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
+_LEGACY_SCHEMA_VERSION = 26
 
 
 class Database:
@@ -64,22 +66,24 @@ class Database:
         version = c.execute("PRAGMA user_version").fetchone()[0]
         if version >= SCHEMA_VERSION:
             return
-        c.execute("PRAGMA foreign_keys=OFF")
-        self._ensure_llm_config(c)
-        self._ensure_projects(c)
-        self._ensure_imports(c)
-        self._ensure_manifests(c)
-        self._ensure_materials(c)
-        self._ensure_kind_vocab(c)
-        self._ensure_video_keys(c)
-        self._ensure_videos(c)
-        self._ensure_keyframe_overrides(c)
-        self._ensure_annotation_versions(c)
-        self._ensure_inventory_cache(c)
-        self._ensure_app_state(c)
-        self._drop_orphans(c)
-        c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        c.commit()
+        if version < _LEGACY_SCHEMA_VERSION:
+            c.execute("PRAGMA foreign_keys=OFF")
+            self._ensure_llm_config(c)
+            self._ensure_projects(c)
+            self._ensure_imports(c)
+            self._ensure_manifests(c)
+            self._ensure_materials(c)
+            self._ensure_kind_vocab(c)
+            self._ensure_video_keys(c)
+            self._ensure_videos(c)
+            self._ensure_keyframe_overrides(c)
+            self._ensure_annotation_versions(c)
+            self._ensure_inventory_cache(c)
+            self._ensure_app_state(c)
+            self._drop_orphans(c)
+        with self.transaction() as conn:
+            migrate_kind_paths(conn)
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @staticmethod
     def _ensure_llm_config(c):

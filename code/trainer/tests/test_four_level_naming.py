@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""四级命名回归：大类-中类-小类-物料 路径校验/归一、导入导出表、版本元数据、遮挡设置持久化。"""
+r"""旧四级数据兼容回归：品类与物料、导入导出表、版本元数据、遮挡设置持久化。"""
 from __future__ import annotations
 
 import sys
@@ -19,19 +19,18 @@ from ltcore.projects.versions import ProjectVersionsMixin  # noqa: E402
 
 
 class TestKindPathNaming(unittest.TestCase):
-    def test_normalize_kind_preserves_three_level_path(self):
-        # 即使词表里有单段「螺钉」，也不能把完整路径拆回单层
+    def test_normalize_kind_uses_legacy_minor(self):
         self.assertEqual(llm_v2.normalize_kind("机械件-紧固件-螺钉", "", ["螺钉", "盒"]),
-                         "机械件-紧固件-螺钉")
-        self.assertEqual(llm_v2.is_valid_new_kind("机械件-紧固件-螺钉"), True)
+                         "螺钉")
+        self.assertFalse(llm_v2.is_valid_new_kind("机械件-紧固件-螺钉"))
         self.assertEqual(llm_v2.normalize_kind("机械件-紧固件", "", ["螺钉"]), "")
 
-    def test_hierarchy_keeps_full_path(self):
+    def test_hierarchy_keeps_only_minor(self):
         h = llm_v2.build_hierarchy(
             ["十字槽螺钉"],
             {"十字槽螺钉": {"kind": "机械件-紧固件-螺钉"}},
             ["机械件-紧固件-螺钉"])
-        self.assertEqual(h["parent"]["十字槽螺钉"], "机械件-紧固件-螺钉")
+        self.assertEqual(h["parent"]["十字槽螺钉"], "螺钉")
         self.assertEqual(h["ungrouped"], [])
 
 
@@ -48,7 +47,7 @@ class TestFourLevelSpreadsheet(unittest.TestCase):
             name, desc, meta = entries[0]
             self.assertEqual(name, "十字槽螺钉")
             self.assertEqual(desc, "测试说明")
-            self.assertEqual(meta["kind"], "机械件-紧固件-螺钉")
+            self.assertEqual(meta["kind"], "螺钉")
             self.assertEqual(meta["material"], "33 金属制品|钢")
 
     def test_export_template_roundtrip_four_level_and_legacy(self):
@@ -62,8 +61,9 @@ class TestFourLevelSpreadsheet(unittest.TestCase):
                                           {"十字槽螺钉": "说明1", "旧物料": "说明2"}, metas)
             entries = read_material_entries(out)
             self.assertEqual([e[0] for e in entries], ["十字槽螺钉", "旧物料"])
-            self.assertEqual(entries[0][2]["kind"], "机械件-紧固件-螺钉")
-            # 旧单段词回填到小类，导入仍保持单段兼容
+            self.assertEqual(out.read_text("utf-8-sig").splitlines()[0],
+                             "物料名称,品类,材质,形态,结构,用途,说明（可选）")
+            self.assertEqual(entries[0][2]["kind"], "螺钉")
             self.assertEqual(entries[1][2]["kind"], "螺钉")
 
 
@@ -217,7 +217,7 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
 
         f = Fake()
         added = f._sync_material_kinds_to_vocab()
-        self.assertEqual(set(added), {"寻回犬", "动物-犬类-边境牧羊犬", "犬种"})
+        self.assertEqual(set(added), {"寻回犬", "边境牧羊犬", "犬种"})
         for name in f.classes:
             self.assertTrue(normalize_kind(f.material_metas[name]["kind"], name,
                                            f.project_store.vocab))
@@ -266,7 +266,7 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
         # 占位词仍留未定，等待人工/AI 判定
         self.assertEqual(normalize_kind(f.material_metas["L5"]["kind"], "L5",
                                         f.project_store.vocab), "")
-        self.assertEqual(self._schema_version(), 26)
+        self.assertEqual(self._schema_version(), 27)
 
     @staticmethod
     def _schema_version():
@@ -305,8 +305,8 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
             classes, descs, metas = proj.restore_version(root, vid)
             self.assertEqual(classes, ["十字槽螺钉"])
             self.assertEqual(descs["十字槽螺钉"], "说明")
-            self.assertEqual(metas["十字槽螺钉"]["kind"], "机械件-紧固件-螺钉")
-            self.assertEqual(store.get_materials("p1")[0]["meta"]["kind"], "机械件-紧固件-螺钉")
+            self.assertEqual(metas["十字槽螺钉"]["kind"], "螺钉")
+            self.assertEqual(store.get_materials("p1")[0]["meta"]["kind"], "螺钉")
             db.close()
 
 

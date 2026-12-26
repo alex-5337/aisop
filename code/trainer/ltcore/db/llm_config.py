@@ -1,14 +1,23 @@
 """大模型接口配置仓储（单行表，API Key 以 DPAPI 加密存储）。"""
 
+import hashlib
 import json
 
 from ..config import CONSOLIDATE_PROMPT, DEFAULT_AI_PROMPT, DEFAULT_KEYFRAME_THR, DEFAULT_LLM_BASE, DEFAULT_LLM_MODEL, DEFAULT_WORKERS, INVENTORY_PROMPT, LOCATE_PROMPT, MAX_WORKERS, TRACK_TUNING_DEFAULTS, UNLIMITED, normalize_track_cfg
 from ..security import decrypt_secret, encrypt_secret
 
+# 仅替换与上一版预设完全一致的正文，用户编辑过的提示词保留。
+_OLD_PROMPT_HASHES = {
+    "v2_detect_prompt": "7ce6f621da4b6e52e24fc0ca5cc6192f916a26561aa3340d7e9827914d1f39b2",
+    "v2_miss_prompt": "d9767bef5b79f5ce1bedff816d6f53f21d46a1c9e6498bf5f7fa8fe503846652",
+    "v2_track_name_prompt": "05d1fa7b1766a8a7e73a4f44bab6d688e0e8b2f894cab9eeb59f09880373e680",
+    "v2_kind_merge_prompt": "da76c63b4e9ec6b09d0f8dd0343de3ecbb9cd7cf9586bb9230f561807fa6b5ed",
+}
+
 
 def _v2_prompt_defaults():
     """v2 四类当前生效提示词的代码内置默认（首次加载时写入数据库）。"""
-    from ..llm_v2.prompts import (
+    from ..llm_v2 import (
         DETECT_MISS_PROMPT,
         DETECT_PROMPT,
         KIND_GROUP_MERGE_PROMPT,
@@ -60,7 +69,8 @@ class LlmConfigStore:
         if not (0.05 <= anchor_sec <= 10.0):
             anchor_sec = 0.25
         v2_vals = {k: str(row[k] or "").strip() for k in v2_defaults}
-        missing = [k for k, v in v2_vals.items() if not v]
+        missing = [k for k, v in v2_vals.items()
+                   if not v or hashlib.sha256(v.encode("utf-8")).hexdigest() == _OLD_PROMPT_HASHES[k]]
         if missing:
             # v2 提示词以数据库为存放地：老库/空值首次加载时写入代码内置默认
             for k in missing:

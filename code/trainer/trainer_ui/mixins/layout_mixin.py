@@ -392,7 +392,7 @@ class LayoutMixin:
                        ).grid(row=0, column=5, sticky="ew", padx=(px(2), 0))
         self._icon_btn(row, "≣",
                        lambda: self._show_kind_vocab_win(self.root, self._refresh_classes),
-                       "品类维护（增删改合并品类路径；物料树按大类-中类-小类-物料四级分组）"
+                       "维护品类词表，物料树按「品类 → 物料」两级分组"
                        ).grid(row=0, column=6, sticky="ew", padx=(px(2), 0))
         lf2 = tk.Frame(mat, bg=theme.PANEL)
         lf2.pack(fill="both", expand=True, padx=px(12), pady=(px(6), px(2)))
@@ -417,7 +417,7 @@ class LayoutMixin:
         self.class_tree.bind("<ButtonRelease-1>", self._class_drag_release, add="+")
         self._attach_tip(
             self.class_tree,
-            "物料树（品类：大类→中类→小类 → 物料）：单击选中，点品类节点选中其下全部物料，双击物料编辑属性；"
+            "物料树按「品类 → 物料」分组。点击品类选中其下全部物料，双击物料编辑属性。"
             "按住 Ctrl / Shift 点击可多选，Ctrl+A 可全选，"
             "多选后配合上方「合并」按钮合并同物异名物料或「删除」按钮批量删除；"
             "「复制」按钮可复制选中物料；上下拖动可调整顺序，拖到其他品类分组即改归属")

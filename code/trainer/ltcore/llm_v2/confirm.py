@@ -101,7 +101,7 @@ def build_obs(images, dets, rel):
 def merge_kinds(obs, kind_list, kinds_new, on_log=None):
     """阶段一 C：合并品类——把模型给的品类词归并到统一品类词表。
 
-    同义词/包含关系按词表归一（如 包裹→包、塑料件→配件），新的 2~4 字具体品类词
+    同义词/包含关系按词表归一（如 包裹→包、塑料件→配件），新的 2~8 字具体品类词
     自动收录；无法归并的记复核，不再二次调用模型。返回 (归并成功框数, 无法归并框数)。
     """
     merged_ok = merged_fail = 0
@@ -110,11 +110,11 @@ def merge_kinds(obs, kind_list, kinds_new, on_log=None):
         k = normalize_kind(raw, "", kind_list)
         if not k and is_valid_new_kind(raw):
             k = str(raw).strip()
+        if k:
             if k not in kind_list:
                 kind_list.append(k)
-            if k not in kinds_new:
-                kinds_new.append(k)
-        if k:
+                if k not in kinds_new:
+                    kinds_new.append(k)
             o["kind"] = k
             o["meta"]["kind"] = k
             merged_ok += 1

@@ -1,4 +1,4 @@
-"""AI 词表维护窗口：项目品类（大类-中类-小类）词表增删改合并。"""
+"""AI 词表维护窗口：项目品类词表增删改合并。"""
 
 import tkinter as tk
 from ltcore.llm_v2 import is_invalid_kind, is_valid_new_kind, normalize_kind
@@ -107,14 +107,14 @@ class AiReviewMixin:
             if is_invalid_kind(w) or not is_valid_new_kind(w):
                 messagebox.showwarning(
                     "品类维护",
-                    "品类须为「大类-中类-小类」三级路径（每段 2~4 字，如 机械件-紧固件-螺钉；"
-                    "旧单段词兼容），不能为空或“其他/未知/未分类”。",
+                    "请填一个具体品类，如「轴承」。新品类限 2~8 位中文、字母或数字，"
+                    "不能使用「其他」「未知」「未分类」。",
                     parent=win)
                 return False
             return True
 
         def add():
-            w = ask("新增品类", "品类路径 大类-中类-小类（如 机械件-紧固件-螺钉）：")
+            w = ask("新增品类", "品类名称（如轴承、螺钉、线缆）")
             if not w or not check_word(w):
                 return
             if self.project_store.kind_vocab_add(pid, w):
@@ -146,7 +146,7 @@ class AiReviewMixin:
                 target = ask(
                     "删除品类",
                     f"「{'、'.join(used_sel)}」下仍有在用物料，不能改归「其他」。\n"
-                    "请填写迁移目标品类词（2~4 字具体词）：", "")
+                    "请填写目标品类（2~8 位的具体品类词）", "")
                 if not target:
                     return
                 if target in sel or not check_word(target, allow_existing=True):

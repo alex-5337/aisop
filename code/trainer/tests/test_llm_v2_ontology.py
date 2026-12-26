@@ -50,13 +50,12 @@ class TestNormalizeKind(unittest.TestCase):
         self.assertFalse(llm_v2.is_valid_new_kind("非常非常长的新品类词名称"))
         # 通用行业词：狗品种等 2~8 字词可直接作为品类段
         self.assertTrue(llm_v2.is_valid_new_kind("边境牧羊犬"))
-        self.assertTrue(llm_v2.is_valid_new_kind("动物-犬类-边境牧羊犬"))
+        self.assertFalse(llm_v2.is_valid_new_kind("动物-犬类-边境牧羊犬"))
 
-    def test_four_level_kind_path_validation(self):
-        from ltcore.config import split_kind_path
-        self.assertTrue(llm_v2.is_valid_new_kind("机械件-紧固件-螺钉"))
-        self.assertEqual(split_kind_path("机械件-紧固件-螺钉"), ["机械件", "紧固件", "螺钉"])
-        self.assertEqual(split_kind_path("螺钉"), ["螺钉"])
+    def test_new_kind_requires_one_word(self):
+        self.assertTrue(llm_v2.is_valid_new_kind("螺钉"))
+        self.assertFalse(llm_v2.is_valid_new_kind("机械件-紧固件-螺钉"))
+        self.assertEqual(llm_v2.normalize_kind("机械件-紧固件-螺钉"), "螺钉")
         self.assertFalse(llm_v2.is_valid_new_kind("机械件-紧固件"))
         self.assertFalse(llm_v2.is_valid_new_kind("机械件-其他-螺钉"))
         self.assertFalse(llm_v2.is_valid_new_kind("黑色件-紧固件-螺钉"))

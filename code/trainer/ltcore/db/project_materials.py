@@ -1,6 +1,6 @@
 """项目物料清单读写 Mixin。"""
 
-from ..config import ONTOLOGY_FIELDS
+from ..config import ONTOLOGY_FIELDS, material_meta
 
 from ._common import _json_obj
 
@@ -32,6 +32,7 @@ class ProjectMaterialsMixin:
             meta = item[2] if len(item) > 2 else old.get(name, {})
             if not isinstance(meta, dict):
                 meta = _json_obj(meta) if meta else {}
+            meta = material_meta(meta)
             vals = [str(meta.get(k, "") or "").strip() for k in ONTOLOGY_FIELDS]
             c.execute(
                 "INSERT INTO project_materials(project_id, position, name, descr, "
