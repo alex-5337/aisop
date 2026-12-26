@@ -662,6 +662,23 @@ class TestCameraRecorder(unittest.TestCase):
         self.assertEqual(dlg._cmd_q.get_nowait(),
                          ("live", {"width": 1280, "height": 720}))
 
+    def test_dialog_overlay_text_by_phase(self):
+        from trainer_ui.camera_record_dialog import CameraRecordDialog
+
+        dlg = object.__new__(CameraRecordDialog)
+        dlg._opening_msg = ""
+        dlg._busy_msg = ""
+        self.assertEqual(dlg._overlay_text({"phase": "opening"}),
+                         "正在自动查找并打开 USB 摄像头…")
+        dlg._opening_msg = "正在切换摄像头…"
+        self.assertEqual(dlg._overlay_text({"phase": "opening"}), "正在切换摄像头…")
+        self.assertEqual(dlg._overlay_text({"phase": "scanning"}), "正在扫描摄像头设备…")
+        self.assertIsNone(dlg._overlay_text({"phase": "preview"}))
+        dlg._busy_msg = "正在调整帧率…"
+        self.assertEqual(dlg._overlay_text({"phase": "preview"}), "正在调整帧率…")
+        self.assertIsNone(dlg._overlay_text({"phase": "recording"}))
+        self.assertIsNone(dlg._overlay_text({"phase": "error"}))
+
     def test_dialog_live_done_updates_focus_and_autofocus_ui(self):
         import queue
 

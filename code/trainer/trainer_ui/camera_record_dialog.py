@@ -10,8 +10,6 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from PIL import Image, ImageTk
-
 from ltcore.media import (
     BACKEND_LABELS,
     CAMERA_FOCUS_MAX,
@@ -31,6 +29,7 @@ from .camera_dialog_utils import (
     parse_resolution as _parse_resolution,
     resolution_label as _resolution_label,
 )
+from .camera_preview import PreviewRenderer
 from .camera_worker import CameraWorker
 from .runtime import preferred_start_dir
 from .theme import FONT_B, FONT_S, FONT_TITLE
@@ -73,13 +72,9 @@ class CameraRecordDialog(tk.Toplevel):
         self._latest = None
         self._preview_img = None
         self._preview_seq = 0
-        self._last_render_seq = -1
         self._status_cache = None
         self._file_cache = None
         self._record_btn_key = None
-        self._preview_photo = None
-        self._img_item = None
-        self._placeholder = None
         self._error_shown = False
         self._closing = False
         self._after_id = None
@@ -132,9 +127,8 @@ class CameraRecordDialog(tk.Toplevel):
         self._canvas = tk.Canvas(card, width=self._preview_size[0], height=self._preview_size[1],
                                  bg=theme.DEEP, highlightthickness=0, bd=0)
         self._canvas.pack(padx=px(6), pady=px(6))
-        self._placeholder = self._canvas.create_text(
-            self._preview_size[0] // 2, self._preview_size[1] // 2,
-            text="正在自动查找并打开 USB 摄像头…", fill=theme.DIM, font=FONT_S)
+        self._preview = PreviewRenderer(self._canvas, self._preview_size, px)
+        self._preview.show_placeholder("正在自动查找并打开 USB 摄像头…")
 
         # 主设备行：直接按名称选，不需要知道序号
         dev_card = tk.Frame(self, bg=theme.PANEL, highlightbackground=theme.BORDER,
@@ -397,6 +391,7 @@ class CameraRecordDialog(tk.Toplevel):
             if kind in ("opened", "reopened"):
                 self._error_shown = False
                 self._opening_msg = ""
+                self._busy_msg = ""
                 self._suppress_live = True
                 try:
                     self._apply_camera_ranges(payload)
@@ -475,6 +470,7 @@ class CameraRecordDialog(tk.Toplevel):
                 else:
                     self.app.log("录像已停止（没有写入有效画面）")
             elif kind == "error":
+                self._busy_msg = ""
                 if not self._error_shown:
                     self._error_shown = True
                     messagebox.showerror("摄像头录像", str(payload), parent=self)
@@ -609,6 +605,7 @@ class CameraRecordDialog(tk.Toplevel):
         if file_text != self._file_cache:
             self._file_cache = file_text
             self._file_label.configure(text=file_text)
+        return st
 
     def _set_record_btn(self, text, state):
         key = (text, state)
@@ -617,40 +614,26 @@ class CameraRecordDialog(tk.Toplevel):
         self._record_btn_key = key
         self._record_btn.configure(text=text, state=state)
 
-    def _render_preview(self):
-        with self._lock:
-            seq = self._preview_seq
-            img = self._preview_img
-        if img is None or seq == self._last_render_seq:
-            return
-        self._last_render_seq = seq
-        try:
-            tw, th = self._preview_size
-            nh, nw = img.shape[:2]
-            im = Image.fromarray(img)
-            photo = self._preview_photo
-            if photo is None or photo.width() != nw or photo.height() != nh:
-                photo = ImageTk.PhotoImage(im)
-                self._preview_photo = photo
-                if self._img_item is None:
-                    if self._placeholder is not None:
-                        self._canvas.delete(self._placeholder)
-                        self._placeholder = None
-                    self._img_item = self._canvas.create_image(
-                        tw // 2, th // 2, image=photo, anchor="center")
-                else:
-                    self._canvas.itemconfigure(self._img_item, image=photo)
-            else:
-                photo.paste(im)
-        except Exception:
-            pass
+    def _overlay_text(self, st):
+        phase = st["phase"]
+        if phase == "scanning":
+            return "正在扫描摄像头设备…"
+        if phase == "opening":
+            return self._opening_msg or "正在自动查找并打开 USB 摄像头…"
+        if phase == "preview" and self._busy_msg:
+            return self._busy_msg
+        return None
 
     def _tick(self):
         if self._closing or not self.winfo_exists():
             return
         self._drain_events()
-        self._update_ui()
-        self._render_preview()
+        st = self._update_ui()
+        with self._lock:
+            seq = self._preview_seq
+            img = self._preview_img
+        self._preview.render(seq, img)
+        self._preview.set_overlay(self._overlay_text(st))
         self._after_id = self.after(self.TICK_MS, self._tick)
 
     def _choose_dir(self):
