@@ -187,11 +187,22 @@ class CameraRecorder:
             return frame
         return None
 
-    def apply_live(self, fps=None, offsets=None):
-        """不重连直接调整摄像头参数用于实时预览：帧率绝对值，图像参数相对打开时基准值偏移。"""
+    def apply_live(self, width=None, height=None, fps=None, offsets=None):
+        """不重连直接调整摄像头参数用于实时预览：分辨率/帧率绝对值，
+        图像参数相对打开时基准值偏移；只应用调用方给出的项。"""
         if self.cap is None:
             raise RuntimeError("摄像头尚未打开")
         import cv2
+        if width and int(width) > 0:
+            try:
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+            except Exception:
+                pass
+        if height and int(height) > 0:
+            try:
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+            except Exception:
+                pass
         if fps:
             try:
                 self.cap.set(cv2.CAP_PROP_FPS, float(fps))

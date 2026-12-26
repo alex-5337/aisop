@@ -182,7 +182,83 @@ class TestCameraRecorder(unittest.TestCase):
             self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 20.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 15.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5.0)
+            self.assertNotIn(cv2.CAP_PROP_FRAME_WIDTH, cap.calls)
             rec.close()
+
+    def test_apply_live_only_sets_given_resolution(self):
+        import cv2
+
+        class LiveCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.calls = {}
+
+            def set(self, prop, value):
+                self.calls[prop] = value
+                return True
+
+        cap = LiveCap()
+        with mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(0)
+            cap.calls.clear()
+            rec.apply_live(width=1280, height=720)
+            self.assertEqual(cap.calls, {cv2.CAP_PROP_FRAME_WIDTH: 1280,
+                                         cv2.CAP_PROP_FRAME_HEIGHT: 720})
+            rec.close()
+
+    def test_dialog_slider_live_only_sends_changed_keys(self):
+        import queue
+
+        from trainer_ui.camera_record_dialog import CameraRecordDialog
+
+        dlg = object.__new__(CameraRecordDialog)
+        dlg._suppress_live = False
+        dlg._pending_live = {}
+        dlg._live_after = None
+        dlg._cmd_q = queue.Queue()
+        dlg._snap = lambda: {"phase": "preview"}
+        scheduled = []
+        dlg.after = lambda _ms, fn: scheduled.append(fn) or "after1"
+        dlg._on_slider_change("brightness", 12)
+        dlg._on_slider_change("fps", 30)
+        self.assertEqual(dlg._pending_live,
+                         {"offsets": {"brightness": 12}, "fps": 30})
+        self.assertEqual(len(scheduled), 1)
+        dlg._suppress_live = True
+        dlg._on_slider_change("contrast", 8)
+        self.assertEqual(dlg._pending_live,
+                         {"offsets": {"brightness": 12}, "fps": 30})
+        self.assertEqual(len(scheduled), 1)
+        dlg._suppress_live = False
+        dlg._flush_live()
+        self.assertEqual(dlg._cmd_q.get_nowait(),
+                         ("live", {"offsets": {"brightness": 12}, "fps": 30}))
+        self.assertTrue(dlg._cmd_q.empty())
+        self.assertEqual(dlg._pending_live, {})
+
+    def test_dialog_resolution_pick_sends_live_resize(self):
+        import queue
+
+        from trainer_ui.camera_record_dialog import CameraRecordDialog
+
+        class _Var:
+            def __init__(self, value):
+                self.value = value
+
+            def get(self):
+                return self.value
+
+        dlg = object.__new__(CameraRecordDialog)
+        dlg._res_var = _Var("1280×720")
+        dlg._cmd_q = queue.Queue()
+        dlg._resize_until = 0.0
+        dlg._snap = lambda: {"phase": "preview"}
+        dlg._on_resolution_pick()
+        self.assertEqual(dlg._cmd_q.get_nowait(),
+                         ("live", {"width": 1280, "height": 720}))
+        self.assertGreater(dlg._resize_until, 0.0)
 
     def test_resolution_parse_and_label(self):
         from trainer_ui.camera_dialog_utils import parse_resolution, resolution_label

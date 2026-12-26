@@ -2,6 +2,7 @@
 单段超过 2GB 自动切片；常规使用无需调参，高级设置可展开选择接口/格式/分辨率/曝光等。"""
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -31,6 +32,7 @@ from .camera_dialog_utils import (
     parse_resolution as _parse_resolution,
     resolution_label as _resolution_label,
 )
+from .camera_worker import CameraWorker
 from .runtime import preferred_start_dir
 from .theme import FONT_B, FONT_S, FONT_TITLE
 from .widgets import DarkCombo
@@ -79,6 +81,10 @@ class CameraRecordDialog(tk.Toplevel):
         self._ui_phase = None
         self._adv_visible = False
         self._live_after = None
+        self._suppress_live = False
+        self._pending_live = {}
+        self._resize_until = 0.0
+        self._last_preview_dims = (0, 0)
         self._setting_widgets = []
         self._state = {
             "phase": "opening", "error": "", "width": 0, "height": 0, "fps": 0.0,
@@ -91,9 +97,9 @@ class CameraRecordDialog(tk.Toplevel):
         default_idx = (preferred_camera_order(self._devices) or [0])[0]
         self._idx_var = tk.StringVar(value=self._label_for_index(default_idx))
         self._backend_var = tk.StringVar(value=BACKEND_LABELS[0][0])
-        self._fmt_var = tk.StringVar(value="MJPG")
-        self._res_var = tk.StringVar(value="1280×720")
-        self._fps_var = tk.IntVar(value=30)
+        self._fmt_var = tk.StringVar(value="默认")
+        self._res_var = tk.StringVar(value="摄像头默认")
+        self._fps_var = tk.IntVar(value=25)
         self._prop_vars = {key: tk.IntVar(value=0) for key, _label, _cv in CAPTURE_PROPS}
         self._backend_map = {label: code for label, code in BACKEND_LABELS}
         self._backend_label = {code: label for label, code in BACKEND_LABELS}
@@ -179,14 +185,12 @@ class CameraRecordDialog(tk.Toplevel):
         self._center_window()
         self.grab_set()
         self.focus_set()
-        try:
-            self._initial_cfg = self._read_cfg()
-        except ValueError as e:
-            messagebox.showwarning("摄像头参数", str(e), parent=self)
-            self._initial_cfg = {"camera_index": default_idx, "backend": "auto",
-                                 "width": 0, "height": 0, "fps": 0, "fourcc": "", "props": {}}
+        self._initial_cfg = {"camera_index": default_idx,
+                             "backend": "dshow" if os.name == "nt" else "auto",
+                             "width": 0, "height": 0, "fps": 0, "fourcc": "", "props": {}}
         order = preferred_camera_order(self._devices) or [self._initial_cfg["camera_index"]]
-        self._worker = threading.Thread(target=self._run,
+        self._session = CameraWorker(self)
+        self._worker = threading.Thread(target=self._session.run,
                                         args=(self._initial_cfg, order), daemon=True)
         self._worker.start()
         self._after_id = self.after(50, self._tick)
@@ -234,12 +238,12 @@ class CameraRecordDialog(tk.Toplevel):
                 return d.get("index")
         return None
 
-    def _scale(self, parent, var, lo, hi, length=150):
+    def _scale(self, parent, var, lo, hi, length=150, key=""):
         s = tk.Scale(parent, from_=lo, to=hi, orient="horizontal", variable=var,
                      resolution=1, length=self.app._px(length), showvalue=True,
                      bg=theme.PANEL, fg=theme.TEXT, troughcolor=theme.FIELD,
                      activebackground=theme.GREEN, highlightthickness=0, bd=0,
-                     font=FONT_S, command=self._on_slider_change)
+                     font=FONT_S, command=lambda v, k=key: self._on_slider_change(k, v))
         self._setting_widgets.append(s)
         return s
 
@@ -263,7 +267,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._res_combo = DarkCombo(row1, textvariable=self._res_var, width=9)
         self._res_combo.configure(values=list(RESOLUTION_CHOICES))
         self._res_combo.pack(side="left", padx=(px(4), px(8)))
-        self._res_combo.bind("<<ComboboxSelected>>", lambda e: self._on_setting_pick())
+        self._res_combo.bind("<<ComboboxSelected>>", lambda e: self._on_resolution_pick())
         self._setting_widgets.append(self._res_combo)
         self._btn_apply = self.app._btn(row1, "重连", self._apply_settings, style="Small.TButton")
         self._btn_apply.pack(side="right")
@@ -271,7 +275,8 @@ class CameraRecordDialog(tk.Toplevel):
         row2 = tk.Frame(card, bg=theme.PANEL)
         row2.pack(fill="x", padx=px(10), pady=(px(2), px(2)))
         tk.Label(row2, text="帧率", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        self._scale(row2, self._fps_var, 5, 60, length=180).pack(side="left", padx=(px(4), px(6)))
+        self._scale(row2, self._fps_var, 5, 60, length=180, key="fps").pack(
+            side="left", padx=(px(4), px(6)))
         tk.Label(row2, text="滑块拖动实时生效看效果（亮度等为相对默认值的偏移）",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(6), 0))
 
@@ -282,8 +287,8 @@ class CameraRecordDialog(tk.Toplevel):
             cell.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, px(12)), pady=px(1))
             tk.Label(cell, text=label, bg=theme.PANEL, fg=theme.DIM, font=FONT_S, width=4,
                      anchor="w").pack(side="left")
-            self._scale(cell, self._prop_vars[key], -50, 50, length=150).pack(side="left",
-                                                                                  padx=(px(2), 0))
+            self._scale(cell, self._prop_vars[key], -50, 50, length=150, key=key).pack(
+                side="left", padx=(px(2), 0))
 
     def _read_cfg(self):
         idx = self._device_index()
@@ -328,174 +333,6 @@ class CameraRecordDialog(tk.Toplevel):
         return {"index": cfg.get("camera_index", 0), "width": rec.width,
                 "height": rec.height, "fps": rec.fps, "cfg": dict(cfg)}
 
-    def _run(self, cfg, device_order):
-        rec = None
-        last_emit = 0.0
-        try:
-            last_err = None
-            for idx in (device_order or [cfg.get("camera_index", 0)]):
-                trial = dict(cfg, camera_index=idx)
-                cand = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
-                try:
-                    used = _open_attempts(cand, trial, True)
-                except Exception as e:
-                    last_err = e
-                    try:
-                        cand.close()
-                    except Exception:
-                        pass
-                    continue
-                rec = cand
-                cfg = used
-                break
-            if rec is None:
-                msg = str(last_err) if last_err else "未发现可用摄像头"
-                self._set_state(phase="error", recording=False, error=msg)
-                self._events.put(("error", msg))
-            else:
-                with self._lock:
-                    self._rec = rec
-                self._publish_preview(rec, cfg)
-                self._events.put(("opened", self._info_of(rec, cfg)))
-            while not self._stop.is_set():
-                try:
-                    while True:
-                        cmd = self._cmd_q.get_nowait()
-                        kind = cmd[0]
-                        if kind == "start" and rec is not None:
-                            try:
-                                path = rec.start_recording(cmd[1])
-                            except Exception as e:
-                                self._events.put(("error", str(e)))
-                                continue
-                            self._set_state(
-                                phase="recording", recording=True, path=str(path),
-                                current_size=0, current_frames=0, segments=0,
-                                elapsed=0.0, total_frames=0, error="")
-                            self._events.put(("started", str(path)))
-                            last_emit = 0.0
-                        elif kind == "stop" and rec is not None:
-                            res = rec.stop_recording()
-                            self._set_state(phase="preview", recording=False, path="",
-                                            current_size=0, current_frames=0, elapsed=0.0)
-                            self._events.put(("stopped", res))
-                        elif kind == "live" and rec is not None:
-                            payload = cmd[1] or {}
-                            try:
-                                rec.apply_live(fps=payload.get("fps"),
-                                               offsets=payload.get("offsets"))
-                                self._set_state(width=rec.width, height=rec.height,
-                                                fps=rec.fps)
-                            except Exception:
-                                pass
-                        elif kind == "reopen":
-                            if rec is not None:
-                                try:
-                                    rec.close()
-                                except Exception:
-                                    pass
-                                rec = None
-                                with self._lock:
-                                    self._rec = None
-                            cfg = cmd[1]
-                            strict = bool(cmd[2]) if len(cmd) > 2 else True
-                            new_rec = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
-                            try:
-                                used = _open_attempts(new_rec, cfg, not strict)
-                                rec = new_rec
-                                cfg = used
-                                with self._lock:
-                                    self._rec = rec
-                                self._publish_preview(rec, cfg)
-                                self._events.put(("reopened", self._info_of(rec, cfg)))
-                            except Exception as e:
-                                try:
-                                    new_rec.close()
-                                except Exception:
-                                    pass
-                                self._set_state(phase="error", recording=False, error=str(e))
-                                self._events.put(("error", str(e)))
-                        elif kind == "scan":
-                            if rec is not None:
-                                try:
-                                    rec.close()
-                                except Exception:
-                                    pass
-                                rec = None
-                                with self._lock:
-                                    self._rec = None
-                            self._set_state(phase="scanning", recording=False, error="")
-                            try:
-                                devices = list_camera_devices()
-                            except Exception:
-                                devices = []
-                            self._events.put(("scanned", devices))
-                            new_rec = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
-                            try:
-                                used = _open_attempts(new_rec, cfg, True)
-                                rec = new_rec
-                                cfg = used
-                                with self._lock:
-                                    self._rec = rec
-                                self._publish_preview(rec, cfg)
-                            except Exception as e:
-                                try:
-                                    new_rec.close()
-                                except Exception:
-                                    pass
-                                self._set_state(phase="error", recording=False, error=str(e))
-                                self._events.put(("error", str(e)))
-                except queue.Empty:
-                    pass
-                if rec is None:
-                    time.sleep(0.05)
-                    continue
-                frame = rec.read()
-                if frame is None:
-                    if self._stop.is_set():
-                        break
-                    try:
-                        rec.close()
-                    except Exception:
-                        pass
-                    rec = None
-                    with self._lock:
-                        self._rec = None
-                    msg = "摄像头读取失败（设备可能已断开或被占用），请点「重新检测」或换一个摄像头"
-                    self._set_state(phase="error", recording=False, error=msg)
-                    self._events.put(("error", msg))
-                    continue
-                with self._lock:
-                    self._latest = frame
-                if rec.is_recording:
-                    rotated = rec.write_frame(frame)
-                    if rotated:
-                        self._events.put(("segment", rotated))
-                    now = time.time()
-                    if now - last_emit >= 0.15:
-                        last_emit = now
-                        st = rec.status()
-                        self._set_state(
-                            current_size=st["current_size"],
-                            current_frames=st["current_frames"],
-                            segments=st["segments"], elapsed=st["elapsed"],
-                            total_frames=st["total_frames"])
-        finally:
-            if rec is not None:
-                try:
-                    if rec.is_recording:
-                        self._events.put(("stopped", rec.stop_recording()))
-                except Exception:
-                    pass
-                try:
-                    rec.close()
-                except Exception:
-                    pass
-            with self._lock:
-                self._rec = None
-                if self._state["phase"] != "error":
-                    self._state["phase"] = "closed"
-
     def _drain_events(self):
         while True:
             try:
@@ -504,18 +341,25 @@ class CameraRecordDialog(tk.Toplevel):
                 return
             if kind in ("opened", "reopened"):
                 self._error_shown = False
-                self._apply_cfg_fields(payload.get("cfg") or {})
-                idx = payload.get("index")
-                if idx is not None:
-                    self._idx_var.set(self._label_for_index(idx))
-                if payload.get("width") and payload.get("height"):
-                    self._res_var.set(_resolution_label(payload["width"], payload["height"]))
+                self._suppress_live = True
                 try:
-                    self._fps_var.set(max(5, min(60, int(round(payload.get("fps") or 30)))))
-                except Exception:
-                    pass
-                for var in self._prop_vars.values():
-                    var.set(0)
+                    self._apply_cfg_fields(payload.get("cfg") or {})
+                    idx = payload.get("index")
+                    if idx is not None:
+                        self._idx_var.set(self._label_for_index(idx))
+                    if payload.get("width") and payload.get("height"):
+                        self._res_var.set(_resolution_label(payload["width"],
+                                                             payload["height"]))
+                        self._last_preview_dims = (payload["width"], payload["height"])
+                    try:
+                        self._fps_var.set(max(5, min(60, int(round(payload.get("fps") or 25)))))
+                    except Exception:
+                        pass
+                    for var in self._prop_vars.values():
+                        var.set(0)
+                finally:
+                    self._suppress_live = False
+                self._pending_live = {}
                 self.app.log("%s：%s，实际 %d×%d @ %.0f fps"
                              % ("摄像头已打开" if kind == "opened" else "摄像头已重连",
                                 self._name_for_index(idx), payload.get("width", 0),
@@ -584,6 +428,13 @@ class CameraRecordDialog(tk.Toplevel):
                 text="摄像头就绪  %d×%d  @ %.0f fps"
                      % (st["width"], st["height"], st["fps"]), fg=theme.DIM)
             self._record_btn.configure(text="开始录制", state="normal")
+            dims = (st["width"], st["height"])
+            if dims[0] and dims[1]:
+                if dims != self._last_preview_dims or time.time() > self._resize_until:
+                    self._last_preview_dims = dims
+                    label = _resolution_label(*dims)
+                    if self._res_var.get() != label:
+                        self._res_var.set(label)
         elif phase == "recording":
             seg_idx = int(st["segments"]) + 1
             self._status.configure(
@@ -680,20 +531,41 @@ class CameraRecordDialog(tk.Toplevel):
         self._set_state(phase="opening", error="")
         self._cmd_q.put(("reopen", cfg, False))
 
-    def _on_slider_change(self, *_args):
+    def _on_resolution_pick(self):
         if self._snap()["phase"] != "preview":
             return
+        width, height = _parse_resolution(self._res_var.get())
+        if not width or not height:
+            try:
+                cfg = self._read_cfg()
+            except ValueError as e:
+                messagebox.showwarning("摄像头参数", str(e), parent=self)
+                return
+            self._error_shown = False
+            self._set_state(phase="opening", error="")
+            self._cmd_q.put(("reopen", cfg, False))
+            return
+        self._resize_until = time.time() + 2.0
+        self._cmd_q.put(("live", {"width": width, "height": height}))
+
+    def _on_slider_change(self, key, value):
+        if self._suppress_live:
+            return
+        if self._snap()["phase"] != "preview" or not key:
+            return
+        if key == "fps":
+            self._pending_live["fps"] = int(float(value))
+        else:
+            self._pending_live.setdefault("offsets", {})[key] = int(float(value))
         if self._live_after is None:
             self._live_after = self.after(80, self._flush_live)
 
     def _flush_live(self):
         self._live_after = None
-        if self._snap()["phase"] != "preview":
+        payload = self._pending_live
+        self._pending_live = {}
+        if not payload or self._snap()["phase"] != "preview":
             return
-        payload = {
-            "fps": int(self._fps_var.get()),
-            "offsets": {key: int(var.get()) for key, var in self._prop_vars.items()},
-        }
         self._cmd_q.put(("live", payload))
 
     def _apply_settings(self):
