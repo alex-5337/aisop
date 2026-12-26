@@ -1,4 +1,7 @@
-"""摄像头录像：读取摄像头帧并按单段文件大小自动切片（默认超过 2GB 自动新建下一段）。"""
+"""摄像头录像：支持设备/后端/格式/分辨率/帧率/图像参数配置，并按单段文件大小自动切片。
+
+默认单段达到 2GB 后，下一帧自动新建下一段（_02、_03…）。
+"""
 from __future__ import annotations
 
 import os
@@ -12,6 +15,19 @@ CAMERA_FOURCC = "mp4v"
 CAMERA_FALLBACK_FPS = 25.0
 CAMERA_MAX_FPS = 240.0
 
+BACKEND_LABELS = (("自动（DirectShow → Media Foundation）", "auto"),
+                  ("DirectShow（USB 摄像头常用）", "dshow"),
+                  ("Media Foundation（Windows 默认）", "msmf"),
+                  ("系统默认", "default"))
+FOURCC_CHOICES = ("默认", "MJPG", "YUY2")
+CAPTURE_PROPS = (
+    ("brightness", "亮度", "CAP_PROP_BRIGHTNESS"),
+    ("contrast", "对比度", "CAP_PROP_CONTRAST"),
+    ("saturation", "饱和度", "CAP_PROP_SATURATION"),
+    ("exposure", "曝光", "CAP_PROP_EXPOSURE"),
+    ("gain", "增益", "CAP_PROP_GAIN"),
+)
+
 
 def _new_session_base(out_dir):
     base = time.strftime("record_%Y%m%d_%H%M%S")
@@ -21,6 +37,31 @@ def _new_session_base(out_dir):
         cand = f"{base}_{n}"
         n += 1
     return cand
+
+
+def _backend_values(backend):
+    """按配置返回尝试顺序：自动优先 DirectShow，失败再 Media Foundation/默认。"""
+    import cv2
+    key = str(backend or "auto").strip().lower()
+    vals = []
+    if key == "dshow":
+        v = getattr(cv2, "CAP_DSHOW", None)
+        if v is not None:
+            vals.append(v)
+    elif key == "msmf":
+        v = getattr(cv2, "CAP_MSMF", None)
+        if v is not None:
+            vals.append(v)
+    elif key == "default":
+        vals.append(0)
+    else:
+        if os.name == "nt":
+            for name in ("CAP_DSHOW", "CAP_MSMF"):
+                v = getattr(cv2, name, None)
+                if v is not None:
+                    vals.append(v)
+        vals.append(0)
+    return list(dict.fromkeys(vals)) or [0]
 
 
 class CameraRecorder:
@@ -33,6 +74,7 @@ class CameraRecorder:
         self.width = 0
         self.height = 0
         self.fps = CAMERA_FALLBACK_FPS
+        self.backend_used = ""
         self.writer = None
         self.out_dir = None
         self._base = ""
@@ -49,19 +91,17 @@ class CameraRecorder:
     def is_recording(self):
         return self.writer is not None
 
-    def open(self, camera_index=0):
-        """打开摄像头并读取首帧确认可用；优先 DirectShow，失败回退默认后端。"""
+    def open(self, camera_index=0, backend="auto", width=0, height=0, fps=0,
+             fourcc="", props=None):
+        """打开摄像头并读取首帧确认可用；按配置应用像素格式、分辨率、帧率与图像参数。"""
         if self.cap is not None:
             return
         import cv2
-        candidates = []
-        if os.name == "nt" and hasattr(cv2, "CAP_DSHOW"):
-            candidates.append(cv2.CAP_DSHOW)
-        candidates.append(0)
+        props = props or {}
         started = None
-        for backend in dict.fromkeys(candidates):
-            cap = (cv2.VideoCapture(int(camera_index), backend)
-                   if backend else cv2.VideoCapture(int(camera_index)))
+        for code in _backend_values(backend):
+            cap = cv2.VideoCapture(int(camera_index), code) if code else \
+                cv2.VideoCapture(int(camera_index))
             if not cap.isOpened():
                 try:
                     cap.release()
@@ -69,6 +109,24 @@ class CameraRecorder:
                     pass
                 continue
             try:
+                if fourcc:
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+                if width and int(width) > 0:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+                if height and int(height) > 0:
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+                if fps and float(fps) > 0:
+                    cap.set(cv2.CAP_PROP_FPS, float(fps))
+                for key, value in props.items():
+                    if value is None or str(value).strip() == "":
+                        continue
+                    prop = getattr(cv2, "CAP_PROP_" + str(key).upper(), None)
+                    if prop is None:
+                        continue
+                    try:
+                        cap.set(prop, float(value))
+                    except Exception:
+                        pass
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             except Exception:
                 pass
@@ -79,21 +137,29 @@ class CameraRecorder:
                 except Exception:
                     pass
                 continue
-            started = (cap, frame)
+            started = (cap, frame, code)
             break
         if started is None:
             raise RuntimeError(
-                "无法打开摄像头（设备 %s），请检查摄像头是否连接、被占用或系统相机权限"
-                % (camera_index,))
-        cap, frame = started
+                "无法打开摄像头（设备 %s，接口 %s）。请检查 USB 摄像头是否连接、"
+                "是否被其他程序占用，或切换接口（DirectShow / Media Foundation）、"
+                "调整分辨率/像素格式后重试。"
+                % (camera_index, backend or "auto"))
+        cap, frame, code = started
         self.cap = cap
         self._pending = frame
+        self.backend_used = str(code)
         self.height, self.width = frame.shape[:2]
         try:
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+            actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
         except Exception:
-            fps = 0.0
-        self.fps = fps if 1.0 <= fps <= CAMERA_MAX_FPS else CAMERA_FALLBACK_FPS
+            actual_fps = 0.0
+        if not 1.0 <= actual_fps <= CAMERA_MAX_FPS:
+            try:
+                actual_fps = float(fps or 0)
+            except Exception:
+                actual_fps = 0.0
+        self.fps = actual_fps if 1.0 <= actual_fps <= CAMERA_MAX_FPS else CAMERA_FALLBACK_FPS
 
     def read(self):
         if self.cap is None:
@@ -227,3 +293,22 @@ class CameraRecorder:
                 pass
             self.cap = None
         self._pending = None
+
+
+def scan_cameras(max_index=6, backend="auto"):
+    """探测 0..max_index-1 可用摄像头，返回设备列表（序号/实际宽高/帧率）。"""
+    found = []
+    for idx in range(max(1, int(max_index))):
+        rec = CameraRecorder()
+        try:
+            rec.open(idx, backend=backend)
+            found.append({"index": idx, "width": rec.width, "height": rec.height,
+                          "fps": rec.fps})
+        except Exception:
+            pass
+        finally:
+            try:
+                rec.close()
+            except Exception:
+                pass
+    return found

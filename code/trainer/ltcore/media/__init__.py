@@ -38,10 +38,14 @@ from .video import (
     video_frames_dir,
 )
 from .camera import (
+    BACKEND_LABELS,
     CAMERA_FOURCC,
     CAMERA_FALLBACK_FPS,
     CAMERA_MAX_SEGMENT_BYTES,
+    CAPTURE_PROPS,
+    FOURCC_CHOICES,
     CameraRecorder,
+    scan_cameras,
 )
 from .materials import (
     MATERIAL_HEADERS,
@@ -91,10 +95,14 @@ __all__ = [
     "probe_video",
     "smart_extract_frames",
     "video_frames_dir",
+    "BACKEND_LABELS",
     "CAMERA_FOURCC",
     "CAMERA_FALLBACK_FPS",
     "CAMERA_MAX_SEGMENT_BYTES",
+    "CAPTURE_PROPS",
+    "FOURCC_CHOICES",
     "CameraRecorder",
+    "scan_cameras",
     "MATERIAL_HEADERS",
     "MATERIAL_TEMPLATE_NAME",
     "ONTOLOGY_COLUMNS",

@@ -126,6 +126,51 @@ class TestCameraRecorder(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rec.open(0)
 
+    def test_open_applies_camera_parameters(self):
+        import cv2
+
+        class ParamCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.calls = {}
+
+            def set(self, prop, value):
+                self.calls[prop] = value
+                return True
+
+        cap = ParamCap()
+        cap_calls = []
+
+        def open_cap(*args, **kwargs):
+            cap_calls.append(args)
+            return cap
+
+        with mock.patch("cv2.VideoCapture", side_effect=open_cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(2, backend="dshow", width=1280, height=720, fps=30,
+                     fourcc="MJPG", props={"brightness": 12, "exposure": -5})
+            self.assertEqual(cap_calls[0][0], 2)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_WIDTH], 1280)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_HEIGHT], 720)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 30)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 12)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FOURCC],
+                             cv2.VideoWriter_fourcc(*"MJPG"))
+            rec.close()
+
+    def test_scan_cameras_lists_available_indices(self):
+        def fake_open(self, camera_index=0, **_kw):
+            if camera_index != 1:
+                raise RuntimeError("no camera")
+            self.width, self.height, self.fps = 1280, 720, 30.0
+
+        with mock.patch.object(cam.CameraRecorder, "open", fake_open), \
+                mock.patch.object(cam.CameraRecorder, "close", lambda self: None):
+            found = cam.scan_cameras(max_index=4)
+        self.assertEqual(found, [{"index": 1, "width": 1280, "height": 720, "fps": 30.0}])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
