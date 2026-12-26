@@ -20,6 +20,7 @@ THEME_DARK = {
     "GREEN_DIM": "#123a2d",
     "YELLOW": "#fbbf24",
     "ORANGE": "#fb923c",      # 未指定物料的标注框
+    "YOLO": "#ff4d8d",        # YOLO11 识别框（与标注框区分）
     "CANVAS_BG": "#0b0d12",   # 画布底色
     "DEEP": "#0c0f14",        # 日志栏 / 目录预览底色
     "LOG_FG": "#9aa7b8",
@@ -50,6 +51,7 @@ THEME_LIGHT = {
     "GREEN_DIM": "#d9f3e9",
     "YELLOW": "#d97706",
     "ORANGE": "#ea580c",
+    "YOLO": "#be185d",
     "CANVAS_BG": "#e6ebf1",
     "DEEP": "#f6f8fb",
     "LOG_FG": "#334155",
@@ -73,13 +75,13 @@ THEMES = {"dark": THEME_DARK, "light": THEME_LIGHT}
 _CURRENT_THEME = "dark"
 
 BG = PANEL = FIELD = BORDER = TEXT = DIM = ""
-GREEN = GREEN_DIM = YELLOW = ORANGE = CANVAS_BG = DEEP = ""
+GREEN = GREEN_DIM = YELLOW = ORANGE = YOLO = CANVAS_BG = DEEP = ""
 LOG_FG = LOG_TS = MUTED = ON_GREEN = ""
 
 
 def apply_theme_globals(mode):
     """把指定主题写入模块级颜色变量（新建控件、画布重绘即刻生效）。"""
-    global BG, PANEL, FIELD, BORDER, TEXT, DIM, GREEN, GREEN_DIM, YELLOW, ORANGE
+    global BG, PANEL, FIELD, BORDER, TEXT, DIM, GREEN, GREEN_DIM, YELLOW, ORANGE, YOLO
     global CANVAS_BG, DEEP, LOG_FG, LOG_TS, MUTED, ON_GREEN, _CURRENT_THEME
     mode = "light" if mode == "light" else "dark"
     _CURRENT_THEME = mode
@@ -94,6 +96,7 @@ def apply_theme_globals(mode):
     GREEN_DIM = pal["GREEN_DIM"]
     YELLOW = pal["YELLOW"]
     ORANGE = pal["ORANGE"]
+    YOLO = pal["YOLO"]
     CANVAS_BG = pal["CANVAS_BG"]
     DEEP = pal["DEEP"]
     LOG_FG = pal["LOG_FG"]
@@ -103,7 +106,7 @@ def apply_theme_globals(mode):
     return pal
 
 
-_THEME_FG_ROLES = ("TEXT", "DIM", "GREEN", "YELLOW", "ORANGE", "LOG_FG", "LOG_TS",
+_THEME_FG_ROLES = ("TEXT", "DIM", "GREEN", "YELLOW", "ORANGE", "YOLO", "LOG_FG", "LOG_TS",
                    "MUTED", "ON_GREEN")
 
 

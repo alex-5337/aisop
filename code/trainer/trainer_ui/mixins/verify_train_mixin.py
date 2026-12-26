@@ -153,7 +153,7 @@ class VerifyTrainMixin:
                         continue
                     result.append((names.get(c, str(c)), score,
                                    (bx1 / iw, by1 / ih, (bx2 - bx1) / iw, (by2 - by1) / ih)))
-            self.q.put(("verify", result))
+            self.q.put(("verify", (img_path, result)))
         except Exception as e:
             self.q.put(("log", f"验证失败：{e}"))
         finally:
@@ -335,11 +335,20 @@ class VerifyTrainMixin:
                 if kind == "log":
                     self.log(payload)
                 elif kind == "verify":
-                    self.verify_boxes = payload
+                    if isinstance(payload, tuple) and len(payload) == 2:
+                        vpath, vboxes = payload
+                    else:
+                        vpath, vboxes = None, payload
+                    # 播放/快速切图时旧帧的推理结果晚到：不能画到当前帧上
+                    if vpath is not None and not (
+                            0 <= self.cur < len(self.images)
+                            and str(self.images[self.cur]) == vpath):
+                        continue
+                    self.verify_boxes = vboxes
                     self._redraw()
-                    if payload:
-                        top = max(b[1] for b in payload)
-                        self.log(f"验证完成：检测到 {len(payload)} 个目标（最高置信度 {top:.0%}）")
+                    if vboxes:
+                        top = max(b[1] for b in vboxes)
+                        self.log(f"验证完成：检测到 {len(vboxes)} 个目标（最高置信度 {top:.0%}）")
                     else:
                         self.log("验证完成：未检测到目标（可调低置信阈值再试）")
                 elif kind == "train":

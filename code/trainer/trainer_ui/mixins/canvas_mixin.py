@@ -63,15 +63,6 @@ class CanvasMixin:
         dash = (self._px(4), self._px(3))
         off = self._px(4)
         rad = max(2, self._px(3))
-        if self.verify:
-            for name, score, (x, y, w, h) in self.verify_boxes:
-                px, py, pw, ph = ox + x * dw, oy + y * dh, w * dw, h * dh
-                no = self.classes.index(name) + 1 if name in self.classes else None
-                vcolor = class_color(no - 1) if no else theme.GREEN
-                c.create_rectangle(px, py, px + pw, py + ph, outline=vcolor, width=lw)
-                c.create_text(px, py - off, anchor="sw", fill=vcolor, font=FONT_S,
-                              text=(f"{no}  " if no else "") + f"{name} {score:.2f}")
-            return
         reveal = self._slide_reveal
         for i, (cls, x, y, w, h) in enumerate(self.boxes):
             if reveal is not None and i >= reveal[1]:
@@ -85,10 +76,25 @@ class CanvasMixin:
                 label = f"{cls + 1}  {self.classes[cls]}"
             else:
                 label = "未指定物料"
+            if self.verify:
+                label = "标注 · " + label
             c.create_text(px, py - off, anchor="sw", fill=color, font=FONT_S, text=label)
+        if self.verify:
+            # YOLO11 识别框统一用固定颜色+虚线+加粗，与标注框（物料色实线）一眼区分
+            for name, score, (x, y, w, h) in self.verify_boxes:
+                px, py, pw, ph = ox + x * dw, oy + y * dh, w * dw, h * dh
+                no = self.classes.index(name) + 1 if name in self.classes else None
+                vcolor = theme.YOLO
+                c.create_rectangle(px, py, px + pw, py + ph, outline=vcolor,
+                                   width=lw * 2, dash=dash)
+                c.create_text(px, py - off, anchor="sw", fill=vcolor, font=FONT_S,
+                              text="YOLO11 · " + (f"{no}  " if no else "")
+                                   + f"{name} {score:.2f}")
         for (x, y, w, h) in self.track_hl:
             px, py, pw, ph = ox + x * dw, oy + y * dh, w * dw, h * dh
             c.create_rectangle(px, py, px + pw, py + ph, outline=theme.YELLOW, width=lw, dash=dash)
+        if self.verify:
+            return
         if self.mode == "select" and 0 <= self.sel_box < len(self.boxes):
             hs = max(3, self._px(4))
             for hx, hy in self._handle_points(self.sel_box):

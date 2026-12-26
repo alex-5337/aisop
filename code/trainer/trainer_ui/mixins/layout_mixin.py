@@ -460,8 +460,8 @@ class LayoutMixin:
         self.conf_val_label = tk.Label(bar_row2, text="25%", bg=theme.PANEL, fg=theme.TEXT,
                                        font=FONT_S, width=4, anchor="w")
         self.conf_val_label.pack(side="left")
-        tk.Label(bar_row2, text="（仅用于「验证效果」时过滤低置信框）", bg=theme.PANEL, fg=theme.DIM,
-                 font=FONT_S).pack(side="left", padx=(px(8), 0))
+        tk.Label(bar_row2, text="（实线＝标注/大模型框，虚线粉色＝YOLO11识别框）",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(8), 0))
         canvas_wrap = tk.Frame(mid, bg=theme.CANVAS_BG, highlightbackground=theme.BORDER,
                                highlightthickness=1)
         canvas_wrap.grid(row=1, column=0, sticky="nsew")
