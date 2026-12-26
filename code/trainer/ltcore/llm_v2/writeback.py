@@ -109,6 +109,10 @@ def _build_tracks_and_review(final_entries, tiny_entries, tiny_unresolved, obs,
         if o.get("class") or o.get("suppressed") or o.get("review_handled"):
             continue
         unresolved += 1
+        if o.get("standard_issue"):
+            view = {"frame": o["frame"], "box": list(o["box"]), "crop": o.get("crop")}
+            review.append({"track_id": None, "kind": "unspsc", "frame": o["frame"],
+                           "reasons": list(o["review"]), "views": [view]})
 
     for nm in failed_frames:
         review.append({"track_id": None, "kind": "failed_frame", "frame": nm,

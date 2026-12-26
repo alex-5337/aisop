@@ -7,8 +7,11 @@ from .project_registry import ProjectRegistryMixin
 from .project_state import ProjectStateMixin
 from .project_versions import ProjectVersionsMixin
 from .project_video import ProjectVideoMixin
+from .unspsc import UnspscMixin
 
-class ProjectStore(ProjectRegistryMixin, ProjectMaterialsMixin, ProjectKindVocabMixin, ProjectVideoMixin, ProjectVersionsMixin, ProjectStateMixin, ProjectManifestMixin):
+class ProjectStore(ProjectRegistryMixin, ProjectMaterialsMixin, ProjectKindVocabMixin,
+                   ProjectVideoMixin, ProjectVersionsMixin, ProjectStateMixin,
+                   ProjectManifestMixin, UnspscMixin):
     """项目注册表 + 导入记录 + 基准清单的仓储。"""
 
     def __init__(self, db):

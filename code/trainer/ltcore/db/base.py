@@ -10,8 +10,10 @@ from ..config import DEFAULT_WORKERS, ONTOLOGY_FIELDS, UNLIMITED
 
 from ._common import _json_obj
 from .kind_migration import migrate_kind_paths
+from .unspsc import seed_unspsc
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
+_KIND_PATH_VERSION = 27
 _LEGACY_SCHEMA_VERSION = 26
 
 
@@ -24,7 +26,11 @@ class Database:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._migrate()
+        try:
+            self._migrate()
+        except Exception:
+            self._conn.close()
+            raise
         self._conn.execute("PRAGMA foreign_keys=ON")
 
     # ---- 连接 / 事务 ----
@@ -82,7 +88,9 @@ class Database:
             self._ensure_app_state(c)
             self._drop_orphans(c)
         with self.transaction() as conn:
-            migrate_kind_paths(conn)
+            if version < _KIND_PATH_VERSION:
+                migrate_kind_paths(conn)
+            seed_unspsc(conn)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @staticmethod

@@ -87,6 +87,10 @@ def _cross_groups(entries, obs_by_id, max_group=MAX_GLOBAL_MERGE_GROUP):
         for j in range(i + 1, n):
             sj = sums[j]
             ej = entries[j]
+            left = obs_by_id[ei["members"][0]].get("unspsc") if ei.get("members") else None
+            right = obs_by_id[ej["members"][0]].get("unspsc") if ej.get("members") else None
+            if left and right and left != right:
+                continue
             mat_compat = (si["mat"] == "unknown" or sj["mat"] == "unknown"
                           or si["mat"] == sj["mat"])
             if not mat_compat:

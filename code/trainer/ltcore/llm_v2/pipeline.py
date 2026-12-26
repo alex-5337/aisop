@@ -34,7 +34,9 @@ from .prompts import (
     build_detect_prompt,
     build_react_prompt,
     build_react_batch_prompt,
+    standard_prompt,
 )
+from .standard import StandardSelection
 from .geometry import _safe_rel, _run_pool
 from .dictionary import (
     _definition_of,
@@ -85,7 +87,11 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                          auto_add=True, workers=None, cancel=None, on_log=None,
                          cache=None, pid=None, progress=None, kinds=None,
                          keyframes=None):
+    standard = StandardSelection(cache, pid) if hasattr(cache, "standard_terms") else None
     kinds_in = effective_kind_vocab(kinds)
+    if standard:
+        kinds_in = list(dict.fromkeys(standard.terms[k][1] for k in (kinds or [])
+                                      if k in standard.terms))
     kind_list = list(kinds_in)
     kinds_new = []
     images = [Path(p) for p in images]
@@ -98,7 +104,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         return {"names": list(existing_names), "desc": {}, "meta": {}, "aliases": {},
                 "v2": True, "track_group_v": 2, "frames": {}, "tracks": [], "dictionary": [],
                 "review": [], "stats": {}, "keyframes": [], "kinds": list(hierarchy["groups"]),
-                "kinds_new": [], "hierarchy": hierarchy}
+                "kinds_new": [], "kind_codes": {}, "hierarchy": hierarchy}
     if progress is not None:
         progress.clear()
         progress.update({"stage": "confirm", "label": "找框与品类确认 · 找框",
@@ -121,10 +127,14 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                       else "找框与品类确认 · 找框"),
             "done": 0, "total": len(anchors)})
     anchor_set = set(anchors)
+    prompt_kinds = list(standard.labels.values()) if standard else kind_list
     detect_prompt = build_detect_prompt(
-        existing_classes, auto_add, existing_desc, kind_list,
+        existing_classes, auto_add, existing_desc, prompt_kinds,
         base_prompt=(cfg.get("v2_detect_prompt") or "").strip() or DETECT_PROMPT)
     miss_prompt = (cfg.get("v2_miss_prompt") or "").strip() or DETECT_MISS_PROMPT
+    if standard:
+        detect_prompt = standard_prompt(detect_prompt, prompt_kinds)
+        miss_prompt = standard_prompt(miss_prompt, prompt_kinds)
     img_cache = {}
 
     # ---------------- 阶段一：找框与品类确认 ----------------
@@ -139,6 +149,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 on_log, progress)
             video_inv_mats = list(inv.get("materials") or [])
             for it in video_inv_mats:
+                if standard and it.get("kind") not in standard.terms:
+                    continue
                 nm = it["name"]
                 if nm in existing_names:
                     continue
@@ -146,15 +158,21 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 existing_desc.setdefault(nm, it.get("desc") or "")
                 existing_meta[nm] = {"kind": it.get("kind") or ""}
         if bool(cfg.get("react_batch", False)):
+            def batch_prompt(n):
+                text = build_react_batch_prompt(n, kinds=prompt_kinds,
+                                               existing_classes=existing_names)
+                return standard_prompt(text, prompt_kinds) if standard else text
+
             # 批量帧 ReAct（实验，默认关）：每批连续多帧一次多图调用，跨帧上下文保持命名一致
             dets, failed, detect_calls = react_frames_batch(
                 cfg, images, rel,
-                lambda n: build_react_batch_prompt(n, kinds=kind_list,
-                                                   existing_classes=existing_names),
+                batch_prompt,
                 cache, pid, w, cancel, on_log, progress)
         else:
-            react_prompt = build_react_prompt(REACT_MAX_TURNS, kinds=kind_list,
+            react_prompt = build_react_prompt(REACT_MAX_TURNS, kinds=prompt_kinds,
                                               existing_classes=existing_names)
+            if standard:
+                react_prompt = standard_prompt(react_prompt, prompt_kinds)
             dets, failed, detect_calls = react_frames(
                 cfg, anchors, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}
@@ -184,9 +202,13 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         for o in obs:
             raw_name = str(dets[o["frame_path"]][o["det_box_index"]].get("name") or "")
             o["react_name"] = strip_color_words(raw_name)
-    merged_kinds_ok, merged_kinds_fail = merge_kinds(
-        obs, kind_list, kinds_new, on_log=on_log)
-    if mode != "react":
+    if standard:
+        merged_kinds_ok, merged_kinds_fail = standard.classify(
+            obs, cfg, ask_json, kind_list, kinds_new, cancel, on_log, progress)
+    else:
+        merged_kinds_ok, merged_kinds_fail = merge_kinds(
+            obs, kind_list, kinds_new, on_log=on_log)
+    if mode != "react" and not standard:
         writeback_merged_kinds(obs, dets, rel, sigs, cache, pid)
 
     # 同帧同品类重复框去重（不跨品类，避免把显示器上的线缆当重复）
@@ -316,6 +338,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 all_entries.append(ent)
     if auto_add and existing_names and all_entries:
         _reuse_existing_names(all_entries, existing_names, existing_desc, existing_meta)
+    if standard:
+        for entry in all_entries:
+            entry["meta"]["kind"] = entry["bucket_kind"]
 
     # ---------------- 阶段三：归并回写与复核 ----------------
     if progress is not None:
@@ -383,6 +408,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             final_entries, obs_by_id, auto_add=auto_add, on_log=on_log,
             project_root=project_root, img_cache=img_cache, instances=obs_instances)
 
+    if standard:
+        final_entries = standard.verify(final_entries, obs_by_id, existing_names, existing_meta)
+    kind_codes = {e["meta"]["kind"]: e["unspsc"] for e in final_entries if e.get("unspsc")}
     final_names = [e["name"] for e in final_entries]
     final_name_set = set(final_names)
 
@@ -494,14 +522,18 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     persist_kinds = list(hierarchy["groups"])
     final_kind_set = set(persist_kinds)
     final_kinds_new = [k for k in kinds_new if k in final_kind_set]
-    if cache is not None and pid:
+    if standard and pid:
+        cache.save_standard_kinds(pid, kind_codes)
+    elif cache is not None and pid:
         for k in persist_kinds:
             try:
                 cache.kind_vocab_add(pid, k)
             except Exception:
                 pass
 
-    skipped_frames = [frame for frame in frames if frame in occluded and not frames[frame]]
+    pending = {o["frame"] for o in obs if o.get("standard_issue")}
+    skipped_frames = [frame for frame in frames
+                      if (frame in occluded or frame in pending) and not frames[frame]]
     stats = {
         "frames": len(images),
         "detect_calls": detect_calls,
@@ -566,6 +598,7 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "track_group_v": 2,
         "keyframes": [rel[p] for p in anchors],
         "kinds": persist_kinds,
+        "kind_codes": kind_codes,
         "kinds_new": list(final_kinds_new),
         "hierarchy": hierarchy,
         "video_inventory": video_inv_mats,

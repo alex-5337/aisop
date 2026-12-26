@@ -58,8 +58,9 @@ def _parse_objects(obj, W, H):
         name = str(it.get("name") or "").strip()
         if not box or not name:
             continue
-        out.append({"box": box, "confidence": "high", "name": name,
-                    "meta": {"kind": str(it.get("kind") or "").strip()}})
+        meta = {k: str(it.get(k) or "").strip() for k in ("kind", "structure", "function")
+                if k == "kind" or it.get(k)}
+        out.append({"box": box, "confidence": "high", "name": name, "meta": meta})
     return out
 
 
