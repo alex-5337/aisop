@@ -97,36 +97,30 @@ class ReferenceMixin:
             aspects.append(max(1e-6, w / max(1e-6, h)))
         med_a = float(np.median(areas))
         med_r = float(np.median(aspects))
-        img_cache = {}
         scored = []
         for s in hits:
             i = s["img"]
             x, y, w, h = s["box"][1:5]
             try:
-                im = img_cache.get(i)
-                if im is None:
-                    im = Image.open(self.images[i]).convert("RGB")
-                    img_cache[i] = im
+                with Image.open(self.images[i]) as src:
+                    im = src.convert("RGB")
+                    iw, ih = im.size
+                    if iw < 2 or ih < 2:
+                        continue
+                    x0 = max(0, int(round((x - w / 2.0) * iw)))
+                    y0 = max(0, int(round((y - h / 2.0) * ih)))
+                    x1 = min(iw, int(round((x + w / 2.0) * iw)))
+                    y1 = min(ih, int(round((y + h / 2.0) * ih)))
+                    if x1 - x0 < 2 or y1 - y0 < 2:
+                        continue
+                    crop = np.asarray(im.crop((x0, y0, x1, y1)).convert("L"), dtype=np.uint8)
+                    sharp = float(cv2.Laplacian(crop, cv2.CV_64F).var())
             except Exception:
                 continue
-            iw, ih = im.size
-            if iw < 2 or ih < 2:
-                continue
-            x0 = max(0, int(round((x - w / 2.0) * iw)))
-            y0 = max(0, int(round((y - h / 2.0) * ih)))
-            x1 = min(iw, int(round((x + w / 2.0) * iw)))
-            y1 = min(ih, int(round((y + h / 2.0) * ih)))
-            if x1 - x0 < 2 or y1 - y0 < 2:
-                continue
-            try:
-                crop = np.asarray(im.crop((x0, y0, x1, y1)).convert("L"), dtype=np.uint8)
-                sharp = float(cv2.Laplacian(crop, cv2.CV_64F).var())
-            except Exception:
-                sharp = 0.0
             sharp_n = min(1.0, math.log1p(max(0.0, sharp)) / math.log1p(2000.0))
             area_sim = math.exp(-abs(math.log(max(1e-6, w * h) / med_a)))
             aspect_sim = math.exp(-abs(math.log(
-                max(1e-6, (w * iw) / max(1e-6, h * ih)) / med_r)))
+                max(1e-6, w / max(1e-6, h)) / med_r)))
             edge = (x - w / 2.0 <= 0.002 or y - h / 2.0 <= 0.002
                     or x + w / 2.0 >= 0.998 or y + h / 2.0 >= 0.998)
             tiny = w * h < 0.002
@@ -153,6 +147,8 @@ class ReferenceMixin:
         out = ReferenceMixin._pick_standard_samples(self, name, limit, hidden)
         if out:
             return out
+        if ReferenceMixin._all_class_box_samples(self, name):
+            return []  # 有标注框但全部被隐藏/不可读：不再兜底旧轨迹或参考图
         man = self.ai_manifest or {}
         fmap = None
         # 仅新版展示分组（按移入来源保持候选组）才用 tracks；旧状态混组结果退回按当前标注裁图
@@ -165,8 +161,8 @@ class ReferenceMixin:
                 if not cp or self.project_root is None:
                     continue
                 p = Path(self.project_root) / str(cp).replace("\\", os.sep)
-                key = str(p).lower()
-                if key in (hidden or set()) or not p.exists():
+                ckey = "C|" + str(cp).replace("\\", "/").lower()
+                if ckey in (hidden or set()) or not p.exists():
                     continue
                 try:
                     with Image.open(p) as src:
@@ -584,7 +580,10 @@ class ReferenceMixin:
         tk.Label(trow, text="示意图", bg=theme.PANEL, fg=theme.TEXT, font=FONT_B).pack(side="left")
         tk.Label(trow, text=" · " + name, bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
         if not samples:
-            tk.Label(box, text="暂无示例图（该物料还没有标注框）", bg=theme.PANEL, fg=theme.DIM,
+            tip = ("示意图已全部移除（可在「全部标注框」查看原标注框）"
+                   if self._all_class_box_samples(name)
+                   else "暂无示例图（该物料还没有标注框）")
+            tk.Label(box, text=tip, bg=theme.PANEL, fg=theme.DIM,
                      font=FONT_S, anchor="w").pack(fill="x", pady=(px(2), 0))
             return
         ctl = self._build_ref_carousel(

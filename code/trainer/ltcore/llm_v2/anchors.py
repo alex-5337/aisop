@@ -100,6 +100,7 @@ def propagate_anchor_dets(anchors, images, dets, rel, cfg, on_log=None):
             info["propagated_boxes"] += len(merged)
     info["elapsed"] = time.time() - t0
     if on_log:
-        on_log("非关键帧本地跟踪补框：%d 帧补出 %d 框（零 token，耗时 %.1f 秒）"
-               % (info["propagated_frames"], info["propagated_boxes"], info["elapsed"]))
+        tail = (f"，%d 帧未覆盖保持空" % len(info["missed"])) if info["missed"] else ""
+        on_log("非关键帧本地跟踪补框：%d 帧补出 %d 框（零 token，耗时 %.1f 秒）%s"
+               % (info["propagated_frames"], info["propagated_boxes"], info["elapsed"], tail))
     return dets, info

@@ -67,6 +67,15 @@ class VerifyTrainMixin:
         threading.Thread(target=self._verify_worker, args=(path, img, conf),
                          daemon=True).start()
 
+    def _retry_verify_current(self):
+        """旧帧推理结果被丢弃后，确保当前帧仍能补跑一次验证。"""
+        if not (self.verify and self.onnx_path and self.cur >= 0):
+            return
+        if self.verify_busy:
+            self.root.after(120, self._retry_verify_current)
+            return
+        self.run_verify()
+
     def _verify_worker(self, path, img_path, conf):
         """直接用 onnxruntime 做 YOLO 推理（letterbox + NMS），不走 ultralytics，
         避免它检测到 GPU 后尝试联网自动安装 onnxruntime-gpu 导致卡死无响应。"""
@@ -229,19 +238,27 @@ class VerifyTrainMixin:
             self.save_labels(silent=True)
         self.save_classes()
         data_yaml = self.dataset_root / "data.yaml"
-        if self.cfg.get("keyframes_only"):
-            keys = []
+        self._train_only_keyframes = bool(self.cfg.get("keyframes_only"))
+        if self._train_only_keyframes:
             if self.project_root is not None:
                 keys = self.projects.keyframes_for_project(
                     self.project_root, list(self.images),
                     thr=self.llm_cfg.get("keyframe_thr"))
+            else:
+                keys = list(self.images)
             keys = [p for p in keys if Path(p).is_file()]
-            if not keys:
-                messagebox.showwarning("无法训练", "没有可用的关键帧，请先自动选择或手动标记关键帧。",
-                                       parent=self.root)
+            labeled_keys = [p for p in keys if self._label_boxes(p)]
+            skipped = len(keys) - len(labeled_keys)
+            if not labeled_keys:
+                messagebox.showwarning(
+                    "无法训练",
+                    "关键帧里没有已标注图片，请先完成关键帧标注（或先自动选择/手动标记关键帧）。",
+                    parent=self.root)
                 return
-            data_yaml = write_subset_data_yaml(self.dataset_root, keys, self.classes)
-            self.log(f"只训练关键帧：{len(keys)}/{len(self.images)} 张（关键帧清单 data.yaml）")
+            data_yaml = write_subset_data_yaml(self.dataset_root, labeled_keys, self.classes)
+            self.log(f"只训练关键帧：{len(labeled_keys)}/{len(self.images)} 张"
+                     + (f"（跳过未标注关键帧 {skipped} 张）" if skipped else "")
+                     + "（关键帧清单 data.yaml）")
         cmd = [sys.executable, "-u", str(BACKEND),
                "--data", str(data_yaml),
                "--model", self.cfg["model"], "--epochs", str(self.cfg["epochs"]),
@@ -296,8 +313,9 @@ class VerifyTrainMixin:
                 if p.is_file():
                     model = str(p)
             name = time.strftime("训练模型 %Y-%m-%d %H:%M:%S")
-            note = "训练完成自动保存" + (f"，模型：{Path(model).name}" if model
-                                          else "（本次未找到导出的模型文件）")
+            note = "训练完成自动保存" + ("（仅关键帧）" if getattr(
+                self, "_train_only_keyframes", False) else "") + (
+                f"，模型：{Path(model).name}" if model else "（本次未找到导出的模型文件）")
             vid = self.projects.create_version(self.project_root, self.images, self.classes,
                                                self.material_descs, name, note, model_file=model,
                                                metas=self.material_metas)
@@ -343,6 +361,9 @@ class VerifyTrainMixin:
                     if vpath is not None and not (
                             0 <= self.cur < len(self.images)
                             and str(self.images[self.cur]) == vpath):
+                        # 等旧推理线程收尾后，对当前帧补一次验证，避免验证框永久缺失
+                        if self.verify and self.onnx_path:
+                            self.root.after(60, self._retry_verify_current)
                         continue
                     self.verify_boxes = vboxes
                     self._redraw()
@@ -390,7 +411,7 @@ class VerifyTrainMixin:
                             messagebox.showwarning("视频抽帧", "没有读取到任何帧。", parent=self.root)
                     else:
                         extra = "（中途取消，保留已抽取部分）" if cancelled else ""
-                        pre = f"；预选稳定关键帧 {nkeys} 个（标注时直接复用）" if nkeys else ""
+                        pre = f"；自动关键帧 {nkeys} 个（AI 只识别关键帧，其余本地跟踪补框）" if nkeys else ""
                         self.log(f"视频抽帧完成：{saved} 帧（{desc}）→ {dest}{extra}{pre}")
                         pj = Path(proj) if proj else None
                         if pj is not None and pj.is_dir():

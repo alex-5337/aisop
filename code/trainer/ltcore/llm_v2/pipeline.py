@@ -111,6 +111,12 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         anchors = list(images)
     if not anchors and keyframes is not None:
         anchors = list(images)
+    if progress is not None:
+        progress.update({
+            "stage": "confirm",
+            "label": ("找框与品类确认 · 关键帧找框" if len(anchors) < len(images)
+                      else "找框与品类确认 · 找框"),
+            "done": 0, "total": len(anchors)})
     anchor_set = set(anchors)
     detect_prompt = build_detect_prompt(existing_classes, auto_add, existing_desc, kind_list,
                                         scope_note=scope_note)

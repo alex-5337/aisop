@@ -78,6 +78,14 @@ class AiBatchMixin:
         if self.ai_flow_v2:
             self._ai_annotate_current_v2()
             return
+        p = self.images[self.cur]
+        if self.project_root is not None and p not in set(self._project_keyframes()):
+            messagebox.showinfo(
+                "非关键帧",
+                "当前图片不是关键帧。AI 识别只处理关键帧；\n"
+                "可在图片列表点行首 ★ 把它设为关键帧后再标注（批量时非关键帧由本地跟踪自动补框）。",
+                parent=self.root)
+            return
         auto_add = bool(self.ai_auto_add_var.get())
         if auto_add:
             manifest = self.ai_manifest
@@ -95,7 +103,6 @@ class AiBatchMixin:
         self._ai_busy = True
         self._ai_mode = "single"
         self._set_ai_ui()
-        p = self.images[self.cur]
         mode_txt = "自动新增物料" if auto_add else f"按现有物料清单（{len(self.classes)} 个物料）"
         self.log(f"AI 标注中：{p.name}（模式：{mode_txt}，模型 {self.llm_cfg['model']}）…")
 

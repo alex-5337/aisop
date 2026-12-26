@@ -193,7 +193,13 @@ def select_keyframes_for_project(images, project_root=None, max_keys=None, thr=N
     video_groups, photos = split_images_by_source(images, project_root)
     keys = []
     for name in sorted(video_groups):
-        keys.extend(select_keyframes(sorted(video_groups[name]), max_keys=max_keys, thr=thr))
+        grp = sorted(video_groups[name])
+        picked = set(select_keyframes(grp, max_keys=max_keys, thr=thr))
+        if picked:
+            # 首尾帧纳入关键帧：保证两端非关键帧都有前后关键帧可跟踪补框
+            picked.add(grp[0])
+            picked.add(grp[-1])
+        keys.extend(p for p in grp if p in picked)
     keys.extend(sorted(photos))
     if len(_KF_CACHE) > 8:
         _KF_CACHE.clear()

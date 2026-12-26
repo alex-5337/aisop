@@ -258,8 +258,11 @@ class LibraryMixin:
 
     def toggle_keyframe(self, idx=None):
         """手动标记/取消关键帧（写入项目关键帧覆盖记录，立即刷新列表）。"""
-        if self.project_root is None or not self.images:
+        if self.project_root is None:
             self.log("仅项目模式支持关键帧标记")
+            return
+        if not self.images:
+            self.log("请先导入图片，再标记关键帧")
             return
         if idx is None:
             idx = self.cur
@@ -288,8 +291,11 @@ class LibraryMixin:
 
     def auto_keyframes(self):
         """按钮「自动」：按画面变化自动挑选关键帧并写入覆盖表。"""
-        if self.project_root is None or not self.images:
+        if self.project_root is None:
             self.log("仅项目模式支持自动选关键帧")
+            return
+        if not self.images:
+            self.log("请先导入图片，再自动选择关键帧")
             return
         try:
             picked = self.projects.smart_keyframes_for_project(
@@ -685,6 +691,12 @@ class LibraryMixin:
         for _i, p in deleted:
             if self._img_display_name(p) in key_set:
                 was_key = True
+            if self.project_root is not None:
+                try:
+                    rel = str(Path(p).relative_to(Path(self.project_root) / "images"))
+                    self.projects.clear_keyframe_override(self.project_root, rel)
+                except Exception:
+                    pass
             lp = self._label_path(p)
             try:
                 p.unlink()

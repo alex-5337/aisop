@@ -70,7 +70,7 @@ class AiManifestMixin:
                                 and len(v2_names) == len(man_names)
                                 and set(v2_names) == set(man_names)):
                             for k in ("frames", "tracks", "dictionary", "review", "stats",
-                                      "refs", "track_group_v"):
+                                      "refs", "track_group_v", "keyframes"):
                                 if k in saved_v2:
                                     data[k] = saved_v2.get(k)
                             data["tracks"] = _aggregate_manifest_tracks(data.get("tracks"))
@@ -119,12 +119,18 @@ class AiManifestMixin:
         if not pid:
             return
         try:
+            kfs = res.get("keyframes")
+            if not kfs:
+                try:
+                    kfs = [self._img_display_name(k) for k in self._project_keyframes()]
+                except Exception:
+                    kfs = []
             self.project_store.manifest_save(pid, {
                 "names": list(res.get("names") or []),
                 "desc": res.get("desc") or {},
                 "meta": res.get("meta") or {},
                 "aliases": res.get("aliases") or {},
-                "keyframes": [],
+                "keyframes": list(kfs or []),
             }, replace=True)
             self.project_store.set_app_state(f"v2_state_{pid}",
                                                json.dumps(res, ensure_ascii=False))
