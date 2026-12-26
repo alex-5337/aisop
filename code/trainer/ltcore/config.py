@@ -95,6 +95,8 @@ KIND_GENERIC_WORDS = frozenset({
     "包装物", "包装辅材", "包装材料", "包装件",
 })
 _KIND_WORD_RE = _re.compile(r"^[\u4e00-\u9fffA-Za-z0-9]{2,8}$")
+_COLOR_KIND_RE = _re.compile(
+    r"(?:红|橙|黄|绿|青|蓝|紫|黑|白|灰|棕|褐|粉|银|金|彩|米|深|浅)色")
 
 
 def is_invalid_kind(word):
@@ -107,7 +109,7 @@ def is_valid_new_kind(word):
     seg = str(word or "").strip()
     if not _KIND_WORD_RE.match(seg) or is_invalid_kind(seg):
         return False
-    if "色" in seg:
+    if _COLOR_KIND_RE.search(seg):
         return False
     return not seg.endswith(("状", "形", "的"))
 

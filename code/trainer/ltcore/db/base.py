@@ -12,7 +12,7 @@ from ._common import _json_obj
 from .kind_migration import migrate_kind_paths
 from .unspsc import seed_unspsc
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 _KIND_PATH_VERSION = 27
 _LEGACY_SCHEMA_VERSION = 26
 

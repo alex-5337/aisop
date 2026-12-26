@@ -266,7 +266,7 @@ class TestVersionMetaAndOcclusion(unittest.TestCase):
         # 占位词仍留未定，等待人工/AI 判定
         self.assertEqual(normalize_kind(f.material_metas["L5"]["kind"], "L5",
                                         f.project_store.vocab), "")
-        self.assertEqual(self._schema_version(), 28)
+        self.assertEqual(self._schema_version(), 29)
 
     @staticmethod
     def _schema_version():

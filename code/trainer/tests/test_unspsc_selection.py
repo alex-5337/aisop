@@ -41,6 +41,33 @@ class TestStandardKinds(unittest.TestCase):
         self.assertEqual(self.store.standard_search("99999999"), [])
         self.assertNotIn("轴承", self.store.kind_vocab(self.pid))
 
+    def test_catalog_has_full_chinese_names(self):
+        row = self.store.db.query_one(
+            "SELECT count(*), sum(zh IS NOT NULL AND zh!=''), "
+            "sum(zh_title IS NOT NULL AND zh_title!='') FROM unspsc WHERE selectable=1")
+        self.assertEqual(tuple(row), (76947, 76947, 76947))
+        self.assertEqual(self.store.standard_search("端盖")[0],
+                         ("31171524", "Bearing caps", "轴承端盖"))
+        self.assertEqual(self.store.standard_kind_names(
+            ["31171609", "53131502", "10101501"]),
+            {"31171609": "衬套套筒", "53131502": "牙膏", "10101501": "猫类"})
+
+    def test_local_chinese_candidates_skip_retrieval_call(self):
+        sel = StandardSelection(self.store, self.pid)
+        prompts = []
+
+        def ask(cfg, prompt, images, **kwargs):
+            prompts.append(prompt)
+            assert prompt.startswith("UNSPSC 选类")
+            rows = json.loads(prompt.split("\n")[-1])
+            item = rows[0]
+            return {"items": [{"id": item["id"], "code": item["choices"][0][0]}]}
+
+        found = sel._lookup([("端盖", "", "")], {}, ask, threading.Event(),
+                            lambda _m: None)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(found[("端盖", "", "")], ("31171524", "轴承端盖"))
+
     def run_ai(self, kind, answer=None, name="十字螺钉"):
         frame = _make_image(self.root / self.pid / "a.png")
         def fake(cfg, prompt, images, **kwargs):
@@ -107,7 +134,7 @@ class TestStandardKinds(unittest.TestCase):
         self.assertIn("拧螺栓", choice)
 
     def test_many_variants_same_kind_use_representatives_and_propagate(self):
-        obs = [{"meta": {"kind": "端盖", "structure": f"结构{i}", "function": f"用途{i}"},
+        obs = [{"meta": {"kind": "神秘部件", "structure": f"结构{i}", "function": f"用途{i}"},
                 "kind": "", "review": []} for i in range(30)]
         calls = []
 
@@ -136,7 +163,8 @@ class TestStandardKinds(unittest.TestCase):
     def test_product_hit_also_offers_verified_parent(self):
         candidates = self.store.standard_candidates(["bushing sleeve"])
         family = "Bearings and bushings and wheels and gears"
-        self.assertIn(("31171609", family + " / Bushings / Bushing sleeve", ""), candidates)
+        self.assertIn(("31171609", family + " / Bushings / Bushing sleeve", "衬套套筒"),
+                      candidates)
         self.assertIn(("31171600", family + " / Bushings", "衬套"), candidates)
         self.assertNotIn("31170000", {r[0] for r in candidates})
 

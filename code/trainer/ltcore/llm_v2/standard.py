@@ -43,44 +43,70 @@ class StandardSelection:
     def __init__(self, store, pid):
         self.store = store
         self.terms = store.standard_terms(pid)
+        self.static = store.standard_terms(None)
         self.labels = dict(self.terms.values())
+        self._cand_cache = {}
+
+    def _local_candidates(self, kind):
+        if kind not in self._cand_cache:
+            self._cand_cache[kind] = self.store.standard_candidates([kind])
+        return self._cand_cache[kind]
 
     def _lookup(self, keys, cfg, ask_json, cancel, on_log):
         items = [{"id": i, "kind": w, "structure": s, "function": f}
                  for i, (w, s, f) in enumerate(keys, 1)]
-        queries = _ask_items(cfg, ask_json, items, False, cancel, on_log)
+        choices_of = {}
+        missing_queries = []
+        for item in items:
+            rows = self._local_candidates(item["kind"])
+            if rows:
+                choices_of[item["id"]] = rows
+            else:
+                missing_queries.append(item)
+        if missing_queries:
+            queries = _ask_items(cfg, ask_json, missing_queries, False, cancel, on_log)
+            for item in missing_queries:
+                query = queries.get(item["id"], {})
+                keywords = []
+                for field in ("query", "alternative"):
+                    text = query.get(field)
+                    if isinstance(text, str) and text.isascii() and any(c.isalpha() for c in text):
+                        keywords.append(text[:QUERY_LENGTH])
+                rows = self.store.standard_candidates(keywords)
+                if rows:
+                    choices_of[item["id"]] = rows
         candidates = []
         for item in items:
-            query = queries.get(item["id"], {})
-            keywords = []
-            for field in ("query", "alternative"):
-                text = query.get(field)
-                if isinstance(text, str) and text.isascii() and any(c.isalpha() for c in text):
-                    keywords.append(text[:QUERY_LENGTH])
-            rows = self.store.standard_candidates(keywords)
+            rows = choices_of.get(item["id"])
             if rows:
                 candidates.append(dict(item, choices=rows))
         if not candidates:
             return {}
         picks = _ask_items(cfg, ask_json, candidates, True, cancel, on_log)
+        picked_codes = set()
+        for item in candidates:
+            code = str(picks.get(item["id"], {}).get("code", ""))
+            if code in {row[0] for row in item["choices"]}:
+                picked_codes.add(code)
+        names = self.store.standard_kind_names(picked_codes) if picked_codes else {}
         found = {}
         for item in candidates:
             pick = picks.get(item["id"], {})
             code = str(pick.get("code", ""))
             if code not in {row[0] for row in item["choices"]}:
                 continue
-            zh = self.labels.get(code) or str(pick.get("zh") or "").strip()
+            zh = self.labels.get(code) or names.get(code) or str(pick.get("zh") or "").strip()
             if (not is_valid_new_kind(zh) or zh in GENERIC_TERMS
                     or zh.startswith(("其他", "其它", "未知", "未分类", "杂项"))
                     or not any("\u4e00" <= ch <= "\u9fff" for ch in zh)
-                    or (zh in self.terms and self.terms[zh][0] != code)):
+                    or (zh in self.static and self.static[zh][0] != code)):
                 continue
             found[keys[item["id"] - 1]] = (code, zh)
         return found
 
     def _merge_found(self, found, matches):
         for key, (code, zh) in found.items():
-            old = self.terms.get(zh)
+            old = self.static.get(zh)
             if old and old[0] != code:
                 continue
             zh = self.labels.get(code) or zh
