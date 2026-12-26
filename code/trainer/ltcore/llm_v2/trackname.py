@@ -18,9 +18,9 @@ from .dictionary import normalize_kind
 from .kindmerge import _image_clusters, obs_features, summarize_meta
 from .classnorm import essence_conflict, suggest_existing_names
 from .imaging import _obs_crop_im, _prep_llm_crop, LABEL_CROP_MIN_SIDE
-from ._shared import _match_class_name, _obs_sig_part, _pick_diverse_obs
+from ._shared import _match_class_name, _obs_sig_part, _pick_best_obs
 
-TRACK_MAX_VIEWS = 8   # 单条轨迹一次命名最多喂给大模型的视图数
+TRACK_MAX_VIEWS = 6   # 单条轨迹一次命名喂给大模型的视图数（挑最佳 6 张）
 
 
 def build_track_units(valid_obs, obs_instances, obs_by_id, on_log=None):
@@ -131,7 +131,7 @@ def name_track_job(ids, *, cfg, ask_json, obs_by_id, img_cache, project_root,
         if hit is not None and isinstance(hit[2], dict) and isinstance(hit[2].get("parsed"), dict):
             return {"parsed": hit[2]["parsed"], "error": "", "retry_mode": "cache",
                     "dom_kind": dom_kind}
-    views = _pick_diverse_obs(ids, obs_by_id, limit=min(TRACK_MAX_VIEWS, len(ids)))
+    views = _pick_best_obs(ids, obs_by_id, limit=min(TRACK_MAX_VIEWS, len(ids)))
     crop_side = _crop_side(ids, obs_by_id)
     prompt = build_track_name_prompt(
         len(views), _track_line(objs, dom_kind), ref_names,

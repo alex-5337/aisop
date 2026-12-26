@@ -217,6 +217,17 @@ class TestSharpViewSelection(unittest.TestCase):
         self.assertTrue(all(p["id"] in (0, 1) for p in picked))
         self.assertEqual(len(picked), 2)
 
+    def test_pick_best_obs_selects_six_clear_views(self):
+        from ltcore.llm_v2._shared import _pick_best_obs
+        obs = {}
+        for i in range(8):
+            obs[i] = {"id": i, "frame": "f%d" % i, "confidence": "high",
+                      "sharp": 120.0 if i < 6 else 5.0,
+                      "box": [0.5, 0.5, 0.2, 0.2], "hash": None}
+        picked = _pick_best_obs(list(obs), obs, limit=6)
+        self.assertEqual(len(picked), 6)
+        self.assertEqual({p["id"] for p in picked}, {0, 1, 2, 3, 4, 5})
+
     def test_track_name_prompt_refuses_guessing_unclear_label(self):
         from ltcore.llm_v2.prompts import TRACK_NAME_PROMPT
         self.assertIn("无法确认时绝不猜测", TRACK_NAME_PROMPT)

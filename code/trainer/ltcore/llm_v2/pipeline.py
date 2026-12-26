@@ -1,15 +1,13 @@
-"""大模型标注流程 v2 新主线（轨迹优先命名）。
+"""大模型标注流程 v2 新主线（关键帧找框定类 → 轨迹 → 最佳6图定名 → 补非关键帧）。
 
-流程（3 个阶段）：
-1. 找框与品类确认：全部帧送模型找框（框 + 本质属性 + 裁剪，不抽关键帧）→ 过滤场景大框
-   → 合并品类（模型给的品类词归并到统一词表，无法归并记复核不写标签）
-   → 归并结果回写缓存、同帧同品类去重；
-2. 轨迹多视图命名：跨帧实例关联（几何连续性+旋转鲁棒外观特征）画出全部轨迹（含单帧），
-   每条轨迹先按外观纯度拆分串号视图，再采样跨帧差异最大的多张裁剪图一次喂给大模型，
-   量身定制类名/本质属性/品类；命名只依据该轨迹自身的视图与属性；
-3. 定名后当场归并回写与复核：同名/近名确定性归并 → 按 kind 分桶一次完成同类合并/
-   规范命名/假类剔除 → 确定性外观原型与跨帧实例一致性兜底 → 强制 kind、
-   生成参考图与展示分组、写回标签、整理复核队列。
+流程（7 步）：
+1. 关键帧找框并查标准品类维表定大类（kind/UNSPSC 编码；框+本质属性+裁剪，同帧同品类去重）；
+2. 按大类分组，用框位置、帧顺序、几何连续性与外观特征把关键帧框聚合成轨迹；
+3. 合并断裂轨迹（ReID 片段重连、遮挡续接、单帧碎片并入）；
+4. 每条轨迹挑质量最佳的 6 张裁剪图喂给大模型定物料名与属性（只依据轨迹自身视图）；
+5. 定名后再次合并轨迹（同名/近名归并 + 同品类合并 + 一致性校正）；
+6. 检查关键帧标注是否遵循所属轨迹的物料，修正错配、未归属框转复核；
+7. 只从最终通过校验的关键帧轨迹标注出发，给非关键帧本地跟踪补标注（零 token）。
 
 本模块不依赖 Tk、不直接写数据库；数据库缓存的读写通过传入的 cache 对象完成。
 """
@@ -80,6 +78,36 @@ from .writeback import (
     _drop_multi_object_boxes,
     _save_material_refs,
 )
+
+
+def _link_keyframe_instances(valid_obs, anchors, on_log=None):
+    """按大类分组，按关键帧顺序、位置连续性与外观把关键帧框聚合成跨帧实例。"""
+    if not valid_obs:
+        return []
+    rank = {Path(p): i for i, p in enumerate(anchors)}
+    groups = defaultdict(list)
+    for o in valid_obs:
+        groups[o.get("unspsc") or o.get("kind") or ""].append(o)
+    instances = []
+    for rows in groups.values():
+        if len(rows) < 2:
+            continue
+        copies = []
+        for o in rows:
+            c = dict(o)
+            t = rank.get(o.get("frame_path"))
+            if t is not None:
+                c["fi"] = t
+            copies.append(c)
+        try:
+            instances.extend(link_instances(copies, embed_fn=lambda x: x.get("emb")))
+        except Exception as ex:
+            if on_log:
+                on_log("跨帧实例关联跳过：%s" % str(ex)[:120])
+    if on_log:
+        on_log("关键帧轨迹关联：%d 个品类、%d 条跨帧实例"
+               % (len(groups), len(instances)))
+    return instances
 
 
 def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=None,
@@ -177,21 +205,15 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                 cfg, anchors, rel, react_prompt, cache, pid, w, cancel, on_log, progress)
         sigs = {}
     else:
-        # 只让大模型看关键帧找框；非关键帧随后用本地跟踪自动补框（零 token）
+        # 只让大模型看关键帧找框；非关键帧在轨迹定名与关键帧校验后用本地跟踪补标注（零 token）
         dets, failed, sigs, detect_calls = detect_frames(
             cfg, anchors, rel, detect_prompt, ask_json, cache, pid, w, cancel, on_log,
             progress, miss_prompt=miss_prompt)
     if cancel.is_set():
         raise _Cancelled()
-    if len(anchors) < len(images):
-        if on_log:
-            progress_txt = ""
-            if progress is not None:
-                progress["label"] = "非关键帧本地跟踪补框"
-            on_log("关键帧找框：%d/%d 帧送大模型，其余 %d 帧本地跟踪自动补框%s"
-                   % (len(anchors), len(images), len(images) - len(anchors), progress_txt))
-        dets, _prop_info = propagate_anchor_dets(
-            anchors, images, dets, rel, cfg, on_log=on_log)
+    if len(anchors) < len(images) and on_log:
+        on_log("关键帧找框：%d/%d 帧送大模型；其余 %d 帧待轨迹定名与关键帧校验后"
+               "本地跟踪补标注" % (len(anchors), len(images), len(images) - len(anchors)))
     for p in images:
         dets.setdefault(p, [])
     archive_frame_crops(images, dets, rel, project_root, img_cache, w, cancel,
@@ -225,16 +247,8 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                         rotations=emb_rotations, workers=w)
     if cancel.is_set():
         raise _Cancelled()
-    # 跨帧实例关联只用于多视图聚合与最终一致性校正，不作为 kind/命名特征
-    obs_instances = []
-    if valid_obs:
-        try:
-            obs_instances = link_instances(
-                valid_obs, embed_fn=lambda o: o.get("emb"),
-                project_root=project_root, img_cache=img_cache, on_log=on_log)
-        except Exception as ex:
-            if on_log:
-                on_log("跨帧实例关联跳过：%s" % str(ex)[:120])
+    # 跨帧实例关联只用于关键帧轨迹聚合与最终一致性校正，不作为 kind/命名特征
+    obs_instances = _link_keyframe_instances(valid_obs, anchors, on_log=on_log)
     for ii, members in enumerate(obs_instances):
         for oid in members:
             o = obs_by_id.get(oid)
@@ -479,18 +493,35 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
     if progress is not None:
         progress["done"] = 1
 
-    # 写回每个框的最终类别
+    # 关键帧标注校验：每个关键帧框的最终物料/大类必须与其所属轨迹一致
+    owner = {}
+    owner_kind = {}
     for e in final_entries:
+        kind = str((e.get("meta") or {}).get("kind") or "").strip()
         for oid in e.get("members") or []:
-            o = obs_by_id.get(oid)
-            if o is not None:
-                o["class"] = e["name"]
-    for o in obs:
-        if (o.get("kind") and not o.get("class") and not o.get("suppressed")
-                and not o.get("review")):
+            owner[oid] = e["name"]
+            owner_kind[oid] = kind
+    keyframe_checked = 0
+    keyframe_fixed = 0
+    for oid, o in obs_by_id.items():
+        name = owner.get(oid)
+        if name:
+            keyframe_checked += 1
+            if o.get("class") and o.get("class") != name:
+                keyframe_fixed += 1
+            o["class"] = name
+            kind = owner_kind.get(oid)
+            if kind and o.get("kind") and o["kind"] != kind:
+                keyframe_fixed += 1
+                o["kind"] = kind
+        elif (o.get("kind") and not o.get("suppressed") and not o.get("review")):
             # 理论上不会发生；兜底避免静默丢框
-            o["review"].append("轨迹命名后未归类")
+            o["review"].append("关键帧标注未遵循任何物料轨迹，待人工确认")
             o["class"] = None
+    if on_log:
+        on_log("关键帧标注校验：%d 框遵循轨迹物料%s"
+               % (keyframe_checked, ("（修正 %d 框错配/错类）" % keyframe_fixed)
+                  if keyframe_fixed else ""))
 
     onto_issues = validate_ontology(final_names, desc_out, meta_out,
                                     baseline=existing_names, kinds=kinds_final)
@@ -516,6 +547,41 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
             continue
         frames[o["frame"]].append([cls] + [float(v) for v in o["box"]])
         assigned_boxes += 1
+
+    # 非关键帧补标注：只从最终通过校验的关键帧轨迹标注出发做本地跟踪
+    propagated_frames = propagated_boxes = 0
+    if len(anchors) < len(images):
+        anchor_dets = {}
+        for e in final_entries:
+            name = e["name"]
+            for oid in e.get("members") or []:
+                o = obs_by_id.get(oid)
+                if o is None or o.get("frame_path") not in anchor_set:
+                    continue
+                anchor_dets.setdefault(o["frame_path"], []).append({
+                    "box": list(o["box"]), "confidence": o.get("confidence", "high"),
+                    "meta": dict(o.get("meta") or {}), "class": name})
+        if any(anchor_dets.values()):
+            prop_out, _info = propagate_anchor_dets(
+                anchors, images, anchor_dets, rel, cfg, on_log=on_log)
+            for p in images:
+                if p in anchor_set:
+                    continue
+                frame = rel[p]
+                if frames.get(frame):
+                    continue
+                boxes = []
+                for d in prop_out.get(p) or []:
+                    cls = d.get("class")
+                    if cls in final_name_set:
+                        boxes.append([cls] + [float(v) for v in d.get("box") or []])
+                if boxes:
+                    frames[frame] = boxes
+                    propagated_frames += 1
+                    propagated_boxes += len(boxes)
+        elif on_log:
+            on_log("非关键帧本地跟踪补标注跳过：没有可用的关键帧轨迹标注")
+    assigned_boxes += propagated_boxes
 
     # 只把最终保留类别实际使用的合法品类写入项目词表（被合并/转复核的候选 kind 不再落库）
     hierarchy = build_hierarchy(final_names, meta_out, kinds_final)
@@ -556,6 +622,10 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
         "skipped_boxes": skipped_boxes,
         "skipped_frames": len(skipped_frames),
         "assigned_boxes": assigned_boxes,
+        "keyframe_checked": keyframe_checked,
+        "keyframe_fixed": keyframe_fixed,
+        "propagated_frames": propagated_frames,
+        "propagated_boxes": propagated_boxes,
         "kinds_new": len(final_kinds_new),
         "global_merge_groups": kg_stats.get("groups", 0) if auto_add else 0,
         "tiny_reviewed": kg_stats.get("dropped_classes", 0) if auto_add else 0,

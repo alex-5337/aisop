@@ -549,12 +549,81 @@ class TestAnnotateV2EndToEnd(unittest.TestCase):
                               project_root=self.root, auto_add=True, workers=2)
         self.assertEqual(res["names"], ["测试蓝盒"])
         self.assertTrue(seen)
-        # 同外观 8 帧连成一条轨迹，一次喂全部 8 张跨帧视图
+        # 同外观 8 帧连成一条轨迹，命名只喂最佳 6 张跨帧视图
         self.assertEqual(len(seen), 1)
-        self.assertEqual(seen[0][0], 8)
+        self.assertEqual(seen[0][0], 6)
         self.assertIn("同一物理实例", seen[0][1])
-        self.assertIn("8 张裁剪图", seen[0][1])
+        self.assertIn("6 张裁剪图", seen[0][1])
         self.assertIn("主要判断依据", seen[0][1])
+
+    def test_keyframes_then_track_name_then_fill_non_keyframes(self):
+        from unittest import mock
+        from ltcore.llm_v2 import pipeline as P
+        frames = [_make_image(self.root / "images" / "video" / "vid_order" /
+                              ("f%03d.png" % i), seed=0, size=200) for i in range(3)]
+        anchors = [frames[0], frames[2]]
+        detect_seen, track_calls, order, prop_seen = [], [], [], {}
+
+        def fake_detect(cfg, images, rel, *args, **kwargs):
+            detect_seen.extend(list(images))
+            dets = {p: [{"box": list(BOX_A), "confidence": "high",
+                         "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"}}]
+                    for p in images}
+            return dets, set(), {p: "" for p in images}, len(images)
+
+        def fake(cfg, prompt, images, timeout=120, temperature=None):
+            k = _kind(prompt)
+            if k == "trackname":
+                track_calls.append(len(images))
+                order.append("trackname")
+                return {"usable": True, "name": "测试蓝盒", "desc": "",
+                        "meta": {"kind": "盒", "material": "硬塑料", "form": "方形"},
+                        "aliases": []}
+            raise AssertionError(k)
+
+        def fake_prop(anchor_list, image_list, dets, rel, cfg, on_log=None):
+            order.append("propagate")
+            prop_seen["anchors"] = list(anchor_list)
+            prop_seen["dets"] = {p: [dict(d) for d in ds] for p, ds in dets.items() if ds}
+            out = {p: list(dets.get(p) or []) for p in image_list}
+            out[frames[1]] = [{"box": list(BOX_B), "class": "测试蓝盒",
+                               "meta": {"kind": "盒"}, "propagated": True}]
+            return out, {"missed": []}
+
+        with _patch_llm(fake), \
+                mock.patch.object(P, "detect_frames", side_effect=fake_detect), \
+                mock.patch.object(P, "propagate_anchor_dets", side_effect=fake_prop):
+            res = annotate_v2({"model": "fake", "workers": 2, "annotate_mode": "track"},
+                              frames, project_root=self.root, auto_add=True, workers=2,
+                              keyframes=anchors)
+        self.assertEqual(detect_seen, anchors)
+        self.assertEqual(order, ["trackname", "propagate"])
+        self.assertEqual(track_calls, [2])
+        self.assertEqual(prop_seen["anchors"], anchors)
+        for ds in prop_seen["dets"].values():
+            self.assertTrue(all(d.get("class") == "测试蓝盒" for d in ds))
+        self.assertEqual(res["stats"]["keyframe_checked"], 2)
+        self.assertEqual(res["stats"]["propagated_boxes"], 1)
+        self.assertEqual(len(res["frames"]["f000.png"]), 1)
+        self.assertEqual(res["frames"]["f001.png"][0][0], "测试蓝盒")
+        self.assertEqual(res["frames"]["f002.png"][0][0], "测试蓝盒")
+
+    def test_keyframe_track_linking_respects_category(self):
+        from ltcore.llm_v2 import pipeline as P
+        obs = []
+        for i in range(2):
+            o = {"id": i, "fi": i * 2, "frame": "video/v1/%05d.jpg" % (i * 2 + 1),
+                 "frame_path": self.root / ("f%d.png" % i), "box": [0.5, 0.5, 0.2, 0.2],
+                 "kind": "甲" if i == 0 else "乙", "hash": __import__("numpy").ones(256, dtype=bool)}
+            obs.append(o)
+        insts = P._link_keyframe_instances(
+            obs, [self.root / "f0.png", self.root / "f2.png"])
+        self.assertEqual(insts, [])
+        obs[1]["kind"] = "甲"
+        obs[1]["frame"] = "video/v1/00001.jpg"
+        insts = P._link_keyframe_instances(
+            obs, [self.root / "f0.png", self.root / "f1.png"])
+        self.assertEqual(insts, [[0, 1]])
 
     def test_cancel_raises_and_writes_nothing(self):
         frames = self._make_seq(3, sub="vid_cancel")

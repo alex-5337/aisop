@@ -15,7 +15,7 @@ from ._shared import _Cancelled
 
 def detect_frames(cfg, images, rel, detect_prompt, ask_json, cache, pid, w, cancel,
                   on_log, progress=None, miss_prompt=None):
-    """阶段一 A：全帧找框（缓存命中直接复用，否则并发调用模型并回写缓存）。"""
+    """阶段一 A：关键帧找框（缓存命中直接复用，否则并发调用模型并回写缓存）。"""
     dets = {}
     pend = []
     failed = set()

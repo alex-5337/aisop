@@ -1,6 +1,7 @@
 """跨阶段共用的类条目工具：命名匹配、代表框与样例图挑选、中位框与去重追加。"""
 from __future__ import annotations
 
+import math
 import re
 
 import numpy as np
@@ -63,6 +64,57 @@ def _rep_obs_of(entry, obs_by_id):
     return max(objs, key=lambda o: (
         str(o.get("confidence") or "high").lower() == "high",
         float(o.get("sharp") or 0.0), _area(o["box"])))
+
+
+def _pick_best_obs(members, obs_by_id, limit=6):
+    """从轨迹成员中挑质量最佳的 limit 张裁剪：清晰、框大小/宽高比接近中位、不贴边，
+    优先不同帧。用于轨迹命名，避免模糊/边角视图带偏命名。"""
+    objs = [obs_by_id[i] for i in (members or []) if i in obs_by_id]
+    if not objs:
+        return []
+    def _b(o):
+        b = o.get("box") or [0.0, 0.0, 0.0, 0.0]
+        try:
+            x, y, w, h = [float(v) for v in b[:4]]
+        except Exception:
+            return 0.5, 0.5, 0.1, 0.1
+        return x, y, w, h
+    areas = sorted(max(1e-6, _b(o)[2] * _b(o)[3]) for o in objs)
+    aspects = sorted(max(1e-6, _b(o)[2] / max(_b(o)[3], 1e-6)) for o in objs)
+    med_a = areas[len(areas) // 2]
+    med_r = aspects[len(aspects) // 2]
+    max_sharp = max(float(o.get("sharp") or 0.0) for o in objs)
+    scored = []
+    for o in objs:
+        x, y, w, h = _b(o)
+        sharp = max(0.0, float(o.get("sharp") or 0.0))
+        sharp_n = (min(1.0, math.log1p(sharp) / math.log1p(2000.0))
+                   if max_sharp > 0 else 0.0)
+        area_sim = math.exp(-abs(math.log(max(1e-6, w * h) / med_a)))
+        aspect_sim = math.exp(-abs(math.log(max(1e-6, w / max(h, 1e-6)) / med_r)))
+        edge = (x <= 0.002 or y <= 0.002
+                or x + w >= 0.998 or y + h >= 0.998)
+        tiny = w * h < 0.002
+        conf = 0.35 if str(o.get("confidence") or "high").lower() == "high" else 0.0
+        score = (1.2 * sharp_n + 0.8 * area_sim + 0.5 * aspect_sim + conf
+                 + (0.3 if not edge else -0.5) - (0.5 if tiny else 0.0))
+        scored.append((score, o))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    limit = max(1, int(limit))
+    out, frames = [], set()
+    for _s, o in scored:
+        if o.get("frame") in frames:
+            continue
+        frames.add(o.get("frame"))
+        out.append(o)
+        if len(out) >= limit:
+            return out
+    for _s, o in scored:
+        if o not in out:
+            out.append(o)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _pick_diverse_obs(members, obs_by_id, limit=3, rep=None):
