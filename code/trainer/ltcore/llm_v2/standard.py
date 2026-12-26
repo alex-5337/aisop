@@ -76,32 +76,44 @@ class StandardSelection:
                 if rows:
                     choices_of[item["id"]] = rows
         candidates = []
+        direct = {}
         for item in items:
             rows = choices_of.get(item["id"])
-            if rows:
+            if not rows:
+                continue
+            if len(rows) == 1:
+                direct[keys[item["id"] - 1]] = rows[0][0]
+            else:
                 candidates.append(dict(item, choices=rows))
-        if not candidates:
+        if not candidates and not direct:
             return {}
-        picks = _ask_items(cfg, ask_json, candidates, True, cancel, on_log)
-        picked_codes = set()
+        picks = (_ask_items(cfg, ask_json, candidates, True, cancel, on_log)
+                 if candidates else {})
+        picked_codes = set(direct.values())
         for item in candidates:
             code = str(picks.get(item["id"], {}).get("code", ""))
             if code in {row[0] for row in item["choices"]}:
                 picked_codes.add(code)
         names = self.store.standard_kind_names(picked_codes) if picked_codes else {}
         found = {}
+
+        def _accept(key, code, pick_zh=""):
+            zh = self.labels.get(code) or names.get(code) or str(pick_zh or "").strip()
+            if (not is_valid_new_kind(zh) or zh in GENERIC_TERMS
+                    or zh.startswith(("其他", "其它", "未知", "未分类", "杂项"))
+                    or not any("\u4e00" <= ch <= "\u9fff" for ch in zh)
+                    or (zh in self.static and self.static[zh][0] != code)):
+                return
+            found[key] = (code, zh)
+
+        for key, code in direct.items():
+            _accept(key, code)
         for item in candidates:
             pick = picks.get(item["id"], {})
             code = str(pick.get("code", ""))
             if code not in {row[0] for row in item["choices"]}:
                 continue
-            zh = self.labels.get(code) or names.get(code) or str(pick.get("zh") or "").strip()
-            if (not is_valid_new_kind(zh) or zh in GENERIC_TERMS
-                    or zh.startswith(("其他", "其它", "未知", "未分类", "杂项"))
-                    or not any("\u4e00" <= ch <= "\u9fff" for ch in zh)
-                    or (zh in self.static and self.static[zh][0] != code)):
-                continue
-            found[keys[item["id"] - 1]] = (code, zh)
+            _accept(keys[item["id"] - 1], code, pick.get("zh"))
         return found
 
     def _merge_found(self, found, matches):

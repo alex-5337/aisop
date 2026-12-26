@@ -52,6 +52,20 @@ class TestStandardKinds(unittest.TestCase):
             ["31171609", "53131502", "10101501"]),
             {"31171609": "衬套套筒", "53131502": "牙膏", "10101501": "猫类"})
 
+    def test_single_local_candidate_skips_selection_llm(self):
+        sel = StandardSelection(self.store, self.pid)
+        calls = []
+
+        def ask(*args, **kwargs):
+            calls.append(args)
+            raise AssertionError("单候选不应调用选类模型")
+
+        key = ("31163000", "", "")
+        found = sel._lookup([key], {}, ask, threading.Event(), lambda _m: None)
+        self.assertEqual(calls, [])
+        self.assertEqual(found[key],
+                         ("31163000", self.store.standard_kind_names(["31163000"])["31163000"]))
+
     def test_local_chinese_candidates_skip_retrieval_call(self):
         sel = StandardSelection(self.store, self.pid)
         prompts = []

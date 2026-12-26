@@ -562,6 +562,9 @@ def annotate_v2_pipeline(cfg, images, ask_json, project_root=None, display_name=
                     "box": list(o["box"]), "confidence": o.get("confidence", "high"),
                     "meta": dict(o.get("meta") or {}), "class": name})
         if any(anchor_dets.values()):
+            if progress is not None:
+                progress.update({"label": "非关键帧补标注", "done": 0,
+                                 "total": max(1, len(images) - len(anchors))})
             prop_out, _info = propagate_anchor_dets(
                 anchors, images, anchor_dets, rel, cfg, on_log=on_log)
             for p in images:
