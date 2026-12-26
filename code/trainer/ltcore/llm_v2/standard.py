@@ -1,11 +1,15 @@
 """用本地 UNSPSC 候选约束品类，物料命名和归并不得改写核验结果。"""
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..config import is_valid_new_kind, single_kind
 from ._shared import _Cancelled
 from .prompts import standard_lookup_prompt
 
-LOOKUP_BATCH = 12
+LOOKUP_BATCH = 24
+LOOKUP_WORKERS = 4
+LOOKUP_MAX_VARIANTS = 4       # 同品类最多取几个高频描述查码，避免逐框自由文本把分组炸开
+LOOKUP_VARIANT_FALLBACK = 12  # 代表描述出现多码时，剩余描述不多才逐组补查
 QUERY_LENGTH = 60
 GENERIC_TERMS = {"设备", "配件", "零件", "工具", "零部件", "金属件", "塑料件", "五金件"}
 
@@ -41,7 +45,7 @@ class StandardSelection:
         self.terms = store.standard_terms(pid)
         self.labels = dict(self.terms.values())
 
-    def _lookup(self, keys, matches, cfg, ask_json, cancel, on_log):
+    def _lookup(self, keys, cfg, ask_json, cancel, on_log):
         items = [{"id": i, "kind": w, "structure": s, "function": f}
                  for i, (w, s, f) in enumerate(keys, 1)]
         queries = _ask_items(cfg, ask_json, items, False, cancel, on_log)
@@ -57,8 +61,9 @@ class StandardSelection:
             if rows:
                 candidates.append(dict(item, choices=rows))
         if not candidates:
-            return
+            return {}
         picks = _ask_items(cfg, ask_json, candidates, True, cancel, on_log)
+        found = {}
         for item in candidates:
             pick = picks.get(item["id"], {})
             code = str(pick.get("code", ""))
@@ -70,8 +75,63 @@ class StandardSelection:
                     or not any("\u4e00" <= ch <= "\u9fff" for ch in zh)
                     or (zh in self.terms and self.terms[zh][0] != code)):
                 continue
+            found[keys[item["id"] - 1]] = (code, zh)
+        return found
+
+    def _merge_found(self, found, matches):
+        for key, (code, zh) in found.items():
+            old = self.terms.get(zh)
+            if old and old[0] != code:
+                continue
+            zh = self.labels.get(code) or zh
             self.labels[code] = zh
-            matches[keys[item["id"] - 1]] = self.terms[zh] = (code, zh)
+            self.terms[zh] = (code, zh)
+            matches[key] = (code, zh)
+
+    def _run_lookups(self, keys, matches, cfg, ask_json, cancel, on_log, progress):
+        if not keys:
+            return
+        batches = [keys[i:i + LOOKUP_BATCH] for i in range(0, len(keys), LOOKUP_BATCH)]
+        done = 0
+
+        def _finish(batch, found):
+            nonlocal done
+            self._merge_found(found, matches)
+            done += len(batch)
+            if progress is not None:
+                progress["done"] = progress.get("done", 0) + len(batch)
+            if on_log:
+                on_log("UNSPSC 标准品类检索 %d/%d 项" % (done, len(keys)))
+
+        if len(batches) == 1 or LOOKUP_WORKERS <= 1:
+            for batch in batches:
+                found = self._lookup(batch, cfg, ask_json, cancel, on_log)
+                _finish(batch, found)
+            return
+        ex = ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(batches)))
+        try:
+            futs = {ex.submit(self._lookup, batch, cfg, ask_json, cancel, on_log): batch
+                    for batch in batches}
+            for fut in as_completed(futs):
+                if cancel.is_set():
+                    raise _Cancelled()
+                _finish(futs[fut], fut.result())
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _plan_lookups(groups, matches):
+        by_kind = defaultdict(list)
+        for key in groups:
+            kind = key[0]
+            if (key not in matches and kind not in GENERIC_TERMS
+                    and is_valid_new_kind(kind) and not kind.isdigit()):
+                by_kind[kind].append(key)
+        plan = []
+        for kind, keys in by_kind.items():
+            keys.sort(key=lambda k: (-len(groups[k]), k[1], k[2]))
+            plan.append((kind, keys[:LOOKUP_MAX_VARIANTS], keys[LOOKUP_MAX_VARIANTS:]))
+        return plan
 
     def classify(self, obs, cfg, ask_json, kinds, new, cancel, on_log, progress):
         groups = defaultdict(list)
@@ -80,15 +140,45 @@ class StandardSelection:
             key = (single_kind(meta["kind"]), meta["structure"], meta["function"])
             groups[key].append(o)
         matches = {k: self.terms[k[0]] for k in groups if k[0] in self.terms}
-        missing = [k for k in groups if k not in matches and k[0] not in GENERIC_TERMS
-                   and is_valid_new_kind(k[0]) and not k[0].isdigit()]
-        if progress is not None and missing:
-            progress.update(label="UNSPSC 标准品类检索", done=0, total=len(missing))
-        for start in range(0, len(missing), LOOKUP_BATCH):
-            batch = missing[start:start + LOOKUP_BATCH]
-            self._lookup(batch, matches, cfg, ask_json, cancel, on_log)
+        plan = self._plan_lookups(groups, matches)
+        planned = [k for _kind, reps, _rest in plan for k in reps]
+        if on_log and plan:
+            on_log("UNSPSC 标准品类检索：%d 个品类、%d 个待确认分组（查 %d 项）…"
+                   % (len(plan), sum(len(reps) + len(rest) for _k, reps, rest in plan),
+                      len(planned)))
+        if progress is not None and planned:
+            progress.update(label="UNSPSC 标准品类检索", done=0, total=len(planned))
+        self._run_lookups(planned, matches, cfg, ask_json, cancel, on_log, progress)
+        extra = []
+        for kind, reps, rest in plan:
+            if not rest:
+                continue
+            codes = {matches[k][0] for k in reps if k in matches}
+            if len(codes) == 1:
+                code = next(iter(codes))
+                zh = self.labels[code]
+                for k in rest:
+                    matches[k] = (code, zh)
+            elif len(codes) > 1:
+                if len(rest) <= LOOKUP_VARIANT_FALLBACK:
+                    extra.extend(rest)
+                    continue
+                weights = Counter()
+                for k in reps:
+                    if k in matches:
+                        weights[matches[k][0]] += len(groups[k])
+                code = weights.most_common(1)[0][0]
+                zh = self.labels[code]
+                for k in rest:
+                    matches[k] = (code, zh)
+            else:
+                if on_log:
+                    on_log("UNSPSC 标准品类「%s」代表描述未获可信编码，%d 组转复核"
+                           % (kind, len(reps) + len(rest)))
+        if extra:
             if progress is not None:
-                progress["done"] += len(batch)
+                progress["total"] = progress.get("total", 0) + len(extra)
+            self._run_lookups(extra, matches, cfg, ask_json, cancel, on_log, progress)
         failed = 0
         for key, members in groups.items():
             match = matches.get(key)

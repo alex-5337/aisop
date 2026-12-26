@@ -1,6 +1,7 @@
 """联合国标准品类入库、识别候选和最终写回。"""
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -104,6 +105,33 @@ class TestStandardKinds(unittest.TestCase):
         choice = next(p for p in self.calls if p.startswith("UNSPSC 选类"))
         self.assertIn("轴向导向", choice)
         self.assertIn("拧螺栓", choice)
+
+    def test_many_variants_same_kind_use_representatives_and_propagate(self):
+        obs = [{"meta": {"kind": "端盖", "structure": f"结构{i}", "function": f"用途{i}"},
+                "kind": "", "review": []} for i in range(30)]
+        calls = []
+
+        def ask(cfg, prompt, images, **kwargs):
+            calls.append(prompt)
+            rows = json.loads(prompt.split("\n")[-1])
+            if prompt.startswith("UNSPSC 检索"):
+                return {"items": [{"id": r["id"], "query": "flange"} for r in rows]}
+            if prompt.startswith("UNSPSC 选类"):
+                return {"items": [{"id": r["id"], "code": "31163020", "zh": "法兰联轴器"}
+                                  for r in rows]}
+            return {}
+
+        sel = StandardSelection(self.store, self.pid)
+        kinds, new, logs = [], [], []
+        ok, failed = sel.classify(obs, {}, ask, kinds, new, threading.Event(),
+                                  logs.append, None)
+        self.assertEqual((ok, failed), (30, 0))
+        self.assertEqual({o["unspsc"] for o in obs}, {"31163020"})
+        self.assertEqual({o["kind"] for o in obs}, {"法兰联轴器"})
+        search_prompt = next(p for p in calls if p.startswith("UNSPSC 检索"))
+        self.assertEqual(len(json.loads(search_prompt.split("\n")[-1])), 4)
+        self.assertEqual(sum(p.startswith("UNSPSC 检索") for p in calls), 1)
+        self.assertTrue(any("查 4 项" in m for m in logs))
 
     def test_product_hit_also_offers_verified_parent(self):
         candidates = self.store.standard_candidates(["bushing sleeve"])
