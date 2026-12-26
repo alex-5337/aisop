@@ -360,3 +360,129 @@ class DarkCheck(tk.Button):
         self._var.set(not bool(self._var.get()))
         if self._command:
             self._command()
+
+
+class DarkSlider(tk.Canvas):
+    """深色圆角滑块：Canvas 绘制轨道与圆钮，替代老旧的 tk.Scale。
+    绑定 IntVar；拖动/点击/方向键更新数值并回调 command(value)，松手回调
+    release_command(value)；程序 var.set 只重绘不回调。兼容 configure(state=…)。"""
+
+    def __init__(self, parent, variable=None, from_=0, to=100, command=None,
+                 release_command=None, width=180, height=28, bg=None, **kw):
+        self._var = variable if variable is not None else tk.IntVar(value=int(from_))
+        self._min = int(from_)
+        self._max = int(to)
+        self._command = command
+        self._release_command = release_command
+        self._state = "normal"
+        self._dragging = False
+        super().__init__(parent, width=width, height=height,
+                         bg=bg or theme.PANEL, highlightthickness=0, bd=0, **kw)
+        self._var.trace_add("write", lambda *a: self._redraw())
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Left>", lambda e: self._step(-1))
+        self.bind("<Right>", lambda e: self._step(1))
+        self.bind("<Prior>", lambda e: self._step(10))
+        self.bind("<Next>", lambda e: self._step(-10))
+        self._redraw()
+
+    def configure(self, **kw):
+        if "state" in kw:
+            self._state = "disabled" if kw.pop("state") == "disabled" else "normal"
+            self._redraw()
+        if kw:
+            super().configure(**kw)
+
+    def cget(self, key):
+        if key == "state":
+            return self._state
+        return super().cget(key)
+
+    def _geom(self):
+        w = self.winfo_width()
+        if w <= 1:
+            w = int(self.cget("width"))
+        h = self.winfo_height()
+        if h <= 1:
+            h = int(self.cget("height"))
+        pad = 8
+        x0 = pad
+        x1 = max(x0 + 1, w - pad)
+        return w, h, h // 2, x0, x1
+
+    def _frac(self):
+        span = max(1, self._max - self._min)
+        v = int(self._var.get())
+        return max(0.0, min(1.0, (v - self._min) / span))
+
+    def _redraw(self):
+        if not self.winfo_exists():
+            return
+        self.delete("all")
+        _w, h, cy, x0, x1 = self._geom()
+        tx = x0 + self._frac() * (x1 - x0)
+        disabled = self._state == "disabled"
+        track = theme.FIELD if disabled else theme.BORDER
+        active = theme.MUTED if disabled else theme.GREEN
+        knob = theme.MUTED if disabled else theme.TEXT
+        th = max(4, int(round(h * 0.22)))
+        self.create_line(x0, cy, x1, cy, width=th, capstyle=tk.ROUND, fill=track)
+        if tx > x0 + 0.5:
+            self.create_line(x0, cy, tx, cy, width=th, capstyle=tk.ROUND, fill=active)
+        r = max(5, int(round(h * 0.25)))
+        self.create_oval(tx - r, cy - r, tx + r, cy + r, fill=knob,
+                         outline=active, width=2)
+
+    def _pos_value(self, x):
+        _w, _h, _cy, x0, x1 = self._geom()
+        frac = max(0.0, min(1.0, (x - x0) / max(1, x1 - x0)))
+        return int(round(self._min + frac * (self._max - self._min)))
+
+    def _set(self, value, fire=True, release=False):
+        value = max(self._min, min(self._max, int(round(value))))
+        changed = value != int(self._var.get())
+        if changed:
+            self._var.set(value)
+        if fire:
+            if self._command and changed:
+                self._command(value)
+            if release and self._release_command:
+                self._release_command(value)
+
+    def _step(self, delta):
+        if self._state == "disabled":
+            return "break"
+        old = int(self._var.get())
+        new = max(self._min, min(self._max, old + delta))
+        if new != old:
+            self._var.set(new)
+            if self._command:
+                self._command(new)
+            elif self._release_command:
+                self._release_command(new)
+        return "break"
+
+    def _on_press(self, e):
+        if self._state == "disabled":
+            return "break"
+        self.focus_set()
+        self._dragging = True
+        self._set(self._pos_value(e.x), fire=True)
+        return "break"
+
+    def _on_drag(self, e):
+        if self._state == "disabled" or not self._dragging:
+            return "break"
+        self._set(self._pos_value(e.x), fire=True)
+        return "break"
+
+    def _on_release(self, e):
+        if self._state == "disabled":
+            return "break"
+        if self._dragging:
+            self._dragging = False
+            self._set(self._pos_value(e.x), fire=True, release=True)
+        return "break"

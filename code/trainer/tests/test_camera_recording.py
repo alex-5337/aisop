@@ -153,7 +153,8 @@ class TestCameraRecorder(unittest.TestCase):
             self.assertEqual(cap_calls[0][0], 2)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_WIDTH], 1280)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_HEIGHT], 720)
-            self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 30)
+            self.assertNotIn(cv2.CAP_PROP_FPS, cap.calls)
+            self.assertEqual(rec.fps, 30.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 12)
             self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FOURCC],
@@ -179,10 +180,46 @@ class TestCameraRecorder(unittest.TestCase):
             rec.open(0)
             cap.calls.clear()
             rec.apply_live(fps=20, offsets={"brightness": 15, "exposure": -5})
-            self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 20.0)
+            self.assertNotIn(cv2.CAP_PROP_FPS, cap.calls)
+            self.assertEqual(rec.fps, 20.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 15.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5.0)
             self.assertNotIn(cv2.CAP_PROP_FRAME_WIDTH, cap.calls)
+            rec.close()
+
+    def test_apply_live_focus_and_zoom(self):
+        import cv2
+
+        class ControlCap(_FakeCap):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.calls = {}
+                self.values = {cv2.CAP_PROP_FOCUS: 397.0, cv2.CAP_PROP_ZOOM: 0.0}
+
+            def set(self, prop, value):
+                self.calls[prop] = value
+                self.values[prop] = float(value)
+                return True
+
+            def get(self, prop):
+                if prop in self.values:
+                    return self.values[prop]
+                return super().get(prop)
+
+        cap = ControlCap()
+        with mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
+                mock.patch("cv2.VideoWriter", _FakeWriter):
+            rec = CameraRecorder()
+            rec.open(0)
+            self.assertEqual((rec.focus, rec.zoom), (397, 0))
+            cap.calls.clear()
+            rec.apply_live(focus=500, zoom=40)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FOCUS], 500.0)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_ZOOM], 40.0)
+            self.assertEqual((rec.focus, rec.zoom), (500, 40))
+            rec.apply_live(focus=9999)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FOCUS], 1023.0)
+            self.assertEqual(rec.focus, 1023)
             rec.close()
 
     def test_apply_live_only_sets_given_resolution(self):
@@ -223,20 +260,34 @@ class TestCameraRecorder(unittest.TestCase):
         dlg.after = lambda _ms, fn: scheduled.append(fn) or "after1"
         dlg._on_slider_change("brightness", 12)
         dlg._on_slider_change("fps", 30)
-        self.assertEqual(dlg._pending_live,
-                         {"offsets": {"brightness": 12}, "fps": 30})
+        dlg._on_slider_change("focus", 500)
+        dlg._on_slider_change("zoom", 40)
+        expected = {"offsets": {"brightness": 12}, "fps": 30, "focus": 500, "zoom": 40}
+        self.assertEqual(dlg._pending_live, expected)
         self.assertEqual(len(scheduled), 1)
         dlg._suppress_live = True
         dlg._on_slider_change("contrast", 8)
-        self.assertEqual(dlg._pending_live,
-                         {"offsets": {"brightness": 12}, "fps": 30})
+        self.assertEqual(dlg._pending_live, expected)
         self.assertEqual(len(scheduled), 1)
         dlg._suppress_live = False
         dlg._flush_live()
-        self.assertEqual(dlg._cmd_q.get_nowait(),
-                         ("live", {"offsets": {"brightness": 12}, "fps": 30}))
+        self.assertEqual(dlg._cmd_q.get_nowait(), ("live", expected))
         self.assertTrue(dlg._cmd_q.empty())
         self.assertEqual(dlg._pending_live, {})
+
+    def test_merge_live_payload_coalesces_nested_offsets(self):
+        from trainer_ui.camera_dialog_utils import merge_live_payload
+        merged = merge_live_payload({}, {"offsets": {"brightness": 5}, "fps": 30})
+        merged = merge_live_payload(merged, {"offsets": {"contrast": 8},
+                                              "focus": 500, "fps": 25})
+        self.assertEqual(merged, {"offsets": {"brightness": 5, "contrast": 8},
+                                  "fps": 25, "focus": 500})
+
+    def test_frame_is_blank_detects_black_frames(self):
+        from ltcore.media import frame_is_blank
+        self.assertTrue(frame_is_blank(None))
+        self.assertTrue(frame_is_blank(np.zeros((4, 4, 3), dtype=np.uint8)))
+        self.assertFalse(frame_is_blank(np.full((4, 4, 3), 128, dtype=np.uint8)))
 
     def test_dialog_resolution_pick_sends_live_resize(self):
         import queue

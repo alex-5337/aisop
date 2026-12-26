@@ -1,5 +1,5 @@
 """摄像头录像窗口：自动识别并优先外接 USB 摄像头，实时预览、开始/停止录制、
-单段超过 2GB 自动切片；常规使用无需调参，高级设置可展开选择接口/格式/分辨率/曝光等。"""
+单段超过 2GB 自动切片；对焦、变焦与画面参数滑块实时生效。"""
 from __future__ import annotations
 
 import os
@@ -14,11 +14,11 @@ from PIL import Image, ImageTk
 
 from ltcore.media import (
     BACKEND_LABELS,
-    CAMERA_MAX_SEGMENT_BYTES,
+    CAMERA_FOCUS_MAX,
+    CAMERA_ZOOM_MAX,
     CAPTURE_PROPS,
     FOURCC_CHOICES,
     RESOLUTION_CHOICES,
-    CameraRecorder,
     list_camera_devices,
     preferred_camera_order,
 )
@@ -27,7 +27,6 @@ from . import theme
 from .camera_dialog_utils import (
     fmt_elapsed as _fmt_elapsed,
     fmt_size as _fmt_size,
-    open_attempts as _open_attempts,
     parse_number as _parse_number,
     parse_resolution as _parse_resolution,
     resolution_label as _resolution_label,
@@ -35,7 +34,7 @@ from .camera_dialog_utils import (
 from .camera_worker import CameraWorker
 from .runtime import preferred_start_dir
 from .theme import FONT_B, FONT_S, FONT_TITLE
-from .widgets import DarkCombo
+from .widgets import DarkCombo, DarkSlider
 
 
 class CameraRecordDialog(tk.Toplevel):
@@ -79,7 +78,6 @@ class CameraRecordDialog(tk.Toplevel):
         self._after_id = None
         self._worker = None
         self._ui_phase = None
-        self._adv_visible = False
         self._live_after = None
         self._suppress_live = False
         self._pending_live = {}
@@ -88,8 +86,9 @@ class CameraRecordDialog(tk.Toplevel):
         self._setting_widgets = []
         self._state = {
             "phase": "opening", "error": "", "width": 0, "height": 0, "fps": 0.0,
-            "backend": "", "recording": False, "path": "", "current_size": 0,
-            "current_frames": 0, "segments": 0, "elapsed": 0.0, "total_frames": 0,
+            "focus": 0, "zoom": 0, "backend": "", "recording": False, "path": "",
+            "current_size": 0, "current_frames": 0, "segments": 0, "elapsed": 0.0,
+            "total_frames": 0,
         }
         self._dir_var = tk.StringVar(value=str(default_dir))
 
@@ -100,65 +99,121 @@ class CameraRecordDialog(tk.Toplevel):
         self._fmt_var = tk.StringVar(value="默认")
         self._res_var = tk.StringVar(value="摄像头默认")
         self._fps_var = tk.IntVar(value=25)
+        self._focus_var = tk.IntVar(value=0)
+        self._zoom_var = tk.IntVar(value=0)
         self._prop_vars = {key: tk.IntVar(value=0) for key, _label, _cv in CAPTURE_PROPS}
         self._backend_map = {label: code for label, code in BACKEND_LABELS}
         self._backend_label = {code: label for label, code in BACKEND_LABELS}
 
         head = tk.Frame(self, bg=theme.BG)
-        head.pack(fill="x", padx=px(18), pady=(px(12), px(2)))
+        head.pack(fill="x", padx=px(20), pady=(px(10), px(2)))
         tk.Label(head, text="摄像头录像", bg=theme.BG, fg=theme.TEXT, font=FONT_TITLE).pack(
             anchor="w")
-        tk.Label(head, text="自动选择外接 USB 摄像头；点「开始录制」即可，单段超过 2GB 自动切片",
+        tk.Label(head, text="自动优先外接 USB 摄像头 · 点「开始录制」即可，单段超过 2GB 自动切片",
                  bg=theme.BG, fg=theme.DIM, font=FONT_S).pack(anchor="w", pady=(px(2), 0))
 
         card = tk.Frame(self, bg=theme.PANEL, highlightbackground=theme.BORDER,
                         highlightthickness=1)
-        card.pack(fill="x", padx=px(18), pady=(px(8), px(6)))
+        card.pack(fill="x", padx=px(20), pady=(px(6), px(6)))
         self._canvas = tk.Canvas(card, width=self._preview_size[0], height=self._preview_size[1],
                                  bg=theme.DEEP, highlightthickness=0, bd=0)
-        self._canvas.pack(padx=px(8), pady=px(8))
+        self._canvas.pack(padx=px(6), pady=px(6))
         self._placeholder = self._canvas.create_text(
             self._preview_size[0] // 2, self._preview_size[1] // 2,
-            text="正在自动查找并打开摄像头…", fill=theme.DIM, font=FONT_S)
+            text="正在自动查找并打开 USB 摄像头…", fill=theme.DIM, font=FONT_S)
 
         # 主设备行：直接按名称选，不需要知道序号
         dev_card = tk.Frame(self, bg=theme.PANEL, highlightbackground=theme.BORDER,
                             highlightthickness=1)
-        dev_card.pack(fill="x", padx=px(18), pady=(0, px(6)))
+        dev_card.pack(fill="x", padx=px(20), pady=(0, px(6)))
         drow = tk.Frame(dev_card, bg=theme.PANEL)
-        drow.pack(fill="x", padx=px(10), pady=(px(7), px(3)))
+        drow.pack(fill="x", padx=px(14), pady=(px(7), px(2)))
         tk.Label(drow, text="摄像头", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        self._device_combo = DarkCombo(drow, textvariable=self._idx_var, width=36)
+        self._device_combo = DarkCombo(drow, textvariable=self._idx_var, width=42)
         self._device_combo.configure(values=[d["label"] for d in self._devices])
-        self._device_combo.pack(side="left", fill="x", expand=True, padx=(px(8), px(8)))
+        self._device_combo.pack(side="left", fill="x", expand=True, padx=(px(10), px(8)))
         self._device_combo.bind("<<ComboboxSelected>>", lambda e: self._on_device_pick())
         self._device_combo.bind("<Return>", lambda e: self._on_device_pick())
-        self._btn_adv = app._btn(drow, "高级设置 ▸", self._toggle_advanced, style="Small.TButton")
-        self._btn_adv.pack(side="right")
         self._btn_refresh = app._btn(drow, "重新检测", self._refresh_devices,
                                      style="Small.TButton")
-        self._btn_refresh.pack(side="right", padx=(0, px(6)))
-        tk.Label(dev_card, text="默认已选外接 USB 摄像头；换设备直接下拉选，接上/拔下后点「重新检测」。",
+        self._btn_refresh.pack(side="right")
+        tk.Label(dev_card, text="默认优先外接 USB 摄像头；插拔设备后点「重新检测」",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w").pack(
-            fill="x", padx=px(10), pady=(0, px(6)))
+            fill="x", padx=px(14), pady=(0, px(5)))
 
-        # 高级设置（默认收起）
-        self._adv_frame = tk.Frame(self, bg=theme.PANEL, highlightbackground=theme.BORDER,
-                                   highlightthickness=1)
-        self._build_settings(self._adv_frame)
+        set_card = tk.Frame(self, bg=theme.PANEL, highlightbackground=theme.BORDER,
+                            highlightthickness=1)
+        set_card.pack(fill="x", padx=px(20), pady=(0, px(6)))
+        title_row = tk.Frame(set_card, bg=theme.PANEL)
+        title_row.pack(fill="x", padx=px(14), pady=(px(7), px(1)))
+        tk.Label(title_row, text="摄像头设置", bg=theme.PANEL, fg=theme.TEXT,
+                 font=FONT_B).pack(side="left")
+        tk.Label(title_row, text="常规使用无需调参，拖动滑块实时生效", bg=theme.PANEL,
+                 fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(10), 0))
+
+        sg = tk.Frame(set_card, bg=theme.PANEL)
+        sg.pack(fill="x", padx=px(14), pady=(px(2), px(2)))
+        tk.Label(sg, text="接口后端", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).grid(
+            row=0, column=0, sticky="w", pady=px(2))
+        self._backend_combo = DarkCombo(sg, textvariable=self._backend_var, width=34)
+        self._backend_combo.configure(values=[label for label, _c in BACKEND_LABELS])
+        self._backend_combo.grid(row=0, column=1, sticky="w", padx=(px(8), px(14)), pady=px(2))
+        self._backend_combo.bind("<<ComboboxSelected>>", lambda e: self._on_setting_pick())
+        self._setting_widgets.append(self._backend_combo)
+        tk.Label(sg, text="像素格式", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).grid(
+            row=0, column=2, sticky="w", pady=px(2))
+        self._fmt_combo = DarkCombo(sg, textvariable=self._fmt_var, width=6)
+        self._fmt_combo.configure(values=list(FOURCC_CHOICES))
+        self._fmt_combo.grid(row=0, column=3, sticky="w", padx=(px(8), px(10)), pady=px(2))
+        self._fmt_combo.bind("<<ComboboxSelected>>", lambda e: self._on_setting_pick())
+        self._setting_widgets.append(self._fmt_combo)
+        self._btn_apply = app._btn(sg, "重连", self._apply_settings, style="Small.TButton")
+        self._btn_apply.grid(row=0, column=4, sticky="e", pady=px(2))
+        sg.columnconfigure(4, weight=1)
+        tk.Label(sg, text="分辨率", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).grid(
+            row=1, column=0, sticky="w", pady=px(2))
+        self._res_combo = DarkCombo(sg, textvariable=self._res_var, width=12)
+        self._res_combo.configure(values=list(RESOLUTION_CHOICES))
+        self._res_combo.grid(row=1, column=1, sticky="w", padx=(px(8), px(14)), pady=px(2))
+        self._res_combo.bind("<<ComboboxSelected>>", lambda e: self._on_resolution_pick())
+        self._setting_widgets.append(self._res_combo)
+        tk.Label(sg, text="分辨率选中即实时调整，其他项自动重连", bg=theme.PANEL,
+                 fg=theme.DIM, font=FONT_S).grid(row=1, column=2, columnspan=3, sticky="w",
+                                                 padx=(px(2), 0), pady=px(2))
+
+        grid = tk.Frame(set_card, bg=theme.PANEL)
+        grid.pack(fill="x", padx=px(14), pady=(px(3), px(2)))
+        grid.columnconfigure(1, weight=1, uniform="camsl")
+        grid.columnconfigure(5, weight=1, uniform="camsl")
+        grid.columnconfigure(3, minsize=px(18))
+        self._add_slider(grid, 0, 0, "focus", "对焦", self._focus_var, 0, CAMERA_FOCUS_MAX,
+                         release_only=True)
+        self._add_slider(grid, 0, 4, "zoom", "变焦", self._zoom_var, 0, CAMERA_ZOOM_MAX)
+        for i, (key, label, _cv) in enumerate(CAPTURE_PROPS):
+            self._add_slider(grid, 1 + i // 2, 0 if i % 2 == 0 else 4, key, label,
+                             self._prop_vars[key], -50, 50)
+        fps_row = 1 + len(CAPTURE_PROPS) // 2
+        fps_col = 0 if len(CAPTURE_PROPS) % 2 == 0 else 4
+        self._add_slider(grid, fps_row, fps_col, "fps", "录制帧率", self._fps_var, 5, 60,
+                         suffix="fps")
+        tk.Label(set_card,
+                 text="对焦 0–1023、变焦 0–100；其余滑块为相对默认值的偏移；录制帧率不影响预览流畅度",
+                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
+                 wraplength=px(640)).pack(fill="x", padx=px(14), pady=(px(1), px(7)))
 
         self._info_frame = tk.Frame(self, bg=theme.BG)
-        self._info_frame.pack(fill="x", padx=px(18))
-        self._status = tk.Label(self._info_frame, text="正在自动查找并打开摄像头…", bg=theme.BG,
-                                fg=theme.DIM, font=FONT_B, anchor="w", justify="left",
-                                wraplength=px(620))
+        self._info_frame.pack(fill="x", padx=px(20))
+        self._status = tk.Label(self._info_frame, text="正在自动查找并打开 USB 摄像头…",
+                                bg=theme.BG, fg=theme.DIM, font=FONT_B, anchor="w",
+                                justify="left", wraplength=px(660))
         self._status.pack(fill="x")
         self._file_label = tk.Label(self._info_frame, text="", bg=theme.BG, fg=theme.DIM,
-                                    font=FONT_S, anchor="w", justify="left", wraplength=px(640))
-        self._file_label.pack(fill="x", pady=(px(2), 0))
+                                    font=FONT_S, anchor="w", justify="left",
+                                    wraplength=px(660))
+        self._file_label.pack(fill="x", pady=(px(1), 0))
 
         dir_row = tk.Frame(self, bg=theme.BG)
-        dir_row.pack(fill="x", padx=px(18), pady=(px(8), 0))
+        dir_row.pack(fill="x", padx=px(20), pady=(px(6), 0))
         tk.Label(dir_row, text="保存目录", bg=theme.BG, fg=theme.DIM, font=FONT_S).pack(
             side="left")
         self._dir_entry = tk.Entry(
@@ -170,9 +225,7 @@ class CameraRecordDialog(tk.Toplevel):
         self._browse_btn.pack(side="right")
 
         bottom = tk.Frame(self, bg=theme.BG)
-        bottom.pack(fill="x", padx=px(18), pady=px(12))
-        tk.Label(bottom, text="单段达到 2GB 自动新建下一段：record_时间戳.mp4 / _02 / _03…",
-                 bg=theme.BG, fg=theme.DIM, font=FONT_S, anchor="w").pack(side="left")
+        bottom.pack(fill="x", padx=px(20), pady=(px(8), px(10)))
         self._record_btn = app._btn(bottom, "开始录制", self._toggle_record, green=True)
         self._record_btn.configure(state="disabled")
         self._record_btn.pack(side="right", padx=(px(8), 0))
@@ -195,10 +248,38 @@ class CameraRecordDialog(tk.Toplevel):
         self._worker.start()
         self._after_id = self.after(50, self._tick)
 
+    def _add_slider(self, grid, row, col, key, label, var, lo, hi, suffix="",
+                    release_only=False):
+        px = self.app._px
+        tk.Label(grid, text=label, bg=theme.PANEL, fg=theme.DIM, font=FONT_S,
+                 anchor="w").grid(row=row, column=col, sticky="w", padx=(0, px(6)), pady=px(1))
+        if release_only:
+            slider = DarkSlider(grid, variable=var, from_=lo, to=hi, width=px(140),
+                                height=px(22), bg=theme.PANEL,
+                                release_command=lambda v, k=key: self._on_slider_change(k, v))
+        else:
+            slider = DarkSlider(grid, variable=var, from_=lo, to=hi, width=px(140),
+                                height=px(22), bg=theme.PANEL,
+                                command=lambda v, k=key: self._on_slider_change(k, v))
+        slider.grid(row=row, column=col + 1, sticky="ew", pady=px(1))
+        value = tk.Label(grid, text="", bg=theme.PANEL, fg=theme.TEXT, font=FONT_S,
+                         width=5, anchor="e")
+        value.grid(row=row, column=col + 2, sticky="e", padx=(px(6), 0), pady=px(1))
+
+        def _sync(*_a, v=var, lbl=value, suf=suffix):
+            try:
+                lbl.configure(text=f"{int(v.get())}{suf}")
+            except Exception:
+                pass
+
+        var.trace_add("write", _sync)
+        _sync()
+        self._setting_widgets.append(slider)
+
     def _center_window(self):
         px = self.app._px
         self.update_idletasks()
-        w, h = max(px(650), self.winfo_reqwidth()), self.winfo_reqheight()
+        w, h = max(px(720), self.winfo_reqwidth()), self.winfo_reqheight()
         parent = self.master
         x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
@@ -238,58 +319,6 @@ class CameraRecordDialog(tk.Toplevel):
                 return d.get("index")
         return None
 
-    def _scale(self, parent, var, lo, hi, length=150, key=""):
-        s = tk.Scale(parent, from_=lo, to=hi, orient="horizontal", variable=var,
-                     resolution=1, length=self.app._px(length), showvalue=True,
-                     bg=theme.PANEL, fg=theme.TEXT, troughcolor=theme.FIELD,
-                     activebackground=theme.GREEN, highlightthickness=0, bd=0,
-                     font=FONT_S, command=lambda v, k=key: self._on_slider_change(k, v))
-        self._setting_widgets.append(s)
-        return s
-
-    def _build_settings(self, card):
-        px = self.app._px
-        row1 = tk.Frame(card, bg=theme.PANEL)
-        row1.pack(fill="x", padx=px(10), pady=(px(8), px(2)))
-        tk.Label(row1, text="接口后端", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        self._backend_combo = DarkCombo(row1, textvariable=self._backend_var, width=22)
-        self._backend_combo.configure(values=[label for label, _c in BACKEND_LABELS])
-        self._backend_combo.pack(side="left", padx=(px(4), px(8)))
-        self._backend_combo.bind("<<ComboboxSelected>>", lambda e: self._on_setting_pick())
-        self._setting_widgets.append(self._backend_combo)
-        tk.Label(row1, text="像素格式", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        self._fmt_combo = DarkCombo(row1, textvariable=self._fmt_var, width=5)
-        self._fmt_combo.configure(values=list(FOURCC_CHOICES))
-        self._fmt_combo.pack(side="left", padx=(px(4), px(8)))
-        self._fmt_combo.bind("<<ComboboxSelected>>", lambda e: self._on_setting_pick())
-        self._setting_widgets.append(self._fmt_combo)
-        tk.Label(row1, text="分辨率", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        self._res_combo = DarkCombo(row1, textvariable=self._res_var, width=9)
-        self._res_combo.configure(values=list(RESOLUTION_CHOICES))
-        self._res_combo.pack(side="left", padx=(px(4), px(8)))
-        self._res_combo.bind("<<ComboboxSelected>>", lambda e: self._on_resolution_pick())
-        self._setting_widgets.append(self._res_combo)
-        self._btn_apply = self.app._btn(row1, "重连", self._apply_settings, style="Small.TButton")
-        self._btn_apply.pack(side="right")
-
-        row2 = tk.Frame(card, bg=theme.PANEL)
-        row2.pack(fill="x", padx=px(10), pady=(px(2), px(2)))
-        tk.Label(row2, text="帧率", bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left")
-        self._scale(row2, self._fps_var, 5, 60, length=180, key="fps").pack(
-            side="left", padx=(px(4), px(6)))
-        tk.Label(row2, text="滑块拖动实时生效看效果（亮度等为相对默认值的偏移）",
-                 bg=theme.PANEL, fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(6), 0))
-
-        grid = tk.Frame(card, bg=theme.PANEL)
-        grid.pack(fill="x", padx=px(10), pady=(px(2), px(8)))
-        for i, (key, label, _cv) in enumerate(CAPTURE_PROPS):
-            cell = tk.Frame(grid, bg=theme.PANEL)
-            cell.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, px(12)), pady=px(1))
-            tk.Label(cell, text=label, bg=theme.PANEL, fg=theme.DIM, font=FONT_S, width=4,
-                     anchor="w").pack(side="left")
-            self._scale(cell, self._prop_vars[key], -50, 50, length=150, key=key).pack(
-                side="left", padx=(px(2), 0))
-
     def _read_cfg(self):
         idx = self._device_index()
         if idx is None:
@@ -306,13 +335,14 @@ class CameraRecordDialog(tk.Toplevel):
         if not cfg:
             return
         if "backend" in cfg:
-            self._backend_var.set(self._backend_label.get(cfg.get("backend"), BACKEND_LABELS[0][0]))
+            self._backend_combo.set_value(
+                self._backend_label.get(cfg.get("backend"), BACKEND_LABELS[0][0]))
         if "fourcc" in cfg:
-            self._fmt_var.set(cfg.get("fourcc") or "默认")
+            self._fmt_combo.set_value(cfg.get("fourcc") or "默认")
         if "width" in cfg or "height" in cfg:
-            self._res_var.set(_resolution_label(cfg.get("width"), cfg.get("height")))
+            self._res_combo.set_value(_resolution_label(cfg.get("width"), cfg.get("height")))
         if "camera_index" in cfg:
-            self._idx_var.set(self._label_for_index(cfg["camera_index"]))
+            self._device_combo.set_value(self._label_for_index(cfg["camera_index"]))
 
     def _snap(self):
         with self._lock:
@@ -326,12 +356,14 @@ class CameraRecordDialog(tk.Toplevel):
         self._set_state(phase="preview", recording=False, path="", current_size=0,
                         current_frames=0, segments=0, elapsed=0.0, total_frames=0,
                         width=rec.width, height=rec.height, fps=rec.fps,
+                        focus=rec.focus, zoom=rec.zoom,
                         backend=str(cfg.get("backend") or "auto"), error="")
 
     @staticmethod
     def _info_of(rec, cfg):
         return {"index": cfg.get("camera_index", 0), "width": rec.width,
-                "height": rec.height, "fps": rec.fps, "cfg": dict(cfg)}
+                "height": rec.height, "fps": rec.fps, "focus": rec.focus,
+                "zoom": rec.zoom, "cfg": dict(cfg)}
 
     def _drain_events(self):
         while True:
@@ -346,10 +378,10 @@ class CameraRecordDialog(tk.Toplevel):
                     self._apply_cfg_fields(payload.get("cfg") or {})
                     idx = payload.get("index")
                     if idx is not None:
-                        self._idx_var.set(self._label_for_index(idx))
+                        self._device_combo.set_value(self._label_for_index(idx))
                     if payload.get("width") and payload.get("height"):
-                        self._res_var.set(_resolution_label(payload["width"],
-                                                             payload["height"]))
+                        self._res_combo.set_value(_resolution_label(payload["width"],
+                                                                    payload["height"]))
                         self._last_preview_dims = (payload["width"], payload["height"])
                     try:
                         self._fps_var.set(max(5, min(60, int(round(payload.get("fps") or 25)))))
@@ -357,6 +389,12 @@ class CameraRecordDialog(tk.Toplevel):
                         pass
                     for var in self._prop_vars.values():
                         var.set(0)
+                    focus = payload.get("focus")
+                    if focus is not None:
+                        self._focus_var.set(max(0, min(CAMERA_FOCUS_MAX, int(focus))))
+                    zoom = payload.get("zoom")
+                    if zoom is not None:
+                        self._zoom_var.set(max(0, min(CAMERA_ZOOM_MAX, int(zoom))))
                 finally:
                     self._suppress_live = False
                 self._pending_live = {}
@@ -372,7 +410,7 @@ class CameraRecordDialog(tk.Toplevel):
                     self._device_combo.configure(values=labels)
                     if self._idx_var.get().strip() not in labels:
                         pref = (preferred_camera_order(devices) or [devices[0]["index"]])[0]
-                        self._idx_var.set(self._label_for_index(pref))
+                        self._device_combo.set_value(self._label_for_index(pref))
                     self.app.log("检测到摄像头：" + "、".join(labels))
                 else:
                     self.app.log("未检测到摄像头（可检查 USB 连接或系统相机权限后重试）")
@@ -420,13 +458,13 @@ class CameraRecordDialog(tk.Toplevel):
             self._dir_entry.configure(state="normal" if editable else "disabled")
             self._browse_btn.configure(state="normal" if editable else "disabled")
         if phase in ("opening", "scanning"):
-            text = "正在扫描摄像头设备…" if phase == "scanning" else "正在自动查找并打开摄像头…"
+            text = "正在扫描摄像头设备…" if phase == "scanning" else "正在自动查找并打开 USB 摄像头…"
             self._status.configure(text=text, fg=theme.DIM)
             self._record_btn.configure(text="开始录制", state="disabled")
         elif phase == "preview":
             self._status.configure(
-                text="摄像头就绪  %d×%d  @ %.0f fps"
-                     % (st["width"], st["height"], st["fps"]), fg=theme.DIM)
+                text="摄像头就绪  %d×%d  ·  录制 %.0f fps"
+                     % (st["width"], st["height"], st["fps"]), fg=theme.GREEN)
             self._record_btn.configure(text="开始录制", state="normal")
             dims = (st["width"], st["height"])
             if dims[0] and dims[1]:
@@ -434,7 +472,7 @@ class CameraRecordDialog(tk.Toplevel):
                     self._last_preview_dims = dims
                     label = _resolution_label(*dims)
                     if self._res_var.get() != label:
-                        self._res_var.set(label)
+                        self._res_combo.set_value(label)
         elif phase == "recording":
             seg_idx = int(st["segments"]) + 1
             self._status.configure(
@@ -447,7 +485,8 @@ class CameraRecordDialog(tk.Toplevel):
             self._record_btn.configure(text="开始录制", state="disabled")
         path = st.get("path") or ""
         self._file_label.configure(
-            text=("当前文件：" + path) if path else ("保存目录：" + self._dir_var.get()))
+            text=("当前文件：" + path) if path
+            else "单段达到 2GB 自动新建下一段：record_时间戳.mp4 / _02 / _03…")
 
     def _render_preview(self):
         with self._lock:
@@ -482,22 +521,6 @@ class CameraRecordDialog(tk.Toplevel):
         self._update_ui()
         self._render_preview()
         self._after_id = self.after(50, self._tick)
-
-    def _toggle_advanced(self):
-        self._adv_visible = not self._adv_visible
-        px = self.app._px
-        if self._adv_visible:
-            self._adv_frame.pack(fill="x", padx=px(18), pady=(0, px(6)),
-                                 before=self._info_frame)
-            self._btn_adv.configure(text="高级设置 ▾")
-        else:
-            self._adv_frame.pack_forget()
-            self._btn_adv.configure(text="高级设置 ▸")
-        self.update_idletasks()
-        w, h = max(px(650), self.winfo_reqwidth()), self.winfo_reqheight()
-        x, y = self.winfo_x(), self.winfo_y()
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"{w}x{h}+{max(0, min(x, sw - w))}+{max(0, min(y, sh - h))}")
 
     def _choose_dir(self):
         cur = self._dir_var.get().strip()
@@ -553,10 +576,13 @@ class CameraRecordDialog(tk.Toplevel):
             return
         if self._snap()["phase"] != "preview" or not key:
             return
+        val = int(float(value))
         if key == "fps":
-            self._pending_live["fps"] = int(float(value))
+            self._pending_live["fps"] = val
+        elif key in ("focus", "zoom"):
+            self._pending_live[key] = val
         else:
-            self._pending_live.setdefault("offsets", {})[key] = int(float(value))
+            self._pending_live.setdefault("offsets", {})[key] = val
         if self._live_after is None:
             self._live_after = self.after(80, self._flush_live)
 

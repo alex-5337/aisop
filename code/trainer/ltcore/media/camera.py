@@ -14,6 +14,8 @@ CAMERA_MAX_SEGMENT_BYTES = 2 * 1024 ** 3   # 单段超过 2GB 后自动切片
 CAMERA_FOURCC = "mp4v"
 CAMERA_FALLBACK_FPS = 25.0
 CAMERA_MAX_FPS = 240.0
+CAMERA_FOCUS_MAX = 1023    # UVC 绝对对焦常用范围 0~1023
+CAMERA_ZOOM_MAX = 100      # UVC 变焦常用范围 0~100
 
 BACKEND_LABELS = (("自动（DirectShow → Media Foundation）", "auto"),
                   ("DirectShow（USB 摄像头常用）", "dshow"),
@@ -29,6 +31,16 @@ CAPTURE_PROPS = (
 )
 RESOLUTION_CHOICES = ("摄像头默认", "640×360", "640×480", "800×600",
                       "1280×720", "1280×960", "1920×1080", "2560×1440", "3840×2160")
+
+
+def frame_is_blank(frame, threshold=2.0):
+    """判断画面是否近乎全黑（刚打开或驱动重协商时的无效帧）。"""
+    if frame is None:
+        return True
+    try:
+        return float(frame.mean()) < float(threshold)
+    except Exception:
+        return False
 
 
 def _new_session_base(out_dir):
@@ -76,6 +88,8 @@ class CameraRecorder:
         self.width = 0
         self.height = 0
         self.fps = CAMERA_FALLBACK_FPS
+        self.focus = 0
+        self.zoom = 0
         self.backend_used = ""
         self.control_base = {}
         self.writer = None
@@ -96,7 +110,9 @@ class CameraRecorder:
 
     def open(self, camera_index=0, backend="auto", width=0, height=0, fps=0,
              fourcc="", props=None):
-        """打开摄像头并读取首帧确认可用；按配置应用像素格式、分辨率、帧率与图像参数。"""
+        """打开摄像头并读取首帧确认可用；按配置应用像素格式、分辨率与图像参数。
+        帧率仅作为软件目标帧率（录像写入），不调用 cap.set(CAP_PROP_FPS)：DirectShow
+        设置帧率会阻塞 1~2 秒并产生黑帧，且实际采集速率不变。"""
         if self.cap is not None:
             return
         import cv2
@@ -118,8 +134,6 @@ class CameraRecorder:
                     cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
                 if height and int(height) > 0:
                     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-                if fps and float(fps) > 0:
-                    cap.set(cv2.CAP_PROP_FPS, float(fps))
                 for key, value in props.items():
                     if value is None or str(value).strip() == "":
                         continue
@@ -154,15 +168,19 @@ class CameraRecorder:
         self.backend_used = str(code)
         self.height, self.width = frame.shape[:2]
         try:
-            actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
+            req_fps = float(fps or 0)
         except Exception:
-            actual_fps = 0.0
-        if not 1.0 <= actual_fps <= CAMERA_MAX_FPS:
+            req_fps = 0.0
+        if 1.0 <= req_fps <= CAMERA_MAX_FPS:
+            self.fps = req_fps
+        else:
             try:
-                actual_fps = float(fps or 0)
+                actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
             except Exception:
                 actual_fps = 0.0
-        self.fps = actual_fps if 1.0 <= actual_fps <= CAMERA_MAX_FPS else CAMERA_FALLBACK_FPS
+            self.fps = actual_fps if 1.0 <= actual_fps <= CAMERA_MAX_FPS else CAMERA_FALLBACK_FPS
+        self.focus = self._read_control(cv2, "CAP_PROP_FOCUS", CAMERA_FOCUS_MAX)
+        self.zoom = self._read_control(cv2, "CAP_PROP_ZOOM", CAMERA_ZOOM_MAX)
         self.control_base = {}
         for key, _label, cv_name in CAPTURE_PROPS:
             prop = getattr(cv2, cv_name, None)
@@ -173,6 +191,18 @@ class CameraRecorder:
             except Exception:
                 value = 0.0
             self.control_base[key] = value
+
+    def _read_control(self, cv2, attr, hi):
+        prop = getattr(cv2, attr, None)
+        if prop is None or self.cap is None:
+            return 0
+        try:
+            value = float(self.cap.get(prop))
+        except Exception:
+            return 0
+        if value < 0:
+            return 0
+        return max(0, min(int(hi), int(round(value))))
 
     def read(self):
         if self.cap is None:
@@ -187,9 +217,10 @@ class CameraRecorder:
             return frame
         return None
 
-    def apply_live(self, width=None, height=None, fps=None, offsets=None):
-        """不重连直接调整摄像头参数用于实时预览：分辨率/帧率绝对值，
-        图像参数相对打开时基准值偏移；只应用调用方给出的项。"""
+    def apply_live(self, width=None, height=None, fps=None, offsets=None,
+                   focus=None, zoom=None):
+        """不重连直接调整预览与录制参数：分辨率绝对值、软件目标帧率、图像参数
+        相对基准偏移、对焦/变焦绝对值；只应用调用方给出的项。"""
         if self.cap is None:
             raise RuntimeError("摄像头尚未打开")
         import cv2
@@ -203,17 +234,13 @@ class CameraRecorder:
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
             except Exception:
                 pass
-        if fps:
+        if fps is not None:
             try:
-                self.cap.set(cv2.CAP_PROP_FPS, float(fps))
-            except Exception:
-                pass
-            try:
-                actual = float(self.cap.get(cv2.CAP_PROP_FPS) or 0)
-                if 1.0 <= actual <= CAMERA_MAX_FPS:
-                    self.fps = actual
-            except Exception:
-                pass
+                target = float(fps)
+            except (TypeError, ValueError):
+                target = 0.0
+            if 1.0 <= target <= CAMERA_MAX_FPS:
+                self.fps = target
         for key, offset in (offsets or {}).items():
             prop = getattr(cv2, "CAP_PROP_" + str(key).upper(), None)
             if prop is None:
@@ -223,6 +250,25 @@ class CameraRecorder:
                 self.cap.set(prop, base + float(offset))
             except Exception:
                 pass
+        for attr, value, hi, field in (
+                ("CAP_PROP_FOCUS", focus, CAMERA_FOCUS_MAX, "focus"),
+                ("CAP_PROP_ZOOM", zoom, CAMERA_ZOOM_MAX, "zoom")):
+            if value is None:
+                continue
+            prop = getattr(cv2, attr, None)
+            if prop is None:
+                continue
+            try:
+                want = max(0, min(int(hi), int(round(float(value)))))
+            except (TypeError, ValueError):
+                continue
+            try:
+                self.cap.set(prop, float(want))
+                got = float(self.cap.get(prop))
+                actual = max(0, min(int(hi), int(round(got)))) if got >= 0 else want
+            except Exception:
+                actual = want
+            setattr(self, field, actual)
 
     def start_recording(self, out_dir):
         if self.cap is None:

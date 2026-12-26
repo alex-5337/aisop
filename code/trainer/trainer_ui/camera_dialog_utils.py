@@ -59,6 +59,17 @@ def resolution_label(width, height):
     return f"{int(width)}×{int(height)}"
 
 
+def merge_live_payload(base, update):
+    """合并连续实时参数指令：嵌套 offsets 合并，其余键取最新值。"""
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (base or {}).items()}
+    for key, value in (update or {}).items():
+        if key == "offsets" and isinstance(value, dict):
+            out.setdefault("offsets", {}).update(value)
+        else:
+            out[key] = value
+    return out
+
+
 def open_attempts(rec, cfg, allow_fallback):
     attempts = [dict(cfg)]
     if allow_fallback:

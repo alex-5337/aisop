@@ -5,9 +5,25 @@ import os
 import queue
 import time
 
-from ltcore.media import CAMERA_MAX_SEGMENT_BYTES, CameraRecorder, list_camera_devices
+from ltcore.media import (
+    CAMERA_MAX_SEGMENT_BYTES,
+    CameraRecorder,
+    frame_is_blank,
+    list_camera_devices,
+)
 
-from .camera_dialog_utils import open_attempts
+from .camera_dialog_utils import merge_live_payload, open_attempts
+
+
+def _apply_live(d, rec, payload):
+    try:
+        rec.apply_live(width=payload.get("width"), height=payload.get("height"),
+                       fps=payload.get("fps"), offsets=payload.get("offsets"),
+                       focus=payload.get("focus"), zoom=payload.get("zoom"))
+        d._set_state(width=rec.width, height=rec.height, fps=rec.fps,
+                     focus=rec.focus, zoom=rec.zoom)
+    except Exception:
+        pass
 
 
 class CameraWorker:
@@ -19,6 +35,8 @@ class CameraWorker:
         rec = None
         last_emit = 0.0
         last_dims = (0, 0)
+        blank_streak = 0
+        write_next = None
         try:
             last_err = None
             dsh = "dshow" if os.name == "nt" else "auto"
@@ -65,10 +83,17 @@ class CameraWorker:
                 d._publish_preview(rec, cfg)
                 d._events.put(("opened", d._info_of(rec, cfg)))
             while not d._stop.is_set():
+                pending_live = {}
                 try:
                     while True:
                         cmd = d._cmd_q.get_nowait()
                         kind = cmd[0]
+                        if kind == "live":
+                            pending_live = merge_live_payload(pending_live, cmd[1])
+                            continue
+                        if pending_live and rec is not None:
+                            _apply_live(d, rec, pending_live)
+                            pending_live = {}
                         if kind == "start" and rec is not None:
                             try:
                                 path = rec.start_recording(cmd[1])
@@ -81,21 +106,13 @@ class CameraWorker:
                                 elapsed=0.0, total_frames=0, error="")
                             d._events.put(("started", str(path)))
                             last_emit = 0.0
+                            write_next = None
                         elif kind == "stop" and rec is not None:
+                            write_next = None
                             res = rec.stop_recording()
                             d._set_state(phase="preview", recording=False, path="",
                                          current_size=0, current_frames=0, elapsed=0.0)
                             d._events.put(("stopped", res))
-                        elif kind == "live" and rec is not None:
-                            payload = cmd[1] or {}
-                            try:
-                                rec.apply_live(width=payload.get("width"),
-                                               height=payload.get("height"),
-                                               fps=payload.get("fps"),
-                                               offsets=payload.get("offsets"))
-                                d._set_state(width=rec.width, height=rec.height, fps=rec.fps)
-                            except Exception:
-                                pass
                         elif kind == "reopen":
                             if rec is not None:
                                 try:
@@ -112,6 +129,8 @@ class CameraWorker:
                                 used = open_attempts(new_rec, cfg, not strict)
                                 rec = new_rec
                                 cfg = used
+                                blank_streak = 0
+                                last_dims = (rec.width, rec.height)
                                 with d._lock:
                                     d._rec = rec
                                 d._publish_preview(rec, cfg)
@@ -143,6 +162,8 @@ class CameraWorker:
                                 used = open_attempts(new_rec, cfg, True)
                                 rec = new_rec
                                 cfg = used
+                                blank_streak = 0
+                                last_dims = (rec.width, rec.height)
                                 with d._lock:
                                     d._rec = rec
                                 d._publish_preview(rec, cfg)
@@ -155,6 +176,8 @@ class CameraWorker:
                                 d._events.put(("error", str(e)))
                 except queue.Empty:
                     pass
+                if pending_live and rec is not None:
+                    _apply_live(d, rec, pending_live)
                 if rec is None:
                     time.sleep(0.05)
                     continue
@@ -173,15 +196,32 @@ class CameraWorker:
                     d._set_state(phase="error", recording=False, error=msg)
                     d._events.put(("error", msg))
                     continue
+                if frame_is_blank(frame):
+                    blank_streak += 1
+                    if blank_streak <= 5:
+                        continue
+                else:
+                    blank_streak = 0
                 if (rec.width, rec.height) != last_dims:
                     last_dims = (rec.width, rec.height)
                     d._set_state(width=rec.width, height=rec.height)
                 with d._lock:
                     d._latest = frame
                 if rec.is_recording:
-                    rotated = rec.write_frame(frame)
-                    if rotated:
-                        d._events.put(("segment", rotated))
+                    now = time.time()
+                    interval = 1.0 / max(1.0, float(rec.fps))
+                    if write_next is None:
+                        write_next = now
+                    due = 0
+                    if now >= write_next:
+                        due = min(4, int((now - write_next) / interval) + 1)
+                        write_next += due * interval
+                        if write_next < now - interval:
+                            write_next = now + interval
+                    for _ in range(due):
+                        rotated = rec.write_frame(frame)
+                        if rotated:
+                            d._events.put(("segment", rotated))
                     now = time.time()
                     if now - last_emit >= 0.15:
                         last_emit = now
