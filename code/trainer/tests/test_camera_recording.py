@@ -153,8 +153,7 @@ class TestCameraRecorder(unittest.TestCase):
             self.assertEqual(cap_calls[0][0], 2)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_WIDTH], 1280)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FRAME_HEIGHT], 720)
-            self.assertNotIn(cv2.CAP_PROP_FPS, cap.calls)
-            self.assertEqual(rec.fps, 30.0)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 30)
             self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 12)
             self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FOURCC],
@@ -168,10 +167,18 @@ class TestCameraRecorder(unittest.TestCase):
             def __init__(self, *args):
                 super().__init__(*args)
                 self.calls = {}
+                self.fps_val = 25.0
 
             def set(self, prop, value):
                 self.calls[prop] = value
+                if prop == cv2.CAP_PROP_FPS:
+                    self.fps_val = float(value)
                 return True
+
+            def get(self, prop):
+                if prop == cv2.CAP_PROP_FPS:
+                    return self.fps_val
+                return super().get(prop)
 
         cap = LiveCap()
         with mock.patch("cv2.VideoCapture", side_effect=lambda *a, **k: cap), \
@@ -180,7 +187,7 @@ class TestCameraRecorder(unittest.TestCase):
             rec.open(0)
             cap.calls.clear()
             rec.apply_live(fps=20, offsets={"brightness": 15, "exposure": -5})
-            self.assertNotIn(cv2.CAP_PROP_FPS, cap.calls)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_FPS], 20.0)
             self.assertEqual(rec.fps, 20.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_BRIGHTNESS], 15.0)
             self.assertEqual(cap.calls[cv2.CAP_PROP_EXPOSURE], -5.0)
@@ -194,11 +201,17 @@ class TestCameraRecorder(unittest.TestCase):
             def __init__(self, *args):
                 super().__init__(*args)
                 self.calls = {}
-                self.values = {cv2.CAP_PROP_FOCUS: 397.0, cv2.CAP_PROP_ZOOM: 0.0}
+                self.values = {cv2.CAP_PROP_FOCUS: 397.0, cv2.CAP_PROP_ZOOM: 0.0,
+                               cv2.CAP_PROP_AUTOFOCUS: 2.0}
 
             def set(self, prop, value):
                 self.calls[prop] = value
-                self.values[prop] = float(value)
+                if prop == cv2.CAP_PROP_AUTOFOCUS and value == 0:
+                    self.values[prop] = 2.0
+                elif prop == cv2.CAP_PROP_AUTOFOCUS and value == 1:
+                    self.values[prop] = 1.0
+                else:
+                    self.values[prop] = float(value)
                 return True
 
             def get(self, prop):
@@ -211,16 +224,43 @@ class TestCameraRecorder(unittest.TestCase):
                 mock.patch("cv2.VideoWriter", _FakeWriter):
             rec = CameraRecorder()
             rec.open(0)
-            self.assertEqual((rec.focus, rec.zoom), (397, 0))
+            self.assertEqual((rec.focus, rec.zoom, rec.autofocus), (397, 0, False))
             cap.calls.clear()
             rec.apply_live(focus=500, zoom=40)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FOCUS], 500.0)
-            self.assertEqual(cap.calls[cv2.CAP_PROP_ZOOM], 40.0)
+            self.assertNotIn(cv2.CAP_PROP_ZOOM, cap.calls)
             self.assertEqual((rec.focus, rec.zoom), (500, 40))
             rec.apply_live(focus=9999)
             self.assertEqual(cap.calls[cv2.CAP_PROP_FOCUS], 1023.0)
             self.assertEqual(rec.focus, 1023)
+            cap.calls.clear()
+            rec.apply_live(autofocus=True)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_AUTOFOCUS], 1)
+            self.assertTrue(rec.autofocus)
+            cap.calls.clear()
+            rec.apply_live(focus=100)
+            self.assertNotIn(cv2.CAP_PROP_FOCUS, cap.calls)
+            rec.apply_live(autofocus=False)
+            self.assertEqual(cap.calls[cv2.CAP_PROP_AUTOFOCUS], 0)
+            self.assertFalse(rec.autofocus)
+            rec.apply_live(focus=123)
+            self.assertEqual(rec.focus, 123)
             rec.close()
+
+    def test_digital_zoom_crops_center_region(self):
+        rec = CameraRecorder()
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        frame[40:60, 40:60] = 255
+        self.assertTrue(np.array_equal(rec._apply_digital_zoom(frame), frame))
+        rec.zoom = 100
+        out = rec._apply_digital_zoom(frame)
+        self.assertEqual(out.shape, frame.shape)
+        self.assertEqual(int(out[50, 50, 0]), 255)
+        self.assertGreater(float(out.mean()), float(frame.mean()) + 50)
+        rec.zoom = 50
+        out2 = rec._apply_digital_zoom(frame)
+        self.assertEqual(out2.shape, frame.shape)
+        self.assertFalse(np.array_equal(out2, frame))
 
     def test_apply_live_only_sets_given_resolution(self):
         import cv2

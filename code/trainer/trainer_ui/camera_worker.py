@@ -16,14 +16,23 @@ from .camera_dialog_utils import merge_live_payload, open_attempts
 
 
 def _apply_live(d, rec, payload):
+    slow = [label for key, label in (("fps", "帧率"), ("focus", "对焦"),
+                                     ("autofocus", "对焦"))
+            if payload.get(key) is not None]
+    if slow:
+        d._events.put(("busy", "正在调整" + "/".join(dict.fromkeys(slow)) + "…"))
     try:
         rec.apply_live(width=payload.get("width"), height=payload.get("height"),
                        fps=payload.get("fps"), offsets=payload.get("offsets"),
-                       focus=payload.get("focus"), zoom=payload.get("zoom"))
+                       focus=payload.get("focus"), zoom=payload.get("zoom"),
+                       autofocus=payload.get("autofocus"))
         d._set_state(width=rec.width, height=rec.height, fps=rec.fps,
-                     focus=rec.focus, zoom=rec.zoom)
+                     focus=rec.focus, zoom=rec.zoom, autofocus=rec.autofocus)
     except Exception:
         pass
+    finally:
+        if slow:
+            d._events.put(("idle", None))
 
 
 class CameraWorker:
@@ -36,7 +45,6 @@ class CameraWorker:
         last_emit = 0.0
         last_dims = (0, 0)
         blank_streak = 0
-        write_next = None
         try:
             last_err = None
             dsh = "dshow" if os.name == "nt" else "auto"
@@ -106,9 +114,7 @@ class CameraWorker:
                                 elapsed=0.0, total_frames=0, error="")
                             d._events.put(("started", str(path)))
                             last_emit = 0.0
-                            write_next = None
                         elif kind == "stop" and rec is not None:
-                            write_next = None
                             res = rec.stop_recording()
                             d._set_state(phase="preview", recording=False, path="",
                                          current_size=0, current_frames=0, elapsed=0.0)
@@ -208,20 +214,9 @@ class CameraWorker:
                 with d._lock:
                     d._latest = frame
                 if rec.is_recording:
-                    now = time.time()
-                    interval = 1.0 / max(1.0, float(rec.fps))
-                    if write_next is None:
-                        write_next = now
-                    due = 0
-                    if now >= write_next:
-                        due = min(4, int((now - write_next) / interval) + 1)
-                        write_next += due * interval
-                        if write_next < now - interval:
-                            write_next = now + interval
-                    for _ in range(due):
-                        rotated = rec.write_frame(frame)
-                        if rotated:
-                            d._events.put(("segment", rotated))
+                    rotated = rec.write_frame(frame)
+                    if rotated:
+                        d._events.put(("segment", rotated))
                     now = time.time()
                     if now - last_emit >= 0.15:
                         last_emit = now

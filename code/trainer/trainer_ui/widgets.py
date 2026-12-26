@@ -377,7 +377,8 @@ class DarkSlider(tk.Canvas):
         self._state = "normal"
         self._dragging = False
         super().__init__(parent, width=width, height=height,
-                         bg=bg or theme.PANEL, highlightthickness=0, bd=0, **kw)
+                         bg=bg or theme.PANEL, highlightthickness=0, bd=0,
+                         cursor="hand2", **kw)
         self._var.trace_add("write", lambda *a: self._redraw())
         self.bind("<Configure>", lambda e: self._redraw())
         self.bind("<ButtonPress-1>", self._on_press)
@@ -427,14 +428,15 @@ class DarkSlider(tk.Canvas):
         disabled = self._state == "disabled"
         track = theme.FIELD if disabled else theme.BORDER
         active = theme.MUTED if disabled else theme.GREEN
-        knob = theme.MUTED if disabled else theme.TEXT
-        th = max(4, int(round(h * 0.22)))
+        knob = theme.MUTED if disabled else theme.GREEN
+        th = max(3, int(round(h * 0.13)))
         self.create_line(x0, cy, x1, cy, width=th, capstyle=tk.ROUND, fill=track)
         if tx > x0 + 0.5:
             self.create_line(x0, cy, tx, cy, width=th, capstyle=tk.ROUND, fill=active)
-        r = max(5, int(round(h * 0.25)))
-        self.create_oval(tx - r, cy - r, tx + r, cy + r, fill=knob,
-                         outline=active, width=2)
+        r = max(4, int(round(h * 0.20)))
+        self.create_oval(tx - r - 2, cy - r - 2, tx + r + 2, cy + r + 2,
+                         fill=theme.PANEL, outline="")
+        self.create_oval(tx - r, cy - r, tx + r, cy + r, fill=knob, outline="")
 
     def _pos_value(self, x):
         _w, _h, _cy, x0, x1 = self._geom()

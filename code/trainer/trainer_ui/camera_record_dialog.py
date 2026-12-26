@@ -34,7 +34,7 @@ from .camera_dialog_utils import (
 from .camera_worker import CameraWorker
 from .runtime import preferred_start_dir
 from .theme import FONT_B, FONT_S, FONT_TITLE
-from .widgets import DarkCombo, DarkSlider
+from .widgets import DarkCheck, DarkCombo, DarkSlider
 
 
 class CameraRecordDialog(tk.Toplevel):
@@ -81,14 +81,15 @@ class CameraRecordDialog(tk.Toplevel):
         self._live_after = None
         self._suppress_live = False
         self._pending_live = {}
+        self._busy_msg = ""
         self._resize_until = 0.0
         self._last_preview_dims = (0, 0)
         self._setting_widgets = []
         self._state = {
             "phase": "opening", "error": "", "width": 0, "height": 0, "fps": 0.0,
-            "focus": 0, "zoom": 0, "backend": "", "recording": False, "path": "",
-            "current_size": 0, "current_frames": 0, "segments": 0, "elapsed": 0.0,
-            "total_frames": 0,
+            "focus": 0, "zoom": 0, "autofocus": False, "backend": "",
+            "recording": False, "path": "", "current_size": 0, "current_frames": 0,
+            "segments": 0, "elapsed": 0.0, "total_frames": 0,
         }
         self._dir_var = tk.StringVar(value=str(default_dir))
 
@@ -101,6 +102,8 @@ class CameraRecordDialog(tk.Toplevel):
         self._fps_var = tk.IntVar(value=25)
         self._focus_var = tk.IntVar(value=0)
         self._zoom_var = tk.IntVar(value=0)
+        self._autofocus_var = tk.BooleanVar(value=False)
+        self._focus_slider = None
         self._prop_vars = {key: tk.IntVar(value=0) for key, _label, _cv in CAPTURE_PROPS}
         self._backend_map = {label: code for label, code in BACKEND_LABELS}
         self._backend_label = {code: label for label, code in BACKEND_LABELS}
@@ -150,6 +153,11 @@ class CameraRecordDialog(tk.Toplevel):
                  font=FONT_B).pack(side="left")
         tk.Label(title_row, text="常规使用无需调参，拖动滑块实时生效", bg=theme.PANEL,
                  fg=theme.DIM, font=FONT_S).pack(side="left", padx=(px(10), 0))
+        self._autofocus_check = DarkCheck(title_row, text="自动对焦",
+                                          variable=self._autofocus_var,
+                                          command=self._on_autofocus_toggle)
+        self._autofocus_check.pack(side="right")
+        self._setting_widgets.append(self._autofocus_check)
 
         sg = tk.Frame(set_card, bg=theme.PANEL)
         sg.pack(fill="x", padx=px(14), pady=(px(2), px(2)))
@@ -194,10 +202,10 @@ class CameraRecordDialog(tk.Toplevel):
                              self._prop_vars[key], -50, 50)
         fps_row = 1 + len(CAPTURE_PROPS) // 2
         fps_col = 0 if len(CAPTURE_PROPS) % 2 == 0 else 4
-        self._add_slider(grid, fps_row, fps_col, "fps", "录制帧率", self._fps_var, 5, 60,
-                         suffix="fps")
+        self._add_slider(grid, fps_row, fps_col, "fps", "帧率", self._fps_var, 5, 60,
+                         suffix="fps", release_only=True)
         tk.Label(set_card,
-                 text="对焦 0–1023、变焦 0–100；其余滑块为相对默认值的偏移；录制帧率不影响预览流畅度",
+                 text="对焦与帧率松开后生效（硬件帧率）；变焦 0–100 为数字变焦 1×–4×；其余滑块为相对默认值的偏移",
                  bg=theme.PANEL, fg=theme.DIM, font=FONT_S, anchor="w", justify="left",
                  wraplength=px(640)).pack(fill="x", padx=px(14), pady=(px(1), px(7)))
 
@@ -274,6 +282,8 @@ class CameraRecordDialog(tk.Toplevel):
 
         var.trace_add("write", _sync)
         _sync()
+        if key == "focus":
+            self._focus_slider = slider
         self._setting_widgets.append(slider)
 
     def _center_window(self):
@@ -356,14 +366,14 @@ class CameraRecordDialog(tk.Toplevel):
         self._set_state(phase="preview", recording=False, path="", current_size=0,
                         current_frames=0, segments=0, elapsed=0.0, total_frames=0,
                         width=rec.width, height=rec.height, fps=rec.fps,
-                        focus=rec.focus, zoom=rec.zoom,
+                        focus=rec.focus, zoom=rec.zoom, autofocus=rec.autofocus,
                         backend=str(cfg.get("backend") or "auto"), error="")
 
     @staticmethod
     def _info_of(rec, cfg):
         return {"index": cfg.get("camera_index", 0), "width": rec.width,
                 "height": rec.height, "fps": rec.fps, "focus": rec.focus,
-                "zoom": rec.zoom, "cfg": dict(cfg)}
+                "zoom": rec.zoom, "autofocus": rec.autofocus, "cfg": dict(cfg)}
 
     def _drain_events(self):
         while True:
@@ -395,8 +405,10 @@ class CameraRecordDialog(tk.Toplevel):
                     zoom = payload.get("zoom")
                     if zoom is not None:
                         self._zoom_var.set(max(0, min(CAMERA_ZOOM_MAX, int(zoom))))
+                    self._autofocus_var.set(bool(payload.get("autofocus")))
                 finally:
                     self._suppress_live = False
+                self._sync_focus_ui()
                 self._pending_live = {}
                 self.app.log("%s：%s，实际 %d×%d @ %.0f fps"
                              % ("摄像头已打开" if kind == "opened" else "摄像头已重连",
@@ -414,6 +426,10 @@ class CameraRecordDialog(tk.Toplevel):
                     self.app.log("检测到摄像头：" + "、".join(labels))
                 else:
                     self.app.log("未检测到摄像头（可检查 USB 连接或系统相机权限后重试）")
+            elif kind == "busy":
+                self._busy_msg = str(payload or "正在应用摄像头参数…")
+            elif kind == "idle":
+                self._busy_msg = ""
             elif kind == "started":
                 self.app.log(f"开始录像：{payload}")
             elif kind == "segment":
@@ -445,6 +461,28 @@ class CameraRecordDialog(tk.Toplevel):
             self._btn_apply.configure(state=state)
         except Exception:
             pass
+        self._sync_focus_ui(enabled)
+
+    def _sync_focus_ui(self, editable=None):
+        if editable is None:
+            editable = self._snap()["phase"] in ("preview", "error")
+        enabled = bool(editable) and not bool(self._autofocus_var.get())
+        if self._focus_slider is not None:
+            try:
+                self._focus_slider.configure(state="normal" if enabled else "disabled")
+            except Exception:
+                pass
+
+    def _on_autofocus_toggle(self):
+        self._sync_focus_ui()
+        if self._snap()["phase"] != "preview":
+            return
+        on = bool(self._autofocus_var.get())
+        if on:
+            self._pending_live.pop("focus", None)
+        self._pending_live["autofocus"] = on
+        if self._live_after is None:
+            self._live_after = self.after(80, self._flush_live)
 
     def _update_ui(self):
         st = self._snap()
@@ -462,9 +500,12 @@ class CameraRecordDialog(tk.Toplevel):
             self._status.configure(text=text, fg=theme.DIM)
             self._record_btn.configure(text="开始录制", state="disabled")
         elif phase == "preview":
-            self._status.configure(
-                text="摄像头就绪  %d×%d  ·  录制 %.0f fps"
-                     % (st["width"], st["height"], st["fps"]), fg=theme.GREEN)
+            if self._busy_msg:
+                self._status.configure(text=self._busy_msg, fg=theme.YELLOW)
+            else:
+                self._status.configure(
+                    text="摄像头就绪  %d×%d  ·  %.0f fps"
+                         % (st["width"], st["height"], st["fps"]), fg=theme.GREEN)
             self._record_btn.configure(text="开始录制", state="normal")
             dims = (st["width"], st["height"])
             if dims[0] and dims[1]:
