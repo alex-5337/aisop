@@ -597,6 +597,7 @@ class TestCameraRecorder(unittest.TestCase):
         dlg._idx_var = _Var("GESOBYTE C950（外接 USB）")
         dlg._backend_var = _Var("自动（DirectShow → Media Foundation）")
         dlg._backend_map = {"自动（DirectShow → Media Foundation）": "auto"}
+        dlg._fmt_var = _Var("MJPG")
         dlg._cmd_q = queue.Queue()
         dlg._error_shown = True
         dlg._opening_msg = ""
@@ -608,9 +609,13 @@ class TestCameraRecorder(unittest.TestCase):
         self.assertFalse(strict)
         self.assertEqual(cfg["camera_index"], 2)
         self.assertEqual((cfg["width"], cfg["height"], cfg["fps"], cfg["fourcc"]),
-                         (0, 0, 0, ""))
+                         (0, 0, 0, "MJPG"))
         self.assertEqual(cfg["props"], {})
         self.assertEqual(dlg._opening_msg, "正在切换摄像头…")
+        dlg._fmt_var = _Var("默认")
+        self.assertEqual(dlg._fast_cfg(1)["fourcc"], "")
+        dlg._fmt_var = _Var("YUY2")
+        self.assertEqual(dlg._fast_cfg(1)["fourcc"], "YUY2")
 
     def test_dialog_resolution_pick_sends_live_resize(self):
         import queue

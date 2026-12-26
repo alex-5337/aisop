@@ -23,7 +23,7 @@ BACKEND_LABELS = (("自动（DirectShow → Media Foundation）", "auto"),
                   ("DirectShow（USB 摄像头常用）", "dshow"),
                   ("Media Foundation（Windows 默认）", "msmf"),
                   ("系统默认", "default"))
-FOURCC_CHOICES = ("默认", "MJPG", "YUY2")
+FOURCC_CHOICES = ("MJPG", "YUY2", "默认")
 CAPTURE_PROPS = (
     ("brightness", "亮度", "CAP_PROP_BRIGHTNESS"),
     ("contrast", "对比度", "CAP_PROP_CONTRAST"),

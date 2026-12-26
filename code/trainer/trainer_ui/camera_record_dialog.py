@@ -98,7 +98,7 @@ class CameraRecordDialog(tk.Toplevel):
         default_idx = (preferred_camera_order(self._devices) or [0])[0]
         self._idx_var = tk.StringVar(value=self._label_for_index(default_idx))
         self._backend_var = tk.StringVar(value=BACKEND_LABELS[0][0])
-        self._fmt_var = tk.StringVar(value="默认")
+        self._fmt_var = tk.StringVar(value="MJPG")
         self._res_var = tk.StringVar(value="摄像头默认")
         self._fps_var = tk.IntVar(value=25)
         self._focus_var = tk.IntVar(value=0)
@@ -252,7 +252,8 @@ class CameraRecordDialog(tk.Toplevel):
         self.focus_set()
         self._initial_cfg = {"camera_index": default_idx,
                              "backend": "dshow" if os.name == "nt" else "auto",
-                             "width": 0, "height": 0, "fps": 0, "fourcc": "", "props": {}}
+                             "width": 0, "height": 0, "fps": 0, "fourcc": "MJPG",
+                             "props": {}}
         order = preferred_camera_order(self._devices) or [self._initial_cfg["camera_index"]]
         self._session = CameraWorker(self)
         self._worker = threading.Thread(target=self._session.run,
@@ -637,10 +638,12 @@ class CameraRecordDialog(tk.Toplevel):
             self._dir_var.set(picked)
 
     def _fast_cfg(self, idx):
-        """切换设备用快速裸开配置：不带宽高/帧率/像素格式，避免逐项 cap.set 等待数秒。"""
+        """切换设备用快速裸开配置：不带宽高/帧率，按当前下拉保留像素格式。"""
         backend = self._backend_map.get(self._backend_var.get().strip(), "auto") or "auto"
+        fmt = self._fmt_var.get().strip()
+        fourcc = "" if fmt in ("", "默认") else fmt
         return {"camera_index": idx, "backend": backend, "width": 0, "height": 0,
-                "fps": 0, "fourcc": "", "props": {}}
+                "fps": 0, "fourcc": fourcc, "props": {}}
 
     def _on_device_pick(self):
         if self._snap()["phase"] not in ("preview", "error"):

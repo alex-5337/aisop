@@ -65,7 +65,7 @@ class CameraWorker:
             order = device_order or [cfg.get("camera_index", 0)]
             for idx in order:
                 trial = {"camera_index": idx, "backend": dsh, "width": 0, "height": 0,
-                         "fps": 0, "fourcc": "", "props": {}}
+                         "fps": 0, "fourcc": cfg.get("fourcc", ""), "props": {}}
                 cand = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
                 try:
                     cand.open(**trial)
@@ -84,7 +84,8 @@ class CameraWorker:
                 cand = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
                 try:
                     trial = {"camera_index": pref, "backend": "auto", "width": 0,
-                             "height": 0, "fps": 0, "fourcc": "", "props": {}}
+                             "height": 0, "fps": 0, "fourcc": cfg.get("fourcc", ""),
+                             "props": {}}
                     cand.open(**trial)
                     rec = cand
                     cfg = trial
@@ -180,7 +181,7 @@ class CameraWorker:
                             cfg = {"camera_index": cfg.get("camera_index", 0),
                                    "backend": cfg.get("backend", "auto"),
                                    "width": 0, "height": 0, "fps": 0,
-                                   "fourcc": "", "props": {}}
+                                   "fourcc": cfg.get("fourcc", ""), "props": {}}
                             new_rec = CameraRecorder(CAMERA_MAX_SEGMENT_BYTES)
                             try:
                                 used = open_attempts(new_rec, cfg, True)
